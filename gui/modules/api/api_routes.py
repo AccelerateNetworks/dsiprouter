@@ -2652,8 +2652,7 @@ def generateCDRS(
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
-                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND t1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to AND t1.cdr_id IN :cdrfilter
-                ORDER BY t1.call_start_time DESC"""
+                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND t1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to AND t1.cdr_id IN :cdrfilter"""
             )
         else:
             sql_params = {"gwgroupid": gwgroupid, "dt_from": dt_from, "dt_to": dt_to}
@@ -2669,8 +2668,7 @@ def generateCDRS(
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
-                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND t1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to
-                ORDER BY t1.call_start_time DESC"""
+                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND t1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to"""
             )
 
         if nonCompletedCalls:
@@ -2726,26 +2724,25 @@ def generateCDRS(
                 OR `call_id` LIKE :search_val
                 OR `media_ip` LIKE :search_val
                 '''
-        # ORDER BY must be emitted exactly once, and after any WHERE the search block
-        # appended -- an outer 'ORDER BY call_start_time DESC' on the UNION ALL query
-        # collided with the clause below and produced 'ORDER BY ... ORDER BY ...',
-        # which MariaDB rejects with 1064 and DataTables surfaces as an Ajax error.
+        # Column whitelist for safe ORDER BY injection; index is 1-based to match order_col.
+        # Must list the outer SELECT * columns in order: the 13 upstream columns plus
+        # media_ip, lrn, lcr_carrier and lcr_ocn added by the LCR fork. ORDER BY is
+        # emitted exactly once, after any WHERE the search block appended.
+        _CDR_COLUMNS = [
+            None,  # placeholder so index 1 → 'cdr_id'
+            'cdr_id', 'call_start_time', 'call_duration', 'call_direction',
+            'src_gwgroupid', 'src_gwgroupname', 'dst_gwgroupid', 'dst_gwgroupname',
+            'src_username', 'dst_username', 'src_address', 'dst_address', 'call_id',
+            'media_ip', 'lrn', 'lcr_carrier', 'lcr_ocn',
+        ]
         if filter_params['ordering']:
-            # DataTables sends a 0-based column index; order_col is that index + 1, a
-            # 1-based ordinal into the outer SELECT *, whose column order matches the
-            # cdrs.js columns array. It cannot be a bound parameter: a placeholder binds
-            # a VALUE, so 'ORDER BY :order_col' sorts by the constant 2 rather than by
-            # column 2, and the requested sort was silently ignored. The value is already
-            # int()-cast upstream; range-check it against the 17-column select and inline.
-            order_col = filter_params['order_col']
-            if not isinstance(order_col, int) or not 1 <= order_col <= 17:
-                order_col = 2
+            col_idx = filter_params['order_col']
+            order_col = _CDR_COLUMNS[col_idx] if isinstance(col_idx, int) and 0 < col_idx < len(_CDR_COLUMNS) else 'call_start_time'
             order_dir = 'DESC' if filter_params['order_dir'] == 'desc' else 'ASC'
-            sql = sql + f' ORDER BY {order_col} {order_dir}'
+            sql = sql + f' ORDER BY `{order_col}` {order_dir}, `cdr_id` {order_dir}'
         else:
-            # UNION ALL preserves no ordering of its own, so keep the deterministic
-            # newest-first default the table expects (cdrs.js: order [[1, 'desc']]).
-            sql = sql + ' ORDER BY call_start_time DESC'
+            # UNION ALL keeps no order of its own: newest first, as cdrs.js expects
+            sql = sql + ' ORDER BY `call_start_time` DESC, `cdr_id` DESC'
         if filter_params['paging']:
             sql_params['page_start'] = filter_params['page_start']
             sql_params['page_len'] = filter_params['page_len']
@@ -2918,6 +2915,9 @@ def getGatewayGroupCDRS(gwgroupid=None):
         raise ValueError(f"Unrecognized datetime format: {value!r}")
 
     dt_from = _parse_dt(request.args['dt_from']) if 'dt_from' in request.args else None
+    # dtfilter is a legacy alias for dt_from; ignored when dt_from is explicitly provided
+    if dt_from is None and 'dtfilter' in request.args:
+        dt_from = _parse_dt(request.args['dtfilter'])
     dt_to = _parse_dt(request.args['dt_to']) if 'dt_to' in request.args else None
     if 'nonCompletedCalls' in request.args:
         nonCompletedCalls = json.loads(request.args['nonCompletedCalls'])
