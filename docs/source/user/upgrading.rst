@@ -25,6 +25,27 @@ You can find the new passwords displayed; either on the CLI after completion, or
 .. image:: images/upgrading-log-02.png
         :align: center
 
+Root restores system files from the backups in ``/var/backups/dsiprouter``.
+Previous versions let the ``dsiprouter`` user write to that directory, so what it holds from then is moved to ``/var/backups/dsiprouter/untrusted.<random>`` by the upgrade.
+Nothing is restored from that directory, also not the system files that were saved when dSIPRouter was installed (package sources, DNS and network settings, motd).
+Review its content and move those files back to ``/var/backups/dsiprouter`` before dSIPRouter is uninstalled, otherwise the uninstall does not put them back.
+
+Upgrade to 0.793
+--------------------
+
+Upgrading from version 0.78, 0.79, 0.791, or 0.792 to 0.793 can be done using the auto upgrade feature via the UI or CLI.
+
+To upgrade using the UI click the "Upgrade Now" button:
+
+.. image:: images/upgrade_available.png
+        :align: center
+
+Or by using the CLI:
+
+.. code-block:: bash
+
+   dsiprouter upgrade -rel 0.793
+
 Upgrade to 0.78
 --------------------
 
