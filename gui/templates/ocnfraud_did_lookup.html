@@ -1,0 +1,259 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}OCN Fraud - DID Reputation Lookup{% endblock %}
+
+{% block custom_css %}
+<style>
+  .dl-empty { color: #999; font-style: italic; }
+  .dl-tn { font-family: monospace; font-weight: 600; }
+  .dl-note { background: #f7f7f9; border: 1px solid #e1e1e8; border-radius: 4px; padding: 12px 16px; margin-bottom: 18px; }
+  .dl-verdict { padding: 14px 18px; border-radius: 4px; margin-bottom: 18px; border: 1px solid; }
+  .dl-verdict h4 { margin: 0 0 4px; }
+  .dl-verdict .dl-sub { font-size: 12px; }
+  .dl-spam    { background: #f2dede; border-color: #ebccd1; color: #a94442; }
+  .dl-caution { background: #fcf8e3; border-color: #faebcc; color: #8a6d3b; }
+  .dl-clean   { background: #dff0d8; border-color: #d6e9c6; color: #3c763d; }
+  .dl-unknown { background: #f5f5f5; border-color: #ddd;    color: #555; }
+  .dl-panel { border: 1px solid #e1e1e8; border-radius: 4px; margin-bottom: 16px; }
+  .dl-panel h5 { margin: 0; padding: 8px 14px; background: #f7f7f9; border-bottom: 1px solid #e1e1e8; font-weight: 600; }
+  .dl-panel table { margin: 0; }
+  .dl-panel td, .dl-panel th { padding: 5px 14px !important; font-size: 13px; border-top: none !important; }
+  .dl-panel th { width: 190px; color: #666; font-weight: normal; }
+  .dl-raw { font-family: monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all;
+            max-height: 380px; overflow: auto; background: #f7f7f9; padding: 10px; border: 1px solid #e1e1e8; }
+  .dl-cols { display: flex; flex-wrap: wrap; gap: 0 18px; }
+  .dl-cols > div { flex: 1 1 460px; min-width: 0; }
+</style>
+{% endblock %}
+
+{% block body %}
+
+{# Renders a value, or a clearly-marked placeholder. Never renders an empty cell:
+   "nothing here" and "we did not ask" look identical when a cell is just blank,
+   and those mean very different things on this page. #}
+{% macro val(v, missing='&mdash;') -%}
+  {% if v is not defined or v is none or v == '' %}<span class="dl-empty">{{ missing | safe }}</span>{% else %}{{ v }}{% endif %}
+{%- endmacro %}
+
+  <div class="col-md-12">
+    <p><a href="/ocnfraud/spam">&larr; Back to Caller ID Spam List</a></p>
+    <h4>DID Reputation Lookup</h4>
+
+    <div class="dl-note">
+      <p style="margin:0 0 8px">Looks one caller ID up against CallerAPI: Hiya's handset profile, YouMail
+      and Blacklist Alliance listings, FTC-style complaint history, Do-Not-Originate status, and
+      LERG/routing data.</p>
+      <p style="margin:0; font-size:12px; color:#666">
+      <strong>Each uncached lookup costs 1 CallerAPI credit.</strong> This is the only page in the GUI that
+      spends one &mdash; the spam list's Reputation column is read from cache and never dips. Cached answers
+      are reused for 90 days; untick the box below to force a fresh one, which is what you want when
+      re-checking a number after reporting it &mdash; or whenever you are about to act on a reading and the
+      &ldquo;as of&rdquo; date is old.
+      <br/>This is <em>third-party opinion, not proof</em>. It says what the ecosystem thinks of a number,
+      not who signed the call (STIR/SHAKEN) or who hosts it (the LRN dip). A brand-new number bought for
+      exactly this purpose reads clean.</p>
+    </div>
+
+    {% if not configured %}
+    <div class="alert alert-warning">
+      <strong>No CallerAPI key is configured.</strong> Set <code>CALLERAPI_API_KEY</code> in
+      <code>/etc/dsiprouter/gui/settings.py</code> and restart dSIPRouter before lookups will work.
+    </div>
+    {% endif %}
+
+    <form action="/ocnfraud/did-lookup" method="POST" class="form-inline" style="margin-bottom:22px">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+      <div class="form-group">
+        <label for="dl_phone">Caller #</label>
+        <input type="text" class="form-control" id="dl_phone" name="phone" size="20"
+               placeholder="12065550101" value="{{ phone or '' }}" required {% if not configured %}disabled{% endif %}/>
+      </div>
+      <div class="checkbox" style="margin-left:14px">
+        <label><input type="checkbox" name="use_cache" checked {% if not configured %}disabled{% endif %}/>
+        Use cached result if under 90 days old</label>
+      </div>
+      <div class="checkbox" style="margin-left:14px">
+        <label><input type="checkbox" name="hlr" {% if not configured %}disabled{% endif %}/>
+        Include HLR carrier data</label>
+      </div>
+      <button type="submit" class="btn btn-primary" style="margin-left:14px"
+              {% if not configured %}disabled{% endif %}>Look up</button>
+      <p class="help-block" style="margin-top:6px">NANP numbers only.</p>
+    </form>
+
+    {% if row %}
+      {% set p = payload %}
+
+      {% if row.lookup_error %}
+      <div class="dl-verdict dl-unknown">
+        <h4>Lookup failed</h4>
+        <div class="dl-sub">{{ row.lookup_error }}</div>
+        <div class="dl-sub" style="margin-top:6px">Nothing is known about this number as a result &mdash;
+        this is <strong>not</strong> the same as a clean result. An HTTP 401 means the API key is wrong;
+        402 means the CallerAPI account is out of credits.</div>
+      </div>
+      {% else %}
+
+      {% if row.refresh_error %}
+      <div class="alert alert-warning">
+        <strong>Refresh failed &mdash; showing the last known good reading.</strong>
+        {{ row.refresh_error }}
+        <br/><small>The previous result was kept rather than overwritten, so what follows is real but
+        dated {{ row.looked_up_at }}. An HTTP 401 means the API key is wrong; 402 means the CallerAPI
+        account is out of credits &mdash; neither is anything to do with this number.</small>
+      </div>
+      {% endif %}
+
+      <div class="dl-verdict dl-{{ row.risk }}">
+        <h4><span class="dl-tn">{{ row.orig_tn }}</span> &mdash; {{ row.risk | upper }}</h4>
+        <div class="dl-sub">
+          {% if row.risk == 'spam' %}Positively listed by at least one source below.
+          {% elif row.risk == 'caution' %}Complaints on file or a Hiya warning, but no standing listing.
+          {% elif row.risk == 'clean' %}Nobody has flagged this number. That is not the same as
+            &ldquo;not a spammer&rdquo; &mdash; an unused number reads clean too.
+          {% else %}No usable answer.{% endif %}
+        </div>
+        <div class="dl-sub" style="margin-top:6px">
+          Looked up {{ row.looked_up_at }}{% if row.refresh_error %} (refresh failed; this reading is unchanged){% elif used_cache %} (may be a cached result; untick the box above to force a fresh one){% else %} (fresh){% endif %}.
+        </div>
+      </div>
+
+      {% if row.dno_listed %}
+      <div class="alert alert-danger">
+        <strong>Do-Not-Originate ({{ row.dno_type or 'type unknown' }}).</strong> This number is registered as one
+        that should never place an outbound call, so any call presenting it as caller ID is spoofed by
+        definition. This is categorically stronger than the other signals on this page &mdash; it is a fact
+        about the number's registration, not an opinion about its behaviour.
+      </div>
+      {% endif %}
+
+      <div class="dl-cols">
+        <div>
+          <div class="dl-panel">
+            <h5>Hiya <small style="font-weight:normal">what a mobile handset shows for this number</small></h5>
+            <table class="table">
+              <tr><th>Display name</th><td>{{ val(row.hiya_display_name, 'no name shown') }}</td></tr>
+              <tr><th>Reputation level</th><td>{{ val(row.hiya_reputation_level) }}</td></tr>
+              <tr><th>Profile icon</th><td>{{ val(row.hiya_profile_icon) }}</td></tr>
+              <tr><th>Line type</th><td>{{ val(row.hiya_line_type) }}</td></tr>
+              <tr><th>Entity type</th><td>{{ val(row.hiya_entity_type) }}</td></tr>
+              <tr><th>Location</th><td>{{ val(row.hiya_location) }}</td></tr>
+              <tr><th>Profile tag</th><td style="font-family:monospace; font-size:11px">{{ val(row.hiya_profile_tag) }}</td></tr>
+            </table>
+          </div>
+
+          <div class="dl-panel">
+            <h5>Spam sources</h5>
+            <table class="table">
+              <tr><th>CallerAPI complaints</th>
+                  <td>{{ row.callerapi_complaints }}{% if row.callerapi_last_complaint %},
+                      most recent {{ row.callerapi_last_complaint }}{% endif %}</td></tr>
+              <tr><th>YouMail</th>
+                  <td>{% if row.youmail_listed %}<span class="label label-danger">listed</span>{% else %}<span class="dl-empty">not listed</span>{% endif %}</td></tr>
+              <tr><th>Blacklist Alliance</th>
+                  <td>{% if row.ba_listed %}<span class="label label-danger">listed</span>
+                      {% if row.ba_codes %}<br/><small>codes: {{ row.ba_codes }}</small>{% endif %}
+                      {% else %}<span class="dl-empty">not listed</span>{% endif %}</td></tr>
+              <tr><th>Do-Not-Originate</th>
+                  <td>{% if row.dno_listed %}<span class="label label-danger">listed ({{ row.dno_type }})</span>{% else %}<span class="dl-empty">not listed</span>{% endif %}</td></tr>
+            </table>
+          </div>
+        </div>
+
+        <div>
+          {% if p.lerg %}
+          <div class="dl-panel">
+            <h5>Routing / LERG <small style="font-weight:normal">from CallerAPI, alongside our own LRN dip</small></h5>
+            <table class="table">
+              <tr><th>NPA-NXX</th><td>{{ p.lerg.npa }}-{{ p.lerg.nxx }}</td></tr>
+              <tr><th>Company</th><td>{{ val(p.lerg.company) }}</td></tr>
+              <tr><th>OCN</th><td>{{ val(p.lerg.ocn) }}</td></tr>
+              <tr><th>Rate center</th><td>{{ val(p.lerg.rate_center) }}{% if p.lerg.state %}, {{ p.lerg.state }}{% endif %}</td></tr>
+              <tr><th>LATA</th><td>{{ val(p.lerg.lata) }}</td></tr>
+              <tr><th>Prefix type</th><td>{{ val(p.lerg.prefix_type) }}</td></tr>
+              <tr><th>Dialed / routing #</th><td>{{ val(p.tn) }} &rarr; {{ val(p.rn) }}</td></tr>
+            </table>
+          </div>
+          {% endif %}
+
+          {% if p.hlr %}
+          <div class="dl-panel">
+            <h5>HLR carrier data <small style="font-weight:normal">RouteAI</small></h5>
+            <table class="table">
+              <tr><th>Carrier</th><td>{{ val(p.hlr.network.carrier) }}{% if p.hlr.network.type %} ({{ p.hlr.network.type }}){% endif %}</td></tr>
+              <tr><th>OCN / SPID</th><td>{{ val(p.hlr.network.ocn) }} / {{ val(p.hlr.network.spid) }}</td></tr>
+              <tr><th>Ported</th>
+                  <td>{% if p.hlr.number.ported %}yes{% if p.hlr.number.ported_date %}, {{ p.hlr.number.ported_date }}{% endif %}
+                      {% if p.hlr.network.original %}<br/><small>originally {{ val(p.hlr.network.original.carrier) }}</small>{% endif %}
+                      {% else %}no{% endif %}</td></tr>
+              <tr><th>LRN</th><td>{{ val(p.hlr.number.lrn) }}</td></tr>
+              <tr><th>Timezone</th><td>{{ val(p.hlr.number.timezone) }}</td></tr>
+            </table>
+          </div>
+          {% endif %}
+
+          {% if p.errors %}
+          <div class="dl-panel">
+            <h5>Upstream sources that failed</h5>
+            <table class="table">
+              {% for source, message in p.errors.items() %}
+              <tr><th>{{ source }}</th><td>{{ message }}</td></tr>
+              {% endfor %}
+            </table>
+            <p style="padding:6px 14px 10px; margin:0; font-size:12px; color:#666">
+            These sections are missing from the result above rather than negative &mdash; the verdict was
+            reached without them.</p>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+
+      {# The decision this page exists to support. Pre-fills the reason with what
+         was actually found, so the spam list records the evidence and not just
+         "added from lookup" -- the same thing the candidate panel's buttons do. #}
+      {% set summary %}Reputation {{ row.risk }} ({{ row.looked_up_at }}):
+{%- if row.dno_listed %} DNO-listed ({{ row.dno_type }});{% endif %}
+{%- if row.hiya_display_name %} Hiya "{{ row.hiya_display_name }}"{% if row.hiya_reputation_level %}/{{ row.hiya_reputation_level }}{% endif %};{% endif %}
+{%- if row.youmail_listed %} YouMail listed;{% endif %}
+{%- if row.ba_listed %} Blacklist Alliance{% if row.ba_codes %} [{{ row.ba_codes }}]{% endif %};{% endif %}
+ {{ row.callerapi_complaints }} complaint{{ '' if row.callerapi_complaints == 1 else 's' }}{% endset %}
+
+      <div class="dl-panel" style="margin-top:4px">
+        <h5>Act on this</h5>
+        <div style="padding:12px 14px">
+          <p style="font-size:12px; color:#666; max-width:70em">Adds this caller ID to the spam list with the
+          findings above as the reason. Reputation alone is thin grounds for
+          <strong>confirmed</strong>, which hard-declines calls &mdash; prefer <strong>potential</strong>
+          unless our own traffic already agrees.</p>
+          <form action="/ocnfraud/spam/add" method="POST" class="form-inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+            <input type="hidden" name="orig_tn" value="{{ row.orig_tn }}"/>
+            <div class="form-group">
+              <label for="dl_tier">Tier</label>
+              <select class="form-control" id="dl_tier" name="tier">
+                <option value="potential" selected>potential</option>
+                <option value="confirmed">confirmed</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin-left:10px">
+              <label for="dl_reason">Reason</label>
+              <input type="text" class="form-control" id="dl_reason" name="reason" size="76"
+                     value="{{ summary | trim }}" required/>
+            </div>
+            <button type="submit" class="btn btn-warning" style="margin-left:10px">Add to spam list</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="dl-panel">
+        <h5>Raw response <small style="font-weight:normal">everything the API returned, cached with the row</small></h5>
+        <div style="padding:10px 14px">
+          <div class="dl-raw">{{ p | tojson(indent=2) }}</div>
+        </div>
+      </div>
+
+      {% endif %}
+    {% endif %}
+  </div>
+
+{% endblock %}

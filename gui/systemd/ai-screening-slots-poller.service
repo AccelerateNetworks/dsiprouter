@@ -1,0 +1,14 @@
+[Unit]
+Description=AI screening: poll GPU orchestrator /slots and push to Kamailio htable
+After=network-online.target mysql.service kamailio.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dsiprouter
+ExecStart=/opt/dsiprouter/venv/bin/python3 /opt/dsiprouter/gui/ai_screening_slots_poller.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

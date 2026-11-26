@@ -1,0 +1,93 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}AI Screening Outcomes{% endblock %}
+
+{% block custom_css %}
+<style>
+  .ais-summary td, .ais-summary th { padding: 2px 12px 2px 0; }
+  .ais-transcript { width: 320px; max-height: 6.5em; overflow-y: auto; white-space: pre-wrap; font-size: 11px; }
+  .ais-flags { max-width: 220px; overflow-x: auto; white-space: nowrap; font-family: monospace; font-size: 10px; }
+  .ais-muted { color: #888; }
+  .ais-table td { vertical-align: top; }
+</style>
+{% endblock %}
+
+{% block body %}
+  <div class="col-md-12">
+    <h4>🤖 AI Screening Outcomes</h4>
+    <p>Each AI screening verdict (from <code>ai_screening_result</code>, written by gpu.example.net) next to
+       what Kamailio did with the call afterwards. A <strong>legit</strong> call is bridged back to this SBC as a new
+       call and routed again: <strong>Routed To</strong> is where it went, and whether that was a real route or Rule 67's
+       hard-forward line ({{ rule67_display }}). The bridge-back call is matched <em>exact</em> by its X-AI-Call-Id header
+       (captured since 2026-10-18), else <em>by caller &amp; time</em> (same caller, within 30 s of the verdict, from
+       the screening host). A bridge-back rejected by one of this SBC's own rules leaves no accounting record and
+       shows the same as one that never arrived.</p>
+
+    <form class="form-inline" method="GET" action="/ai-screening/outcomes" style="margin-bottom: 10px;">
+      <label>Verdict</label>
+      <select class="form-control input-sm" name="verdict">
+        <option value="" {% if not verdict %}selected{% endif %}>All</option>
+        {% for v, n in summary.verdicts %}<option value="{{ v }}" {% if verdict == v %}selected{% endif %}>{{ v }} ({{ n }})</option>{% endfor %}
+      </select>
+      <label>Show</label>
+      <input class="form-control input-sm" type="number" name="limit" value="{{ limit }}" min="10" max="5000" style="width: 90px;">
+      <button type="submit" class="btn btn-default btn-sm">Apply</button>
+    </form>
+
+    <table class="ais-summary">
+      <tr><th>Verdicts shown</th><td>{{ summary.total }}{% for v, n in summary.verdicts %} &middot; {{ v }} {{ n }}{% endfor %}</td></tr>
+      {% if summary.legit %}
+      <tr><th>Legit</th><td>{{ summary.legit }}</td></tr>
+      <tr><th>&nbsp;&nbsp;bridged back</th><td>{{ summary.legit_bridged }} ({{ summary.legit_bridged_exact }} matched exactly by header)</td></tr>
+      <tr><th>&nbsp;&nbsp;&nbsp;&nbsp;routed to Rule 67 line</th><td>{{ summary.legit_rule67 }}</td></tr>
+      <tr><th>&nbsp;&nbsp;&nbsp;&nbsp;routed to a real route</th><td>{{ summary.legit_real_route }}</td></tr>
+      <tr><th>&nbsp;&nbsp;&nbsp;&nbsp;answered / failed</th><td>{{ summary.legit_answered }} / {{ summary.legit_failed }}</td></tr>
+      <tr><th>&nbsp;&nbsp;no bridge-back seen</th><td>{{ summary.legit_no_bridge }} ({{ summary.legit_abandoned }} because the caller hung up during screening)</td></tr>
+      {% endif %}
+    </table>
+
+    <table class="table table-striped table-condensed ais-table" style="margin-top: 15px;">
+      <thead>
+        <tr>
+          <th>Verdict Time</th><th>Caller</th><th>Dialed</th><th>Signed By</th><th>Stage 1</th><th>Verdict</th>
+          <th>Bridged Back</th><th>Routed To</th><th>Outcome</th><th>Screening</th><th>Compliance Flags</th><th>Transcript</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td>{{ r.created_at }}</td>
+          <td>{{ r.caller | tn10 }}{% if r.caller_name %}<br><small>{{ r.caller_name }}</small>{% endif %}</td>
+          <td>{{ r.dialed | tn10 if r.dialed else '' }}</td>
+          <td>{% if r.original_shaken %}{{ r.original_shaken.ocn_code or '?' }} / {{ r.original_shaken.attest }}{% elif r.original %}<span class="ais-muted">unsigned</span>{% endif %}</td>
+          <td>{{ r.stage1_classification }}</td>
+          <td><strong>{{ r.stage2_classification or '' }}</strong>{% if r.consent_invalid_override %}<br><small>consent invalid</small>{% endif %}</td>
+          <td>
+            {% if r.bridge %}yes <small class="ais-muted">({% if r.match == 'exact' %}exact{% else %}by caller &amp; time{% endif %})</small>
+            {% elif r.abandoned %}<span class="ais-muted">no &mdash; caller hung up during screening</span>
+            {% elif r.stage2_classification == 'legit' %}<span class="label label-warning">no bridge-back seen</span>
+            {% else %}<span class="ais-muted">no</span>{% endif %}
+          </td>
+          <td>
+            {% if r.bridge %}{{ r.routed_to | tn10 }}
+              {% if r.routed_rule67 %}<span class="label label-default">Rule 67 line</span>{% else %}<span class="label label-success">Real Route</span>{% endif %}
+            {% endif %}
+          </td>
+          <td>
+            {% if r.bridge %}
+              {% if r.failure %}<span class="label label-danger">{{ r.failure }}</span>
+              {% elif r.answered %}answered{% if r.talk_duration is not none %}, {{ r.talk_duration }}s{% endif %}
+              {% else %}<span class="ais-muted">{{ r.bridge.sip_code }}</span>{% endif %}
+            {% endif %}
+          </td>
+          <td>{% if r.screening_duration_s is not none %}{{ r.screening_duration_s }}s{% elif r.screen_secs is not none %}<span class="ais-muted">~{{ r.screen_secs }}s</span>{% endif %}</td>
+          <td><div class="ais-flags">{{ r.compliance_flags or '' }}</div></td>
+          <td><div class="ais-transcript">{{ r.transcript or '' }}</div></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="12" class="ais-muted">No screening results yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

@@ -53,6 +53,16 @@ from util.parse_json import CreateEncoder
 from util.persistence import updatePersistentState, setPersistentState
 from util.pyasync import process
 from modules.upgrade import UpdateUtils
+from modules.ocnfraud import registry as ocnfraud_registry, report as ocnfraud_report, \
+    escalation as ocnfraud_escalation, ocn_block as ocnfraud_block, detect as ocnfraud_detect, \
+    analytics as ocnfraud_analytics, rmd as ocnfraud_rmd, signer_flip as ocnfraud_signer_flip, \
+    tn_mismatch as ocnfraud_tn_mismatch, cert_spc as ocnfraud_cert_spc, caller_block as ocnfraud_caller_block, \
+    tn_spam as ocnfraud_tn_spam, call_flags as ocnfraud_call_flags, \
+    did_reputation as ocnfraud_did_reputation
+# after the ocnfraud imports on purpose: modules/ai_screening/__init__.py puts
+# its own dir first on sys.path, and it has its own (different) db.py and
+# htable_reload.py -- ocnfraud's must already be imported/cached by then
+from modules.ai_screening import outcomes as ai_screening_outcomes
 import settings
 
 # TODO: unit testing per component
@@ -2005,6 +2015,966 @@ def addUpdateStirShaken():
         return showError(type=error)
 
 
+@app.route('/ocnfraud')
+def displayOcnFraud(draft=None, draft_error=None, rmd_ocn_code=None, rmd_search_name=None, rmd_results=None):
+    """
+    Display OCN registry, cert URL mappings, open escalations, the enforced
+    blocklist, analytics over every captured signed call, and any
+    newly-flagged signers (known or not) not yet in the registry
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        # detection/analytics are best-effort on this page -- a query hiccup
+        # here shouldn't block viewing/managing the registry and blocklist
+        try:
+            review = ocnfraud_detect.run()['review']
+        except Exception as ex:
+            debugException(ex)
+            review = []
+
+        try:
+            signers = ocnfraud_detect.signer_stats()
+        except Exception as ex:
+            debugException(ex)
+            signers = []
+
+        try:
+            call_summary = ocnfraud_analytics.summary()
+            recent_calls = ocnfraud_analytics.recent_calls()
+        except Exception as ex:
+            debugException(ex)
+            call_summary = None
+            recent_calls = []
+
+        try:
+            signer_flips = ocnfraud_signer_flip.list_flips()
+        except Exception as ex:
+            debugException(ex)
+            signer_flips = []
+
+        try:
+            tn_mismatches = ocnfraud_tn_mismatch.list_mismatches()
+        except Exception as ex:
+            debugException(ex)
+            tn_mismatches = []
+
+        return render_template(
+            'ocnfraud.html',
+            registry=ocnfraud_registry.list_registry(),
+            cert_map_count=ocnfraud_registry.count_cert_map(),
+            escalations=ocnfraud_escalation.list_open(),
+            blocklist=ocnfraud_registry.list_blocklist(),
+            caller_blocklist=ocnfraud_caller_block.list_blocklist(),
+            review=review,
+            signers=signers,
+            call_summary=call_summary,
+            recent_calls=recent_calls,
+            signer_flips=signer_flips,
+            tn_mismatches=tn_mismatches,
+            draft=draft,
+            draft_error=draft_error,
+            rmd_ocn_code=rmd_ocn_code,
+            rmd_search_name=rmd_search_name,
+            rmd_results=rmd_results,
+        )
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/signer-calls')
+def displayOcnFraudSignerCalls():
+    """
+    Drill-down: every captured call (time, caller #, callee #, attest,
+    identity JWT) for one signer -- an OCN, or an unmapped cert's raw x5u --
+    linked from the "All Signers" and "New OCNs Matching the Fraud
+    Signature" tables on the main /ocnfraud page.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        ocn_code = request.args.get('ocn_code', '').strip()
+        x5u = request.args.get('x5u', '').strip()
+        # Optional caller-ID scope, used by the links from the Caller ID Spam
+        # List -- see analytics.calls_for_signer().
+        orig_tn = request.args.get('orig_tn', '').strip()
+        # Optional carrier-of-record filter (LRN dip, dsip_lrn_cache.lec_name),
+        # e.g. from the carrier-search page's "Signed By" link -- narrows this
+        # signer's calls to just the ones from a given caller-ID carrier.
+        carrier_filter = request.args.get('carrier', '').strip()
+
+        # No time bound: this page shows a signer's whole capture history, not
+        # a "what's happening now" dashboard -- signer_limit below is the only
+        # cap, same reasoning already applied to orig_tn/carrier-scoped views.
+        calls = ocnfraud_analytics.calls_for_signer(
+            ocn_code=ocn_code or None,
+            x5u=x5u or None,
+            orig_tn=orig_tn or None,
+            carrier=carrier_filter or None,
+            window_hours=None,
+        )
+
+        # Mark rows already flagged as escalation evidence (see call_flags.py)
+        # -- only meaningful once the signer resolves to an OCN, since
+        # ocn_flagged_calls/report.py's evidence generation are OCN-keyed
+        flags = ocnfraud_call_flags.flags_for_ocn(ocn_code) if ocn_code else {}
+        for row in calls:
+            row['flag_reason'] = flags.get(row['callid'])
+
+        # Carrier name + registry status, for the "Add to OCN Registry" button
+        # below -- registry name if it's already registered, otherwise a
+        # best-effort name decoded from the signing cert (cache-only lookup,
+        # no live HTTPS fetch on this page-render path -- see
+        # cert_spc.get_cached_subject_name()).
+        registry_row = ocnfraud_registry.get_registry(ocn_code) if ocn_code else None
+        if registry_row:
+            carrier_name = registry_row['carrier_name']
+        else:
+            lookup_x5u = x5u or (calls[0]['x5u'] if calls else '')
+            carrier_name = ocnfraud_cert_spc.get_cached_subject_name(lookup_x5u) if lookup_x5u else ''
+
+        return render_template(
+            'ocnfraud_signer.html',
+            ocn_code=ocn_code,
+            x5u=x5u,
+            orig_tn=orig_tn,
+            carrier_filter=carrier_filter,
+            calls=calls,
+            carrier_name=carrier_name,
+            is_registered=registry_row is not None,
+            signer_limit=ocnfraud_analytics.SIGNER_LIMIT,
+        )
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/flag-call', methods=['POST'])
+def flagOcnCall():
+    """
+    Manually flags a call that reached a real inbound route as citable
+    escalation evidence anyway, with a human-supplied reason (e.g. "Invalid
+    phone number") -- see call_flags.py/report.py's EVIDENCE_SQL docstring
+    for why a real-route call is normally excluded and what makes this a
+    deliberate exception. Redirects back to the same signer's call list.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_call_flags.flag_call(
+            callid=form['callid'],
+            ocn_code=form['ocn_code'],
+            reason=form['reason'],
+            flagged_by=session.get('username', 'unknown'),
+        )
+        return redirect(_signerCallsUrl(form))
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/unflag-call', methods=['POST'])
+def unflagOcnCall():
+    """Reverses a call flag (e.g. flagged in error). Redirects back to the same signer's call list."""
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_call_flags.unflag_call(form['callid'])
+        return redirect(_signerCallsUrl(form))
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+def _signerCallsUrl(form):
+    # keep the page's carrier/caller filters across a no-JS flag/unflag round trip
+    if form.get('return_to') == 'carrier-search':
+        return url_for('displayOcnFraudCarrierSearch', carrier=form.get('carrier', ''))
+    params = {'ocn_code': form.get('ocn_code', '')}
+    for key in ('carrier', 'orig_tn'):
+        if form.get(key):
+            params[key] = form[key]
+    return url_for('displayOcnFraudSignerCalls', **params)
+
+
+@app.route('/ocnfraud/flag-calls', methods=['POST'])
+def flagOcnCallsBulk():
+    """
+    Bulk, no-reload form of /ocnfraud/flag-call for the signer-calls page:
+    one reason applied to every checked callid. Returns JSON.
+    """
+    if not session.get('logged_in'):
+        return Response(json.dumps({'error': 'not logged in'}), status=401, mimetype='application/json')
+    try:
+        # ocn_code is optional: the signer-calls page sends it to restrict to
+        # that signer; carrier search spans many signers and omits it, and
+        # each call is then filed under its own signing OCN server-side
+        ocn_code = request.form.get('ocn_code', '').strip() or None
+        reason = request.form.get('reason', '').strip()
+        callids = [c.strip() for c in request.form.getlist('callid')]
+        if not reason or not callids:
+            return Response(json.dumps({'error': 'a reason and at least one call are required'}),
+                            status=400, mimetype='application/json')
+        flagged = ocnfraud_call_flags.flag_calls(
+            callids=callids, ocn_code=ocn_code, reason=reason[:255],
+            flagged_by=session.get('username', 'unknown'),
+        )
+        return Response(json.dumps({'flagged': flagged, 'reason': reason[:255]}), mimetype='application/json')
+    except Exception as ex:
+        debugException(ex)
+        return Response(json.dumps({'error': 'server error'}), status=500, mimetype='application/json')
+
+
+@app.route('/ocnfraud/unflag-calls', methods=['POST'])
+def unflagOcnCallsBulk():
+    """Bulk, no-reload form of /ocnfraud/unflag-call. Returns JSON."""
+    if not session.get('logged_in'):
+        return Response(json.dumps({'error': 'not logged in'}), status=401, mimetype='application/json')
+    try:
+        callids = [c.strip() for c in request.form.getlist('callid')]
+        if not callids:
+            return Response(json.dumps({'error': 'at least one call is required'}), status=400, mimetype='application/json')
+        removed = ocnfraud_call_flags.unflag_calls(callids)
+        return Response(json.dumps({'unflagged': callids, 'removed': removed}), mimetype='application/json')
+    except Exception as ex:
+        debugException(ex)
+        return Response(json.dumps({'error': 'server error'}), status=500, mimetype='application/json')
+
+
+@app.route('/ocnfraud/carrier-search')
+def displayOcnFraudCarrierSearch():
+    """
+    Search captured calls by the calling number's carrier of record (LRN
+    dip, dsip_lrn_cache.lec_name) -- e.g. "Qwest" -- and show how each was
+    attested. A different axis from /ocnfraud/signer-calls: that page is
+    scoped to one signer, this one spans every signer that has ever
+    presented a number belonging to the searched carrier as caller ID.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        carrier = request.args.get('carrier', '').strip()
+        calls = ocnfraud_analytics.calls_by_carrier(carrier) if carrier else []
+        flags = ocnfraud_call_flags.flags_for_callids([row['callid'] for row in calls])
+        for row in calls:
+            row['flag_reason'] = flags.get(row['callid'])
+
+        return render_template(
+            'ocnfraud_carrier_search.html',
+            carrier=carrier,
+            calls=calls,
+            search_limit=ocnfraud_analytics.CARRIER_SEARCH_LIMIT,
+        )
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/spam')
+def displayOcnFraudSpam():
+    """
+    Manage the two-tier, attestation-aware caller-ID spam list
+    (dsip_tn_spam_list). Shows both tiers, what the list has actually done
+    (dsip_tn_spam_event), and a candidate panel of callers that match the
+    spam profile but are not on the list yet -- see tn_spam.candidates() for
+    exactly what qualifies and, more importantly, what is excluded.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        entries = ocnfraud_tn_spam.list_entries()
+        candidates = ocnfraud_tn_spam.candidates()
+        # Who signed for each caller ID, one query per table rather than per row.
+        # This is our own capture history, not a third-party opinion like the
+        # reputation column -- it is the strongest thing on this page, because it
+        # names the carrier that actually vouched for the traffic.
+        ocnfraud_tn_spam.attach_signers(entries)
+        ocnfraud_tn_spam.attach_signers(candidates)
+        # The reputation columns come from the LEFT JOIN in tn_spam's queries --
+        # cache reads only. This page must never trigger a lookup: it renders up
+        # to ~80 numbers, and at 1 CallerAPI credit each that would be a bill per
+        # refresh, per operator. Warming is the cron job's business; the manual
+        # page is where a human spends a credit on purpose.
+        return render_template(
+            'ocnfraud_spam.html',
+            confirmed=[r for r in entries if r['tier'] == 'confirmed'],
+            potential=[r for r in entries if r['tier'] == 'potential'],
+            events=ocnfraud_tn_spam.recent_events(hours=24),
+            candidates=candidates,
+            reputation_configured=ocnfraud_did_reputation.configured(),
+        )
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/spam/add', methods=['POST'])
+def addOcnFraudSpam():
+    """
+    Add a caller ID to the spam list, or move an existing one between tiers.
+    Also the promote/demote path -- those are the same write with a different
+    tier, so they share one endpoint rather than three near-identical ones.
+
+    A reload failure is surfaced but never loses the write: the row is the
+    durable record and the htable picks it up on the next reload or restart.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        try:
+            ocnfraud_tn_spam.add(
+                tn=form['orig_tn'],
+                tier=form.get('tier', 'potential'),
+                reason=form.get('reason', ''),
+                added_by=session.get('username', 'gui'),
+            )
+        except ValueError as ex:
+            # a non-NANP number or bad tier -- the operator's input is wrong, not
+            # the server, so say so rather than rendering a 500
+            return showError(type='http', code=400, msg=str(ex))
+
+        return redirect(url_for('displayOcnFraudSpam'))
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/spam/remove', methods=['POST'])
+def removeOcnFraudSpam():
+    """Remove a caller ID from the spam list entirely and reload the htable."""
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        try:
+            ocnfraud_tn_spam.remove(tn=form['orig_tn'])
+        except ValueError as ex:
+            return showError(type='http', code=400, msg=str(ex))
+
+        return redirect(url_for('displayOcnFraudSpam'))
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ai-screening/outcomes')
+def displayAiScreeningOutcomes():
+    """
+    AI screening verdicts (ai_screening_result, written by the GPU
+    orchestrator) next to what Kamailio did with each call afterwards --
+    see modules/ai_screening/outcomes.py.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        verdict = request.args.get('verdict', '').strip() or None
+        try:
+            limit = max(10, min(5000, int(request.args.get('limit') or ai_screening_outcomes.DEFAULT_LIMIT)))
+        except ValueError:
+            raise http_exceptions.BadRequest("limit must be a number")
+
+        rows, summary = ai_screening_outcomes.list_outcomes(limit=limit, verdict=verdict)
+        return render_template('ai_screening_outcomes.html', rows=rows, summary=summary,
+                               verdict=verdict, limit=limit, rule67_display='425-555-0100')
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/did-lookup', methods=['GET', 'POST'])
+def lookupDidReputation():
+    """
+    Manual, one-number DID reputation lookup against CallerAPI.
+
+    GET renders an empty form and spends nothing. POST is the only path in the
+    GUI that deliberately buys a lookup (1 credit), which is why it is a
+    separate page rather than a button on /ocnfraud/spam: a lookup is an action
+    an operator takes, not a side effect of viewing a table.
+
+    "Use cached if recent" is the default. Unticking it forces a re-buy, for the
+    case that actually matters here -- re-checking a number after reporting it,
+    where the whole point is to see whether the answer has changed.
+
+    Nothing here writes to the spam list. If the operator decides the number
+    belongs on it, the result panel posts to the existing /ocnfraud/spam/add
+    with the reputation summary pre-filled as the reason, so the evidence and
+    the decision stay in one place.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        if request.method == 'GET':
+            return render_template(
+                'ocnfraud_did_lookup.html',
+                configured=ocnfraud_did_reputation.configured(),
+            )
+
+        form = stripDictVals(request.form.to_dict())
+        phone = form.get('phone', '').strip()
+        use_cache = form.get('use_cache') == 'on'
+        want_hlr = form.get('hlr') == 'on'
+
+        # Reject a non-NANP number before spending anything on it, and say so as
+        # a 400 -- the operator's input is wrong, not the server. Same split
+        # addOcnFraudSpam() makes.
+        if ocnfraud_did_reputation.normalize_tn(phone) is None:
+            return showError(type='http', code=400,
+                             msg=f'{phone!r} is not a NANP number')
+
+        if not ocnfraud_did_reputation.configured():
+            return render_template(
+                'ocnfraud_did_lookup.html',
+                configured=False,
+                phone=phone,
+            )
+
+        row = ocnfraud_did_reputation.lookup(phone, force=not use_cache, hlr=want_hlr)
+        return render_template(
+            'ocnfraud_did_lookup.html',
+            configured=True,
+            phone=phone,
+            row=row,
+            payload=ocnfraud_did_reputation.parsed_payload(row),
+            used_cache=use_cache,
+        )
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/registry', methods=['POST'])
+def addOcnRegistry():
+    """
+    Add or update an OCN's registry entry (carrier name, robocall mitigation contact, notes)
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_registry.add_or_update_registry(
+            ocn_code=form['ocn_code'],
+            carrier_name=form['carrier_name'],
+            contact_name=form.get('contact_name', ''),
+            contact_email=form.get('contact_email', ''),
+            notes=form.get('notes', ''),
+        )
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/rmd-lookup', methods=['POST'])
+def lookupOcnRmdContact():
+    """
+    Search the cached FCC RMD by business name for a given OCN's registered
+    carrier -- or an override name, since a carrier's RMD legal name often
+    doesn't match how we know them (e.g. "carrier.example" vs "Example Carrier Inc"). Renders
+    candidates for a human to review; nothing here writes to ocn_registry.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocn_code = form['ocn_code']
+        search_name = form.get('search_name', '').strip()
+
+        if not search_name:
+            existing = ocnfraud_registry.get_registry(ocn_code)
+            search_name = existing['carrier_name'] if existing else ''
+
+        results = ocnfraud_rmd.search_by_business_name(search_name)
+        return displayOcnFraud(rmd_ocn_code=ocn_code, rmd_search_name=search_name, rmd_results=results)
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/registry/apply-rmd', methods=['POST'])
+def applyOcnRmdContact():
+    """
+    Applies one chosen RMD candidate's business name/contact name/email/phone/
+    address to an OCN's registry entry. A deliberate separate action from the
+    basic add/update form -- the human picked this specific candidate after
+    seeing the full record, not just the top search hit.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocn_code = form['ocn_code']
+        existing = ocnfraud_registry.get_registry(ocn_code)
+        if existing is None:
+            raise http_exceptions.BadRequest(f"{ocn_code} is not in ocn_registry yet")
+
+        ocnfraud_registry.add_or_update_registry(
+            ocn_code=ocn_code,
+            # the RMD's legal business name replaces whatever informal/working
+            # name was on file -- that's the whole point of applying an RMD
+            # match. Still falls back to the existing name if this candidate
+            # somehow has none, rather than blanking it.
+            carrier_name=form.get('business_name', '') or existing['carrier_name'],
+            contact_name=form.get('contact_name', ''),
+            # this candidate's RMD record may itself have no email set -- don't
+            # let an empty value here wipe out an email from an earlier source
+            contact_email=form.get('contact_email', '') or existing['robocall_mitigation_contact_email'],
+            contact_phone=form.get('contact_phone', ''),
+            contact_address=form.get('contact_address', ''),
+            registered_agent_email=existing['registered_agent_email'],
+            notes=existing['notes'],
+        )
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/certmap', methods=['POST'])
+def addOcnCertMap():
+    """
+    Add or update an x5u (cert URL) -> OCN mapping, and reload the live
+    ocncertmap htable so it takes effect on the next call immediately
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_registry.add_cert_map(x5u=form['x5u'], ocn_code=form['ocn_code'])
+        ocnfraud_registry.reload_cert_map_htable()
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/certmap/remove', methods=['POST'])
+def removeOcnCertMap():
+    """Remove an x5u -> OCN mapping and reload the live ocncertmap htable"""
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        wants_json = request.headers.get('Accept') == 'application/json'
+        ocnfraud_registry.remove_cert_map(x5u=form['x5u'])
+        try:
+            ocnfraud_registry.reload_cert_map_htable()
+        except RuntimeError as ex:
+            if wants_json:
+                return Response(json.dumps({'removed': form['x5u'], 'warning': str(ex)}), mimetype='application/json')
+            raise
+        if wants_json:
+            return Response(json.dumps({'removed': form['x5u']}), mimetype='application/json')
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        if request.headers.get('Accept') == 'application/json':
+            return Response(json.dumps({'error': 'server error'}), status=500, mimetype='application/json')
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/certmap/list')
+def listOcnCertMap():
+    """
+    The Cert URL Mappings table as an HTML fragment, fetched by /ocnfraud only
+    when that section is expanded -- 2,000+ rows (and their last-seen lookup)
+    were most of the main page's size and part of its load time.
+    """
+    if not session.get('logged_in'):
+        return Response('not logged in', status=401)
+    try:
+        return render_template('ocnfraud_certmap_list.html', cert_map=ocnfraud_registry.list_cert_map())
+    except Exception as ex:
+        debugException(ex)
+        return Response('Could not load cert mappings', status=500)
+
+
+@app.route('/ocnfraud/draft', methods=['GET'])
+def displayOcnDraft():
+    """
+    Generate (but never send) an escalation email draft for an OCN, on its
+    own page so the OCN is in the URL (bookmarkable/shareable) and the
+    draft doesn't wait on the main /ocnfraud page's analytics queries.
+
+    ?ocn_code=<OCN>[&kind=mismatch][&limit=N] -- kind=mismatch uses the
+    attested-vs-actual caller ID mismatch template (tn_mismatch.py /
+    email_template.render_mismatch_email) instead of the unsolicited-calls one.
+    `limit` caps only the automatic evidence; every manually flagged call is
+    always included (see report.generate()).
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        ocn_code = request.args.get('ocn_code', '').strip()
+        kind = 'mismatch' if request.args.get('kind') == 'mismatch' else 'unsolicited'
+        if not ocn_code:
+            raise http_exceptions.BadRequest("ocn_code is required, e.g. /ocnfraud/draft?ocn_code=892K")
+        try:
+            limit = int(request.args.get('limit') or 10)
+        except ValueError:
+            raise http_exceptions.BadRequest("limit must be a number")
+
+        draft = draft_error = None
+        try:
+            if kind == 'mismatch':
+                draft = ocnfraud_report.generate_mismatch_report(ocn_code, limit=limit)
+            else:
+                draft = ocnfraud_report.generate(ocn_code, limit=limit)
+        except ValueError as ex:
+            draft_error = f"Could not generate draft: {ex}"
+
+        return render_template('ocnfraud_draft.html', ocn_code=ocn_code, kind=kind,
+                               draft=draft, draft_error=draft_error)
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+# Old POST endpoints, kept so any bookmarked/in-flight form still lands on the new page.
+@app.route('/ocnfraud/draft', methods=['POST'])
+def generateOcnDraft():
+    if not session.get('logged_in'):
+        return redirect(url_for('index'))
+    return redirect(url_for('displayOcnDraft', ocn_code=request.form.get('ocn_code', '').strip()))
+
+
+@app.route('/ocnfraud/draft/mismatch', methods=['POST'])
+def generateOcnMismatchDraft():
+    if not session.get('logged_in'):
+        return redirect(url_for('index'))
+    return redirect(url_for('displayOcnDraft', ocn_code=request.form.get('ocn_code', '').strip(), kind='mismatch'))
+
+
+@app.route('/ocnfraud/escalation/open', methods=['POST'])
+def openOcnEscalation():
+    """
+    Start (or renew) the 8-day escalation clock for an OCN. Only meant to be
+    clicked after the drafted notice email has actually been sent by hand.
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        try:
+            ocnfraud_escalation.open_escalation(form['ocn_code'])
+            return displayOcnFraud()
+        except ValueError as ex:
+            return displayOcnFraud(draft_error=f"Could not open escalation: {ex}")
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/escalation/resolve', methods=['POST'])
+def resolveOcnEscalation():
+    """Mark an open escalation resolved (carrier responded satisfactorily, no block needed)"""
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_escalation.resolve(form['ocn_code'], status='RESOLVED')
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/block', methods=['POST'])
+def blockOcnRoute():
+    """
+    The only GUI action that enforces a block on live traffic -- writes
+    ocn_blocklist and reloads the live ocnblock htable immediately. Requires
+    a reason and is confirmed client-side before submit (see ocnfraud.html).
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_block.block(
+            ocn_code=form['ocn_code'],
+            blocked_by=session.get('username', 'unknown'),
+            reason=form['reason'],
+        )
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/unblock', methods=['POST'])
+def unblockOcnRoute():
+    """Reverses a block (e.g. blocked in error, or the carrier resolved things after the fact)"""
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_block.unblock(form['ocn_code'])
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/caller-block', methods=['POST'])
+def blockCallerRoute():
+    """
+    Enforces a block on a specific caller ID -- writes ocn_caller_blocklist
+    and reloads the live tnblock htable immediately. Requires a
+    classification/reason and is confirmed client-side before submit (see
+    ocnfraud.html).
+    """
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_caller_block.block(
+            caller_tn=form['caller_tn'],
+            blocked_by=session.get('username', 'unknown'),
+            reason_code=form['reason_code'],
+        )
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
+@app.route('/ocnfraud/caller-unblock', methods=['POST'])
+def unblockCallerRoute():
+    """Reverses a caller ID block (e.g. blocked in error, or the number was reassigned/reclaimed since)"""
+
+    try:
+        if not session.get('logged_in'):
+            return redirect(url_for('index'))
+
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        form = stripDictVals(request.form.to_dict())
+        ocnfraud_caller_block.unblock(form['caller_tn'])
+        return displayOcnFraud()
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex)
+        error = "server"
+        return showError(type=error)
+
+
 @app.route('/upgrade')
 def displayUpgrade(msg=None):
     """
@@ -2224,6 +3194,11 @@ def noneFilter(list):
         return ""
     else:
         return list
+
+
+def tn10Filter(tn):
+    """NANP number as bare 10 digits -- see ocnfraud tn_mismatch.format_tn10()."""
+    return ocnfraud_tn_mismatch.format_tn10(tn)
 
 
 def attrFilter(s, attr, delims=(',', ':')):
@@ -2513,6 +3488,17 @@ def guiLicenseCheck(tag):
     return getLicenseStatusFromStateDict(state['dsip_license_store'], tag)
 
 
+class NoBjoernFileWrapper:
+    """WSGI middleware: strip wsgi.file_wrapper so bjoern never takes its sendfile() path (see initApp)."""
+
+    def __init__(self, wsgi_app):
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        environ.pop('wsgi.file_wrapper', None)
+        return self.wsgi_app(environ, start_response)
+
+
 def initApp(flask_app):
     # trap signals we handle as soon as possible.
     # we do not want any allocated shared memory / DB connections / socket files hanging around on startup failure
@@ -2544,6 +3530,7 @@ def initApp(flask_app):
     flask_app.jinja_env.filters["noneFilter"] = noneFilter
     flask_app.jinja_env.filters["imgFilter"] = imgFilter
     flask_app.jinja_env.filters["domainTypeFilter"] = domainTypeFilter
+    flask_app.jinja_env.filters["tn10"] = tn10Filter
 
     # Add jinja2 functions (these must be independent from the context processor)
     flask_app.jinja_env.globals.update(zip=zip)
@@ -2579,6 +3566,16 @@ def initApp(flask_app):
 
     # Setup ProxyFix middleware
     flask_app = ProxyFix(flask_app, 1, 1, 1, 1, 1)
+
+    # Never hand bjoern a wsgi.file_wrapper: bjoern 3.2.2's sendfile() path
+    # loops forever on EPIPE when the client goes away (reproduced: ~700k
+    # "Client N hit errno 32" lines in 3 s for one abandoned favicon). That
+    # flooded the log and aborted the GUI on 2026-10-19 23:26 (browser
+    # navigated away while /favicon.ico was in flight) and is the likely cause
+    # of the 2026-08-26 disk-full incident. Without the wrapper, Flask's
+    # send_file falls back to Werkzeug's own chunked FileWrapper, which bjoern
+    # writes on its normal path -- one log line on a disconnect, no loop.
+    flask_app = NoBjoernFileWrapper(flask_app)
 
     # change umask to 660 before creating sockets
     # this allows members of the dsiprouter group access

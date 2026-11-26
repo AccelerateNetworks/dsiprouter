@@ -9,6 +9,7 @@
 #   cdr
 #   fusionpbx
 #   lcr
+#   ocnfraud
 # supported commands:
 #   api         -   cleanleases
 #               -   synclicenses
@@ -16,6 +17,11 @@
 #   fusionpbx   -   sync
 #   lcr         -   archiveflags
 #               -   activatepending
+#   ocnfraud    -   ingestanddetect
+#               -   checkdeadlines
+#               -   refreshrmd
+#               -   lrnbackfill
+#               -   didreputation
 #
 
 import sys
@@ -74,6 +80,28 @@ if __name__ == '__main__':
         elif cmd == 'syncratedeck' and len(args) > 0 and args[0] == 'commio':
             from modules.carrier_email.cron_functions import syncCommioRatedeck
             syncCommioRatedeck()
+            sys.exit(0)
+
+    elif mod == 'ocnfraud':
+        if cmd == 'ingestanddetect':
+            from modules.ocnfraud.cron_functions import ingestAndDetect
+            ingestAndDetect()
+            sys.exit(0)
+        elif cmd == 'checkdeadlines':
+            from modules.ocnfraud.cron_functions import checkEscalationDeadlines
+            checkEscalationDeadlines()
+            sys.exit(0)
+        elif cmd == 'refreshrmd':
+            from modules.ocnfraud.cron_functions import refreshRmdCache
+            refreshRmdCache()
+            sys.exit(0)
+        elif cmd == 'lrnbackfill':
+            from modules.ocnfraud.cron_functions import backfillLrn
+            backfillLrn()
+            sys.exit(0)
+        elif cmd == 'didreputation':
+            from modules.ocnfraud.cron_functions import warmDidReputation
+            warmDidReputation()
             sys.exit(0)
 
     sys.exit(1)

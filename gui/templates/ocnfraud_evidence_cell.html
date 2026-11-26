@@ -1,0 +1,30 @@
+{#- Expects: row (callid, ocn_code, is_rule67, flag_reason), return_to, carrier_filter, orig_tn -#}
+<td class="evidence-cell" data-rule67="{{ 1 if row.is_rule67 else 0 }}">
+  {% if not row.ocn_code %}
+    <span class="label label-default" title="Flags are filed per OCN; map this cert to an OCN first">No OCN mapped</span>
+  {% elif row.flag_reason %}
+    <span class="label label-info" title="Flagged: {{ row.flag_reason }}">Flagged: {{ row.flag_reason }}</span>
+    <form class="ocnfraud-inline-form js-unflag" action="/ocnfraud/unflag-call" method="POST">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+      <input type="hidden" name="callid" value="{{ row.callid }}"/>
+      <input type="hidden" name="ocn_code" value="{{ row.ocn_code }}"/>
+      <input type="hidden" name="carrier" value="{{ carrier_filter or '' }}"/>
+      <input type="hidden" name="orig_tn" value="{{ orig_tn or '' }}"/>
+      <input type="hidden" name="return_to" value="{{ return_to }}"/>
+      <button type="submit" class="btn btn-default btn-xs">Unflag</button>
+    </form>
+  {% elif not row.is_rule67 %}
+    <form class="ocnfraud-inline-form js-flag" action="/ocnfraud/flag-call" method="POST">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+      <input type="hidden" name="callid" value="{{ row.callid }}"/>
+      <input type="hidden" name="ocn_code" value="{{ row.ocn_code }}"/>
+      <input type="hidden" name="carrier" value="{{ carrier_filter or '' }}"/>
+      <input type="hidden" name="orig_tn" value="{{ orig_tn or '' }}"/>
+      <input type="hidden" name="return_to" value="{{ return_to }}"/>
+      <input class="form-control input-sm" type="text" name="reason" placeholder="Reason, e.g. Invalid phone number" required style="width: 170px; display: inline-block;">
+      <button type="submit" class="btn btn-warning btn-xs">Flag as Evidence</button>
+    </form>
+  {% else %}
+    <span class="label label-default">Auto-included</span>
+  {% endif %}
+</td>
