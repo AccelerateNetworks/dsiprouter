@@ -6,6 +6,7 @@ import imaplib
 import smtplib
 import email
 import re
+from email.utils import parseaddr
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
@@ -17,11 +18,38 @@ import settings
 # --- routing patterns ---
 _SINCH_TO_PATTERN = re.compile(r'sinchcdrs@', re.IGNORECASE)
 _SINCH_SUBJ_PATTERN = re.compile(
-    r'Inteliquent\s+(LD_DAILY|CDR_INT|INT_EMI|TSA_AUR|OSA_AUR)\s+Files\s+to:\s+220469',
+    r'Inteliquent\s+(LD_DAILY|CDR_INT|INT_EMI|TSA_AUR|OSA_AUR)\s+Files\s+to:\s+'
+    + (re.escape(getattr(settings, 'SINCH_SFTP_ACCOUNT', '') or '') or r'\d+'),
     re.IGNORECASE
 )
 _IDT_RATEDECK_FROM = 'idtexpress@idt.net'
 _IDT_RATEDECK_SUBJ = re.compile(r'New Voice Rates from IDT Express', re.IGNORECASE)
+_IDT_DOMAIN_RE = r'(?:[a-z0-9-]+\.)*idt\.net'
+_IDT_DKIM_PASS = re.compile(r'\bdkim=pass\b[^;]*\bheader\.[di]=@?' + _IDT_DOMAIN_RE + r'\b')
+_IDT_DMARC_PASS = re.compile(r'\bdmarc=pass\b[^;]*\bheader\.from=' + _IDT_DOMAIN_RE + r'\b')
+
+
+def _idt_sender_verified(parsed):
+    """True only for mail really sent by IDT.
+
+    A rate deck from this inbox goes straight into live LCR routing, so the
+    Subject alone is not enough: anyone can send that. Require the IDT From
+    address AND a DKIM or DMARC pass for idt.net in the topmost
+    Authentication-Results header, the one our own mail server added (a
+    sender can include forged ones further down). If
+    CARRIER_IMAP_AUTHSERV_ID is set, that header must also carry our
+    server's authserv-id.
+    """
+    if parseaddr(parsed['from'])[1].strip().lower() != _IDT_RATEDECK_FROM:
+        return False
+    results = parsed['msg'].get_all('Authentication-Results') or []
+    if not results:
+        return False
+    top = ' '.join(str(results[0]).split()).lower()
+    authserv_id = (getattr(settings, 'CARRIER_IMAP_AUTHSERV_ID', '') or '').strip().lower()
+    if authserv_id and top.split(';', 1)[0].strip() != authserv_id:
+        return False
+    return bool(_IDT_DKIM_PASS.search(top) or _IDT_DMARC_PASS.search(top))
 
 
 def _imap_connect():
@@ -88,7 +116,11 @@ def _route(parsed):
     if _SINCH_TO_PATTERN.search(to_) or _SINCH_SUBJ_PATTERN.search(subj):
         return 'sinch'
     if _IDT_RATEDECK_SUBJ.search(subj):
-        return 'idt_ratedeck'
+        if _idt_sender_verified(parsed):
+            return 'idt_ratedeck'
+        # Unverified: hand it to a person instead of importing the rates.
+        IO.printwarn(f"[carrier_email] IDT rate deck from unverified sender {from_!r}: forwarding, not importing")
+        return None
     return None
 
 
