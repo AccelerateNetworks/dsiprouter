@@ -165,6 +165,9 @@ CARRIER_SMTP_USER = ''
 CARRIER_SMTP_PASS = ''
 CARRIER_FORWARD_EMAIL = ''
 CARRIER_LOCAL_IP = ''
+# authserv-id our mail server writes in Authentication-Results (e.g. the MX
+# host name). Optional; when set, IDT rate-deck mail must carry it.
+CARRIER_IMAP_AUTHSERV_ID = ''
 # sinch sftp
 SINCH_SFTP_HOST = 'fileexchange.sinch.com'
 SINCH_SFTP_PORT = 22
