@@ -44,6 +44,9 @@ from modules.api.licensemanager.functions import licenseDictToStateDict, getLice
     getLicenseStatus
 from modules.api.licensemanager.routes import license_manager
 from modules.api.auth.routes import user
+from modules.enhanced_cdr.routes import enhanced_cdr
+from modules.lcr.routes import lcr
+from modules.complaint_portal.routes import complaint_portal
 from util.security import Credentials, urandomChars, AES_CTR
 from util.ipc import SETTINGS_SHMEM_NAME, STATE_SHMEM_NAME, createSharedMemoryDict, getSharedMemoryDict
 from util.parse_json import CreateEncoder
@@ -78,6 +81,9 @@ app.register_blueprint(mediaserver)
 app.register_blueprint(carriergroups)
 app.register_blueprint(user)
 app.register_blueprint(license_manager)
+app.register_blueprint(enhanced_cdr)
+app.register_blueprint(lcr)
+app.register_blueprint(complaint_portal)
 app.register_blueprint(Blueprint('docs', 'docs', static_url_path='/docs', static_folder=settings.DSIP_DOCS_DIR))
 csrf = CSRFProtect(app)
 csrf.exempt(api)
@@ -85,6 +91,9 @@ csrf.exempt(mediaserver)
 csrf.exempt(carriergroups)
 csrf.exempt(user)
 csrf.exempt(license_manager)
+csrf.exempt(enhanced_cdr)
+csrf.exempt(lcr)
+csrf.exempt(complaint_portal)
 numbers_api = flowroute.Numbers()
 ansi_converter = Ansi2HTMLConverter(inline=True)
 auth_modules = []
@@ -2407,17 +2416,33 @@ def replaceAppLoggers(log_handler):
         logging.getLogger('sqlalchemy').removeHandler(handler)
         handler.close()
 
+    # DSIP_LOG_LEVEL (e.g. 3) is dsiprouter's own numeric scale, used elsewhere
+    # as a raw arg to shared.py's CRITICAL/ERROR/INFO/WARNING/DEBUG print/log
+    # helpers -- it is NOT one of stdlib logging's DEBUG=10/INFO=20/WARNING=30/
+    # etc. constants. Passing it straight into setLevel() here means "3" sits
+    # below even DEBUG, so every one of these loggers' internal messages passes
+    # the threshold and gets fully formatted and emitted -- including
+    # SQLAlchemy's own per-ROW echo logging. That's invisible at small table
+    # sizes, but is a genuine multi-second-per-request cost once a query
+    # returns tens/hundreds of thousands of rows (confirmed: a single
+    # 455k-row fetch cost ~20s of pure logging overhead, nothing to do with
+    # the query itself). Floor just the SQLAlchemy loggers at WARNING so their
+    # internal per-row chatter can never regress request latency like this;
+    # werkzeug's request-line logging (much cheaper, one line per request, and
+    # useful for access logs) keeps using DSIP_LOG_LEVEL as before.
+    _sqlalchemy_log_level = max(settings.DSIP_LOG_LEVEL, logging.WARNING)
+
     # replace vanilla werkzeug and sqlalchemy log handler
     logging.getLogger('werkzeug').addHandler(log_handler)
     logging.getLogger('werkzeug').setLevel(settings.DSIP_LOG_LEVEL)
     logging.getLogger('sqlalchemy.engine').addHandler(log_handler)
-    logging.getLogger('sqlalchemy.engine').setLevel(settings.DSIP_LOG_LEVEL)
+    logging.getLogger('sqlalchemy.engine').setLevel(_sqlalchemy_log_level)
     logging.getLogger('sqlalchemy.dialects').addHandler(log_handler)
-    logging.getLogger('sqlalchemy.dialects').setLevel(settings.DSIP_LOG_LEVEL)
+    logging.getLogger('sqlalchemy.dialects').setLevel(_sqlalchemy_log_level)
     logging.getLogger('sqlalchemy.pool').addHandler(log_handler)
-    logging.getLogger('sqlalchemy.pool').setLevel(settings.DSIP_LOG_LEVEL)
+    logging.getLogger('sqlalchemy.pool').setLevel(_sqlalchemy_log_level)
     logging.getLogger('sqlalchemy.orm').addHandler(log_handler)
-    logging.getLogger('sqlalchemy.orm').setLevel(settings.DSIP_LOG_LEVEL)
+    logging.getLogger('sqlalchemy.orm').setLevel(_sqlalchemy_log_level)
 
 
 def intializeGlobalSettings():

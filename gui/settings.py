@@ -142,6 +142,44 @@ MAIL_ASCII_ATTACHMENTS = False
 MAIL_DEFAULT_SENDER = 'dSIPRouter <donotreply@sip.dsiprouter.org>'
 MAIL_DEFAULT_SUBJECT = 'dSIPRouter System Notification'
 
+# carrier email processing
+CARRIER_IMAP_SERVER = ''
+CARRIER_IMAP_PORT = 993
+CARRIER_IMAP_USER = ''
+CARRIER_IMAP_PASS = ''
+CARRIER_SMTP_SERVER = ''
+CARRIER_SMTP_PORT = 587
+CARRIER_SMTP_USER = ''
+CARRIER_SMTP_PASS = ''
+CARRIER_FORWARD_EMAIL = ''
+CARRIER_LOCAL_IP = ''
+# sinch sftp
+SINCH_SFTP_HOST = 'fileexchange.sinch.com'
+SINCH_SFTP_PORT = 22
+SINCH_SFTP_USER = ''
+SINCH_SFTP_PASS = ''
+SINCH_SFTP_ACCOUNT = ''
+# carrier api credentials
+BULKVS_API_USER = ''
+BULKVS_API_TOKEN = ''
+BULKVS_API_URL = 'https://portal.bulkvs.com/api/v1.0'
+IDT_USERNAME = ''
+IDT_PASSWORD = ''
+IDT_CDR_URL = 'https://secure.idtexpress.com'
+COMMIO_USERNAME = ''
+COMMIO_API_TOKEN = ''
+COMMIO_API_URL = 'https://api.thinq.com'
+ENDSTREAM_USERNAME = ''
+ENDSTREAM_PASSWORD = ''
+ENDSTREAM_CDR_URL = 'https://portal.endstream.net'
+# reconciliation settings
+CARRIER_RECON_DAYS = 7
+CARRIER_RECON_ALERT_THRESHOLD = 0.10
+
+# complaint portal — ntfy.sh (or compatible) topic URL for push notifications
+# e.g. https://ntfy.sh/your-topic-name
+COMPLAINT_NTFY_TOPIC_URL = ''
+
 # dSIPRouter licenses associated with this node
 # stored as hash_str: key_combo
 DSIP_LICENSE_STORE = {}

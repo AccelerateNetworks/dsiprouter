@@ -1,0 +1,585 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}Carrier Traffic Statistics{% endblock %}
+
+{% block custom_css %}
+  <style>
+    .stats-tabs { margin-bottom: 0; }
+    .tab-content { border: 1px solid #ddd; border-top: none; padding: 1em; background: #fff; }
+    .stats-summary { margin-bottom: 1.2em; }
+    .stats-summary .stat-box {
+      display: inline-block; min-width: 130px; padding: 0.6em 1em;
+      background: #f5f5f5; border: 1px solid #ddd; border-radius: 4px;
+      text-align: center; margin-right: 0.6em; margin-bottom: 0.4em;
+    }
+    .stats-summary .stat-box .stat-val { font-size: 1.5em; font-weight: bold; }
+    .stats-summary .stat-box .stat-lbl { font-size: 0.8em; color: #666; }
+    .filter-bar { margin-bottom: 1em; display: flex; flex-wrap: wrap; gap: 0.5em; align-items: flex-end; }
+    .filter-bar .form-group { margin-bottom: 0; }
+    table.stats-table { width: 100%; }
+    table.stats-table th { background: #337ab7; color: #fff; cursor: pointer; white-space: nowrap; }
+    table.stats-table th:after       { content: ' \25B4\25BE'; font-size: 0.7em; opacity: 0.5; }
+    table.stats-table th.sort-asc:after  { content: ' \25B2'; font-size: 0.7em; opacity: 1; }
+    table.stats-table th.sort-desc:after { content: ' \25BC'; font-size: 0.7em; opacity: 1; }
+    table.stats-table tbody tr:hover { background: #eef4ff; }
+    .asr-bar { display: inline-block; height: 10px; background: #5cb85c; border-radius: 3px; vertical-align: middle; }
+    .asr-pct { margin-left: 4px; font-size: 0.85em; }
+    .lata-group-hdr td { background: #ddeeff; font-weight: bold; }
+    .lata-group-totals { font-weight: normal; color: #555; margin-left: 0.8em; font-size: 0.9em; }
+    #loadingSpinner { display: none; text-align: center; padding: 2em; }
+
+    [data-theme="dark"] .tab-content { background: #1e1e1e; border-color: #444; }
+    [data-theme="dark"] .stats-summary .stat-box { background: #2a2a2a; border-color: #444; }
+    [data-theme="dark"] .stats-summary .stat-box .stat-lbl { color: #aaa; }
+    [data-theme="dark"] table.stats-table tbody tr:hover { background: #333; }
+    [data-theme="dark"] .lata-group-hdr td { background: #2a3b4d; color: #e0e0e0; }
+    [data-theme="dark"] .lata-group-totals { color: #aaa; }
+  </style>
+{% endblock %}
+
+
+{% block body %}
+<div class="container-fluid" style="padding: 1em 2em;">
+
+  <h3><i class="fa fa-bar-chart"></i> Carrier Traffic Statistics</h3>
+
+  <!-- ── Filter bar ── -->
+  <div class="filter-bar">
+    <div class="form-group">
+      <label>Carrier</label>
+      <select id="filterCarrier" class="form-control" style="min-width:160px;">
+        <option value="">All Carriers</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label>Media Server</label>
+      <select id="filterMedia" class="form-control" style="min-width:160px;">
+        <option value="">All Media Servers</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label>LATA</label>
+      <select id="filterLata" class="form-control" style="min-width:100px;">
+        <option value="">All LATAs</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label>Date From</label>
+      <input type="date" id="filterDateFrom" class="form-control">
+    </div>
+    <div class="form-group">
+      <label>Date To</label>
+      <input type="date" id="filterDateTo" class="form-control">
+    </div>
+    <div class="form-group" style="padding-top:24px;">
+      <button id="btnRefresh" class="btn btn-primary"><i class="fa fa-refresh"></i> Refresh</button>
+    </div>
+  </div>
+
+  <!-- ── Aggregate summary boxes ── -->
+  <div class="stats-summary" id="summaryBoxes">
+    <div class="stat-box"><div class="stat-val" id="sumTotalCalls">—</div><div class="stat-lbl">Total Calls</div></div>
+    <div class="stat-box"><div class="stat-val" id="sumAnswered">—</div><div class="stat-lbl">Answered</div></div>
+    <div class="stat-box"><div class="stat-val" id="sumASR">—</div><div class="stat-lbl">ASR</div></div>
+    <div class="stat-box"><div class="stat-val" id="sumACD">—</div><div class="stat-lbl">ACD (sec)</div></div>
+    <div class="stat-box"><div class="stat-val" id="sumTotalMin">—</div><div class="stat-lbl">Total Minutes</div></div>
+    <div class="stat-box"><div class="stat-val" id="sumTotalCost">—</div><div class="stat-lbl">Total Cost ($)</div></div>
+  </div>
+
+  <div id="loadingSpinner"><i class="fa fa-spinner fa-spin fa-2x"></i> Loading…</div>
+
+  <!-- ── Tabs ── -->
+  <ul class="nav nav-tabs stats-tabs" id="statsTabs">
+    <li class="active"><a href="#tabNpanxx"  data-toggle="tab">By NPANXX &amp; Carrier</a></li>
+    <li><a href="#tabCarrier" data-toggle="tab">By Carrier</a></li>
+    <li><a href="#tabMedia"   data-toggle="tab">By Media Server</a></li>
+    <li><a href="#tabLata"    data-toggle="tab">By LATA &amp; Carrier</a></li>
+  </ul>
+
+  <div class="tab-content">
+
+    <!-- Tab 1: NPANXX per carrier -->
+    <div class="tab-pane active" id="tabNpanxx">
+      <p class="text-muted" style="font-size:0.85em;">One row per (LRN NPANXX, carrier) combination. NPANXX is the first 6 digits of the LRN. ASR includes all attempts (answered + failed). PDD = post-dial delay to first ring.</p>
+      <table class="table table-striped table-condensed table-bordered stats-table" id="tblNpanxx">
+        <thead><tr>
+          <th>NPANXX</th><th>Carrier</th>
+          <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th><th>Rate ($/min)</th><th>Total Cost ($)</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- Tab 2: Aggregate per carrier -->
+    <div class="tab-pane" id="tabCarrier">
+      <p class="text-muted" style="font-size:0.85em;">Aggregate statistics per carrier across all LRN prefixes. ASR includes all attempts (answered + failed). PDD = post-dial delay to first ring.</p>
+      <table class="table table-striped table-condensed table-bordered stats-table" id="tblCarrier">
+        <thead><tr>
+          <th>Carrier</th>
+          <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th><th>Rate ($/min)</th><th>Total Cost ($)</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- Tab 3: By media server -->
+    <div class="tab-pane" id="tabMedia">
+      <p class="text-muted" style="font-size:0.85em;">One row per (media server IP, carrier) combination, so a media IP shared by more than one carrier doesn't blend their stats together. PDD = average post-dial delay to first ring for calls through this server.</p>
+      <div class="form-group" style="max-width:260px;">
+        <input type="text" id="filterMediaSearch" class="form-control input-sm" placeholder="Search IP or partial IP…" autocomplete="off">
+      </div>
+      <table class="table table-striped table-condensed table-bordered stats-table" id="tblMedia">
+        <thead><tr>
+          <th>Media Server</th><th>Carrier</th>
+          <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- Tab 4: Per LATA group per carrier -->
+    <div class="tab-pane" id="tabLata">
+      <p class="text-muted" style="font-size:0.85em;">Statistics grouped by LATA and carrier. LRNs without a LATA are shown under "(unknown)". ASR includes all attempts.</p>
+      <table class="table table-striped table-condensed table-bordered stats-table" id="tblLata">
+        <thead><tr>
+          <th>LATA</th><th>Carrier</th>
+          <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th><th>Rate ($/min)</th><th>Total Cost ($)</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+  </div><!-- /tab-content -->
+
+</div><!-- /container-fluid -->
+{% endblock %}
+
+
+{% block custom_js %}
+<script>
+(function(){
+  "use strict";
+
+  var BASE = '/carrier-stats/api';
+
+  // Current dataset and sort state for each table
+  var currentData = { tblNpanxx: [], tblCarrier: [], tblMedia: [], tblLata: [] };
+  var sortState   = {
+    tblNpanxx:  { col: -1, asc: true },
+    tblCarrier: { col: -1, asc: true },
+    tblMedia:   { col: -1, asc: true },
+    tblLata:    { col: -1, asc: true }
+  };
+  var filtersPopulated = false;  // only repopulate filter dropdowns on unfiltered loads
+
+  // Sort key extractor per column index, per table.
+  // Columns mirror the render order in renderNpanxx / renderCarrier / renderMedia / renderLata.
+  // Blended rate ($/min) = total_cost / total_minutes. A group can span calls billed
+  // at more than one rate (e.g. an OCN override applying to only some calls in the
+  // NPANXX/carrier bucket), so this is the effective average rate for the group, not
+  // necessarily a single ratedeck/override entry.
+  function rateOf(r) {
+    var mins = (r.total_duration || 0) / 60;
+    return mins > 0 ? (r.total_cost || 0) / mins : 0;
+  }
+
+  var sortKeys = {
+    tblNpanxx: [
+      function(r){ return r.npanxx || ''; },
+      function(r){ return r.carrier || ''; },
+      function(r){ return r.total_calls || 0; },
+      function(r){ return r.answered || 0; },
+      function(r){ return r.total_calls > 0 ? r.answered / r.total_calls : 0; },
+      function(r){ return r.answered > 0 ? r.total_duration / r.answered : 0; },
+      function(r){ return r.total_duration || 0; },
+      function(r){ return r.avg_pdd == null ? -1 : r.avg_pdd; },
+      function(r){ return rateOf(r); },
+      function(r){ return r.total_cost || 0; }
+    ],
+    tblCarrier: [
+      function(r){ return r.carrier || ''; },
+      function(r){ return r.total_calls || 0; },
+      function(r){ return r.answered || 0; },
+      function(r){ return r.total_calls > 0 ? r.answered / r.total_calls : 0; },
+      function(r){ return r.answered > 0 ? r.total_duration / r.answered : 0; },
+      function(r){ return r.total_duration || 0; },
+      function(r){ return r.avg_pdd == null ? -1 : r.avg_pdd; },
+      function(r){ return rateOf(r); },
+      function(r){ return r.total_cost || 0; }
+    ],
+    tblMedia: [
+      function(r){ return r.media_ip || ''; },
+      function(r){ return r.carrier || ''; },
+      function(r){ return r.total_calls || 0; },
+      function(r){ return r.answered || 0; },
+      function(r){ return r.total_calls > 0 ? r.answered / r.total_calls : 0; },
+      function(r){ return r.answered > 0 ? r.total_duration / r.answered : 0; },
+      function(r){ return r.total_duration || 0; },
+      function(r){ return r.avg_pdd == null ? -1 : r.avg_pdd; }
+    ],
+    tblLata: [
+      function(r){ return r.lata || '(unknown)'; },
+      function(r){ return r.carrier || ''; },
+      function(r){ return r.total_calls || 0; },
+      function(r){ return r.answered || 0; },
+      function(r){ return r.total_calls > 0 ? r.answered / r.total_calls : 0; },
+      function(r){ return r.answered > 0 ? r.total_duration / r.answered : 0; },
+      function(r){ return r.total_duration || 0; },
+      function(r){ return r.avg_pdd == null ? -1 : r.avg_pdd; },
+      function(r){ return rateOf(r); },
+      function(r){ return r.total_cost || 0; }
+    ]
+  };
+
+  var renderFns = {};  // populated after render functions are defined
+
+  // Per-LATA aggregate (summed across every carrier in that LATA), used both to
+  // show a LATA's totals next to its group header and to sort LATA groups by
+  // those totals rather than by any single carrier row's value.
+  // avg_pdd is intentionally excluded -- it's already an average with no
+  // underlying sum/count available client-side, so it can't be re-aggregated
+  // correctly across carriers.
+  function computeLataTotals(rows) {
+    var totals = {};
+    (rows || []).forEach(function(r) {
+      var key = r.lata || '(unknown)';
+      if (!totals[key]) {
+        totals[key] = { total_calls: 0, answered: 0, total_duration: 0, total_cost: 0 };
+      }
+      var t = totals[key];
+      t.total_calls    += (r.total_calls    || 0);
+      t.answered       += (r.answered       || 0);
+      t.total_duration += (r.total_duration || 0);
+      t.total_cost     += (r.total_cost     || 0);
+    });
+    return totals;
+  }
+
+  // Column-index -> extractor over a LATA's aggregate totals (from computeLataTotals).
+  // Only columns whose value can be exactly re-derived from summed totals are here;
+  // Avg PDD (7) is deliberately absent -- see computeLataTotals.
+  var lataTotalKeyFns = {
+    2: function(t){ return t.total_calls; },
+    3: function(t){ return t.answered; },
+    4: function(t){ return t.total_calls > 0 ? t.answered / t.total_calls : 0; },
+    5: function(t){ return t.answered > 0 ? t.total_duration / t.answered : 0; },
+    6: function(t){ return t.total_duration; },
+    8: function(t){ var m = t.total_duration / 60; return m > 0 ? t.total_cost / m : 0; },
+    9: function(t){ return t.total_cost; }
+  };
+
+  function updateSortIndicators(tableId, colIdx, asc) {
+    $('#' + tableId + ' thead th').each(function(i) {
+      $(this).removeClass('sort-asc sort-desc');
+      if (i === colIdx) { $(this).addClass(asc ? 'sort-asc' : 'sort-desc'); }
+    });
+  }
+
+  function sortTable(tableId, colIdx) {
+    var state = sortState[tableId];
+    var asc = (state.col === colIdx) ? !state.asc : true;
+    state.col = colIdx;
+    state.asc = asc;
+    var keyFn = sortKeys[tableId][colIdx];
+
+    if (tableId === 'tblLata' && lataTotalKeyFns[colIdx]) {
+      // Sort LATA groups themselves by their SUMMED total for this metric (e.g. the
+      // busiest LATA by total Attempts first), not by any individual carrier row --
+      // clicking these columns used to leave the LATA block order untouched and only
+      // reshuffle carriers inside each already-fixed group, which never moved the
+      // group you actually wanted to see first. Rows within a group stay in a stable
+      // carrier-name order so the resort is only ever "by each LATA's totals".
+      var totals = computeLataTotals(currentData.tblLata);
+      var lataKeyFn = sortKeys.tblLata[0];
+      var totalKeyFn = lataTotalKeyFns[colIdx];
+      currentData[tableId].sort(function(a, b) {
+        var al = lataKeyFn(a), bl = lataKeyFn(b);
+        if (al !== bl) {
+          var av = totalKeyFn(totals[al]), bv = totalKeyFn(totals[bl]);
+          return av < bv ? (asc ? -1 : 1) : av > bv ? (asc ? 1 : -1) : 0;
+        }
+        var ac = (a.carrier || '').toLowerCase(), bc = (b.carrier || '').toLowerCase();
+        return ac < bc ? -1 : ac > bc ? 1 : 0;
+      });
+    } else {
+      // tblLata renders grouped-by-LATA headers, so any sort on a non-LATA
+      // column must still keep each LATA's rows contiguous or the group
+      // header ends up printed once per non-adjacent cluster.
+      var lataKeyFn = (tableId === 'tblLata') ? sortKeys.tblLata[0] : null;
+      currentData[tableId].sort(function(a, b) {
+        if (lataKeyFn && colIdx !== 0) {
+          var al = lataKeyFn(a), bl = lataKeyFn(b);
+          if (al !== bl) { return al < bl ? -1 : 1; }
+        }
+        var av = keyFn(a), bv = keyFn(b);
+        if (typeof av === 'string') { av = av.toLowerCase(); bv = (bv || '').toLowerCase(); }
+        return av < bv ? (asc ? -1 : 1) : av > bv ? (asc ? 1 : -1) : 0;
+      });
+    }
+
+    renderFns[tableId](currentData[tableId]);
+    updateSortIndicators(tableId, colIdx, asc);
+  }
+
+  function fmtAsr(asr) {
+    var w = Math.round(asr);
+    var color = asr >= 70 ? '#5cb85c' : asr >= 40 ? '#f0ad4e' : '#d9534f';
+    return '<span class="asr-bar" style="width:' + w + 'px;background:' + color + '"></span>'
+         + '<span class="asr-pct">' + asr.toFixed(1) + '%</span>';
+  }
+
+  function fmtNum(n) { return n == null ? '—' : Number(n).toLocaleString(); }
+  function fmtDec(n, d) { return n == null ? '—' : Number(n).toFixed(d); }
+
+  function getFilters() {
+    return {
+      carrier:   $('#filterCarrier').val()  || '',
+      media_ip:  $('#filterMedia').val()    || '',
+      lata:      $('#filterLata').val()     || '',
+      date_from: $('#filterDateFrom').val() || '',
+      date_to:   $('#filterDateTo').val()   || ''
+    };
+  }
+
+  function populateFilters(data) {
+    // Only rebuild filter option lists on unfiltered loads so that selecting
+    // carrier A doesn't wipe carriers B, C, D from the dropdown.
+    var carriers = {}, medias = {}, latas = {};
+    (data.by_carrier || []).forEach(function(r){ if (r.carrier) carriers[r.carrier] = 1; });
+    (data.by_media   || []).forEach(function(r){ if (r.media_ip) medias[r.media_ip] = 1; });
+    (data.by_lata    || []).forEach(function(r){ if (r.lata) latas[r.lata] = 1; });
+
+    var $c = $('#filterCarrier'), cv = $c.val();
+    $c.find('option:not(:first)').remove();
+    Object.keys(carriers).sort().forEach(function(k){ $c.append($('<option>').val(k).text(k)); });
+    if (cv) $c.val(cv);
+
+    var $m = $('#filterMedia'), mv = $m.val();
+    $m.find('option:not(:first)').remove();
+    Object.keys(medias).sort().forEach(function(k){ $m.append($('<option>').val(k).text(k)); });
+    if (mv) $m.val(mv);
+
+    var $l = $('#filterLata'), lv = $l.val();
+    $l.find('option:not(:first)').remove();
+    Object.keys(latas).sort().forEach(function(k){ $l.append($('<option>').val(k).text(k)); });
+    if (lv) $l.val(lv);
+
+    filtersPopulated = true;
+  }
+
+  function renderSummary(data) {
+    var totCalls = 0, totAns = 0, totDur = 0, totCost = 0;
+    (data.by_carrier || []).forEach(function(r){
+      totCalls += (r.total_calls || 0);
+      totAns   += (r.answered   || 0);
+      totDur   += (r.total_duration || 0);
+      totCost  += (r.total_cost || 0);
+    });
+    var asr = totCalls > 0 ? (totAns / totCalls * 100) : 0;
+    var acd = totAns  > 0 ? (totDur / totAns)          : 0;
+    $('#sumTotalCalls').text(fmtNum(totCalls));
+    $('#sumAnswered').text(fmtNum(totAns));
+    $('#sumASR').text(asr.toFixed(1) + '%');
+    $('#sumACD').text(fmtDec(acd, 1));
+    $('#sumTotalMin').text(fmtDec(totDur / 60, 1));
+    $('#sumTotalCost').text('$' + fmtDec(totCost, 2));
+  }
+
+  function fmtPdd(pdd) {
+    return pdd == null ? '<span class="text-muted">—</span>' : fmtDec(pdd, 1) + 's';
+  }
+
+  function renderNpanxx(rows) {
+    var $tb = $('#tblNpanxx tbody').empty();
+    if (!rows || rows.length === 0) {
+      $tb.append('<tr><td colspan="10" class="text-center text-muted">No data</td></tr>');
+      return;
+    }
+    rows.forEach(function(r) {
+      var asr = r.total_calls > 0 ? (r.answered / r.total_calls * 100) : 0;
+      var acd = r.answered    > 0 ? (r.total_duration / r.answered)    : 0;
+      $tb.append('<tr>'
+        + '<td>' + (r.npanxx  || '—') + '</td>'
+        + '<td>' + (r.carrier || '—') + '</td>'
+        + '<td>' + fmtNum(r.total_calls) + '</td>'
+        + '<td>' + fmtNum(r.answered)    + '</td>'
+        + '<td>' + fmtAsr(asr)           + '</td>'
+        + '<td>' + fmtDec(acd, 1)        + '</td>'
+        + '<td>' + fmtDec(r.total_duration / 60, 2) + '</td>'
+        + '<td>' + fmtPdd(r.avg_pdd)     + '</td>'
+        + '<td>$' + fmtDec(rateOf(r), 4) + '</td>'
+        + '<td>$' + fmtDec(r.total_cost, 4) + '</td>'
+        + '</tr>');
+    });
+  }
+
+  function filterMediaRows(rows) {
+    var q = ($('#filterMediaSearch').val() || '').trim().toLowerCase();
+    if (!q) return rows;
+    return (rows || []).filter(function(r) {
+      return (r.media_ip || '').toLowerCase().indexOf(q) !== -1;
+    });
+  }
+
+  function renderMediaFiltered(rows) {
+    renderMedia(filterMediaRows(rows));
+  }
+
+  function renderMedia(rows) {
+    var $tb = $('#tblMedia tbody').empty();
+    if (!rows || rows.length === 0) {
+      var msg = ($('#filterMediaSearch').val() || '').trim() ? 'No matching media servers' : 'No data';
+      $tb.append('<tr><td colspan="8" class="text-center text-muted">' + msg + '</td></tr>');
+      return;
+    }
+    rows.forEach(function(r) {
+      var asr = r.total_calls > 0 ? (r.answered / r.total_calls * 100) : 0;
+      var acd = r.answered    > 0 ? (r.total_duration / r.answered)    : 0;
+      $tb.append('<tr>'
+        + '<td><code>' + (r.media_ip || '—') + '</code></td>'
+        + '<td>' + (r.carrier || '—') + '</td>'
+        + '<td>' + fmtNum(r.total_calls) + '</td>'
+        + '<td>' + fmtNum(r.answered)    + '</td>'
+        + '<td>' + fmtAsr(asr)           + '</td>'
+        + '<td>' + fmtDec(acd, 1)        + '</td>'
+        + '<td>' + fmtDec(r.total_duration / 60, 2) + '</td>'
+        + '<td>' + fmtPdd(r.avg_pdd)     + '</td>'
+        + '</tr>');
+    });
+  }
+
+  function renderCarrier(rows) {
+    var $tb = $('#tblCarrier tbody').empty();
+    if (!rows || rows.length === 0) {
+      $tb.append('<tr><td colspan="9" class="text-center text-muted">No data</td></tr>');
+      return;
+    }
+    rows.forEach(function(r) {
+      var asr = r.total_calls > 0 ? (r.answered / r.total_calls * 100) : 0;
+      var acd = r.answered    > 0 ? (r.total_duration / r.answered)    : 0;
+      $tb.append('<tr>'
+        + '<td><strong>' + (r.carrier || '—') + '</strong></td>'
+        + '<td>' + fmtNum(r.total_calls) + '</td>'
+        + '<td>' + fmtNum(r.answered)    + '</td>'
+        + '<td>' + fmtAsr(asr)           + '</td>'
+        + '<td>' + fmtDec(acd, 1)        + '</td>'
+        + '<td>' + fmtDec(r.total_duration / 60, 2) + '</td>'
+        + '<td>' + fmtPdd(r.avg_pdd)     + '</td>'
+        + '<td>$' + fmtDec(rateOf(r), 4) + '</td>'
+        + '<td>$' + fmtDec(r.total_cost, 4) + '</td>'
+        + '</tr>');
+    });
+  }
+
+  function renderLata(rows) {
+    var $tb = $('#tblLata tbody').empty();
+    if (!rows || rows.length === 0) {
+      $tb.append('<tr><td colspan="10" class="text-center text-muted">No data</td></tr>');
+      return;
+    }
+    var totals = computeLataTotals(rows);
+    var prevLata = null;
+    rows.forEach(function(r) {
+      var asr = r.total_calls > 0 ? (r.answered / r.total_calls * 100) : 0;
+      var acd = r.answered    > 0 ? (r.total_duration / r.answered)    : 0;
+      var lataLabel = r.lata || '(unknown)';
+      if (lataLabel !== prevLata) {
+        var t = totals[lataLabel];
+        var tAsr = t.total_calls > 0 ? (t.answered / t.total_calls * 100) : 0;
+        $tb.append('<tr class="lata-group-hdr"><td colspan="10">'
+          + '<i class="fa fa-map-marker"></i> LATA ' + lataLabel
+          + '<span class="lata-group-totals">'
+          +   fmtNum(t.total_calls) + ' attempts, '
+          +   fmtNum(t.answered) + ' answered (' + tAsr.toFixed(1) + '%), '
+          +   fmtDec(t.total_duration / 60, 1) + ' min, $' + fmtDec(t.total_cost, 2)
+          + '</span>'
+          + '</td></tr>');
+        prevLata = lataLabel;
+      }
+      $tb.append('<tr>'
+        + '<td></td>'
+        + '<td>' + (r.carrier || '—') + '</td>'
+        + '<td>' + fmtNum(r.total_calls) + '</td>'
+        + '<td>' + fmtNum(r.answered)    + '</td>'
+        + '<td>' + fmtAsr(asr)           + '</td>'
+        + '<td>' + fmtDec(acd, 1)        + '</td>'
+        + '<td>' + fmtDec(r.total_duration / 60, 2) + '</td>'
+        + '<td>' + fmtPdd(r.avg_pdd)     + '</td>'
+        + '<td>$' + fmtDec(rateOf(r), 4) + '</td>'
+        + '<td>$' + fmtDec(r.total_cost, 4) + '</td>'
+        + '</tr>');
+    });
+  }
+
+  function loadStats() {
+    var f = getFilters();
+    var hasFilters = !!(f.carrier || f.media_ip || f.lata);
+    var params = $.param(f);
+    $('#loadingSpinner').show();
+    $.getJSON(BASE + '/stats?' + params)
+      .done(function(data) {
+        // Only repopulate filter dropdowns on unfiltered loads to prevent selected carrier
+        // from disappearing when other carriers are filtered out of the result set.
+        if (!hasFilters || !filtersPopulated) {
+          populateFilters(data);
+        }
+        renderSummary(data);
+        // Store for re-use by sort handlers; reset sort state on fresh load
+        currentData.tblNpanxx  = (data.by_npanxx  || []).slice();
+        currentData.tblCarrier = (data.by_carrier  || []).slice();
+        currentData.tblMedia   = (data.by_media    || []).slice();
+        currentData.tblLata    = (data.by_lata     || []).slice();
+        sortState.tblNpanxx  = { col: -1, asc: true };
+        sortState.tblCarrier = { col: -1, asc: true };
+        sortState.tblMedia   = { col: -1, asc: true };
+        sortState.tblLata    = { col: -1, asc: true };
+        $('#tblNpanxx thead th, #tblCarrier thead th, #tblMedia thead th, #tblLata thead th').removeClass('sort-asc sort-desc');
+        renderNpanxx(currentData.tblNpanxx);
+        renderCarrier(currentData.tblCarrier);
+        renderMediaFiltered(currentData.tblMedia);
+        renderLata(currentData.tblLata);
+      })
+      .fail(function(xhr) {
+        alert('Failed to load stats: ' + (xhr.responseJSON && xhr.responseJSON.error || xhr.statusText));
+      })
+      .always(function(){ $('#loadingSpinner').hide(); });
+  }
+
+  $(function() {
+    // Map table IDs to their render functions for sort handler use
+    renderFns.tblNpanxx  = renderNpanxx;
+    renderFns.tblCarrier = renderCarrier;
+    renderFns.tblMedia   = renderMediaFiltered;
+    renderFns.tblLata    = renderLata;
+
+    // Default date range: last 30 days
+    var today = new Date();
+    var past  = new Date(today); past.setDate(past.getDate() - 30);
+    $('#filterDateFrom').val(past.toISOString().slice(0,10));
+    $('#filterDateTo').val(today.toISOString().slice(0,10));
+
+    // Pre-populate filter from URL query string (e.g. from quality tab carrier link)
+    var urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get('carrier')) { $('#filterCarrier').append($('<option>').val(urlParams.get('carrier')).text(urlParams.get('carrier'))).val(urlParams.get('carrier')); }
+    if (urlParams.get('media_ip')) { $('#filterMedia').append($('<option>').val(urlParams.get('media_ip')).text(urlParams.get('media_ip'))).val(urlParams.get('media_ip')); }
+
+    loadStats();
+    // Explicit Refresh resets the filter population so new carriers/servers appear
+    $('#btnRefresh').on('click', function() { filtersPopulated = false; loadStats(); });
+
+    // Live substring search over the By Media Server tab (client-side, no reload)
+    $('#filterMediaSearch').on('input', function() { renderMediaFiltered(currentData.tblMedia); });
+    $('#statsTabs a').on('shown.bs.tab', function(){ /* re-render if needed */ });
+
+    // Sort on header click
+    $(document).on('click', '.stats-table thead th', function() {
+      var tableId = $(this).closest('table').attr('id');
+      var colIdx  = $(this).index();
+      if (sortKeys[tableId] && sortKeys[tableId][colIdx]) {
+        sortTable(tableId, colIdx);
+      }
+    });
+  });
+})();
+</script>
+{% endblock %}

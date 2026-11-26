@@ -41,6 +41,7 @@ CREATE TABLE `acc` (
   `calltype`      varchar(20)               DEFAULT NULL,
   `src_gwgroupid` varchar(10)      NOT NULL DEFAULT '',
   `dst_gwgroupid` varchar(10)      NOT NULL DEFAULT '',
+  `media_ip`      varchar(255)     NOT NULL DEFAULT '',
   PRIMARY KEY (`id`),
   KEY `acc_callid` (`callid`)
   );
@@ -73,6 +74,7 @@ CREATE TABLE `cdrs` (
   `fraud`           bool             NOT NULL DEFAULT '0',
   `src_gwgroupid`   varchar(10)      NOT NULL DEFAULT '',
   `dst_gwgroupid`   varchar(10)      NOT NULL DEFAULT '',
+  `media_ip`        varchar(255)     NOT NULL DEFAULT '',
   PRIMARY KEY (`cdr_id`)
   );
 /*!40101 SET character_set_client = @saved_cs_client */;
@@ -95,7 +97,7 @@ BEGIN
   DECLARE done int DEFAULT 0;
   DECLARE bye_record int DEFAULT 0;
   DECLARE v_src_user,v_src_domain,v_dst_user,v_dst_domain,v_callid,v_from_tag,
-    v_to_tag,v_src_ip,v_calltype varchar(255);
+    v_to_tag,v_src_ip,v_calltype,v_media_ip varchar(255);
   DECLARE v_src_gwgroupid, v_dst_gwgroupid int(11);
   DECLARE v_inv_time, v_bye_time datetime;
   DECLARE inv_cursor CURSOR FOR
@@ -110,7 +112,8 @@ BEGIN
            src_ip,
            calltype,
            src_gwgroupid,
-           dst_gwgroupid
+           dst_gwgroupid,
+           media_ip
     FROM acc
     WHERE method = 'INVITE'
       AND cdr_id = '0';
@@ -119,7 +122,7 @@ BEGIN
   REPEAT
     FETCH inv_cursor INTO v_src_user, v_src_domain, v_dst_user, v_dst_domain,
       v_inv_time, v_callid, v_from_tag, v_to_tag, v_src_ip, v_calltype,
-      v_src_gwgroupid, v_dst_gwgroupid;
+      v_src_gwgroupid, v_dst_gwgroupid, v_media_ip;
     IF NOT done THEN
       SET bye_record = 0;
       SELECT 1, time
@@ -135,11 +138,12 @@ BEGIN
       IF bye_record = 1 THEN
         INSERT INTO cdrs (src_username, src_domain, dst_username, dst_domain,
                           call_start_time, duration, sip_call_id, sip_from_tag,
-                          sip_to_tag, src_ip, created, calltype, src_gwgroupid, dst_gwgroupid)
+                          sip_to_tag, src_ip, created, calltype, src_gwgroupid, dst_gwgroupid,
+                          media_ip)
         VALUES (v_src_user, v_src_domain, v_dst_user, v_dst_domain, v_inv_time,
                 UNIX_TIMESTAMP(v_bye_time) - UNIX_TIMESTAMP(v_inv_time),
                 v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(), v_calltype,
-                v_src_gwgroupid, v_dst_gwgroupid);
+                v_src_gwgroupid, v_dst_gwgroupid, v_media_ip);
         UPDATE acc
         SET cdr_id=last_insert_id()
         WHERE callid = v_callid

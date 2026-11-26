@@ -72,7 +72,7 @@ def showApiError(ex, payload=None):
         status_code = StatusCodes.HTTP_INTERNAL_SERVER_ERROR
     elif isinstance(ex, http_exceptions.HTTPException):
         payload['error'] = "http"
-        if len(ex.description) > 0:
+        if ex.description and len(ex.description) > 0:
             payload['msg'] = ex.description
         else:
             payload['msg'] = "Unknown HTTP Error Occurred"

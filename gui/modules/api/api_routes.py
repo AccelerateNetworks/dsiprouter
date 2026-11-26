@@ -2602,10 +2602,14 @@ def generateCDRS(
         if len(cdrfilter) > 0:
             sql_params = {"gwgroupid": gwgroupid, "dtfilter": dtfilter, "cdrfilter": cdrfilter}
             query1 = (
-                """SELECT t1.cdr_id, t1.call_start_time, t1.duration AS call_duration, t1.calltype AS call_direction,
+                """SELECT t1.cdr_id, t1.call_start_time, t1.duration AS call_duration,
+                          CASE WHEN t1.calltype != '' AND t1.calltype IS NOT NULL THEN t1.calltype
+                               WHEN CAST(t1.src_gwgroupid AS UNSIGNED) = :gwgroupid THEN 'outbound'
+                               ELSE 'inbound' END AS call_direction,
                           t2.id AS src_gwgroupid, substring_index(substring_index(t2.description, 'name:', -1), ',', 1) AS src_gwgroupname,
                           t3.id AS dst_gwgroupid, substring_index(substring_index(t3.description, 'name:', -1), ',', 1) AS dst_gwgroupname,
-                          t1.src_username, t1.dst_username, t1.src_ip AS src_address, t1.dst_domain AS dst_address, t1.sip_call_id AS call_id
+                          t1.src_username, t1.dst_username, t1.src_ip AS src_address, t1.dst_domain AS dst_address, t1.sip_call_id AS call_id,
+                          t1.media_ip, t1.lrn, t1.lcr_carrier, t1.lcr_ocn
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
@@ -2615,10 +2619,14 @@ def generateCDRS(
         else:
             sql_params = {"gwgroupid": gwgroupid, "dtfilter": dtfilter}
             query1 = (
-                """SELECT t1.cdr_id, t1.call_start_time, t1.duration AS call_duration, t1.calltype AS call_direction,
+                """SELECT t1.cdr_id, t1.call_start_time, t1.duration AS call_duration,
+                          CASE WHEN t1.calltype != '' AND t1.calltype IS NOT NULL THEN t1.calltype
+                               WHEN CAST(t1.src_gwgroupid AS UNSIGNED) = :gwgroupid THEN 'outbound'
+                               ELSE 'inbound' END AS call_direction,
                           t2.id AS src_gwgroupid, substring_index(substring_index(t2.description, 'name:', -1), ',', 1) AS src_gwgroupname,
                           t3.id AS dst_gwgroupid, substring_index(substring_index(t3.description, 'name:', -1), ',', 1) AS dst_gwgroupname,
-                          t1.src_username, t1.dst_username, t1.src_ip AS src_address, t1.dst_domain AS dst_address, t1.sip_call_id AS call_id
+                          t1.src_username, t1.dst_username, t1.src_ip AS src_address, t1.dst_domain AS dst_address, t1.sip_call_id AS call_id,
+                          t1.media_ip, t1.lrn, t1.lcr_carrier, t1.lcr_ocn
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
@@ -2628,17 +2636,21 @@ def generateCDRS(
 
         if nonCompletedCalls:
             query2 = (
-                """SELECT acc.id AS cdr_id, acc.time, 0, acc.calltype,
+                """SELECT acc.id AS cdr_id, acc.time, 0,
+                CASE WHEN acc.calltype != '' AND acc.calltype IS NOT NULL THEN acc.calltype
+                     WHEN CAST(acc.src_gwgroupid AS UNSIGNED) = :gwgroupid THEN 'outbound'
+                     ELSE 'inbound' END AS call_direction,
                 acc.src_gwgroupid, SUBSTRING_INDEX(SUBSTRING_INDEX(t2.description, 'name:', -1), ',', 1) AS src_gwgroupname,
                 acc.dst_gwgroupid, SUBSTRING_INDEX(SUBSTRING_INDEX(t3.description, 'name:', -1), ',', 1) AS dst_gwgroupname,
-                acc.src_user,acc.dst_user,acc.src_ip,acc.dst_domain,acc.callid
+                acc.src_user, acc.dst_user, acc.src_ip, acc.dst_domain, acc.callid,
+                acc.media_ip, acc.lrn, acc.lcr_carrier, acc.lcr_ocn
                 FROM acc
                 JOIN dr_gw_lists t2 ON (acc.src_gwgroupid = t2.id)
                 LEFT JOIN dr_gw_lists t3 ON (acc.dst_gwgroupid = t3.id)
                 WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND acc.time >= :dtfilter
-                ORDER BY acc.time DESC"""
+                  AND acc.cdr_id = 0 AND acc.method = 'INVITE'"""
             )
-            sql = f'SELECT SQL_CALC_FOUND_ROWS * FROM (({query1}) UNION ({query2})) t_all'
+            sql = f'SELECT SQL_CALC_FOUND_ROWS * FROM (({query1}) UNION ALL ({query2})) t_all'
         else:
             sql = f'SELECT SQL_CALC_FOUND_ROWS * FROM ({query1}) t_all'
 
@@ -2657,6 +2669,7 @@ def generateCDRS(
                 OR `src_address` REGEXP :search_val
                 OR `dst_address` REGEXP :search_val
                 OR `call_id` REGEXP :search_val
+                OR `media_ip` REGEXP :search_val
                 '''
             else:
                 sql_params['search_val'] = f"%{filter_params['search_val']}%"
@@ -2672,13 +2685,28 @@ def generateCDRS(
                 OR `src_address` LIKE :search_val
                 OR `dst_address` LIKE :search_val
                 OR `call_id` LIKE :search_val
+                OR `media_ip` LIKE :search_val
                 '''
+        # ORDER BY must be emitted exactly once, and after any WHERE the search block
+        # appended -- an outer 'ORDER BY call_start_time DESC' on the UNION ALL query
+        # collided with the clause below and produced 'ORDER BY ... ORDER BY ...',
+        # which MariaDB rejects with 1064 and DataTables surfaces as an Ajax error.
         if filter_params['ordering']:
-            sql_params['order_col'] = filter_params['order_col']
-            if filter_params['order_dir'] == 'desc':
-                sql = sql + ' ORDER BY :order_col DESC'
-            else:
-                sql = sql + ' ORDER BY :order_col ASC'
+            # DataTables sends a 0-based column index; order_col is that index + 1, a
+            # 1-based ordinal into the outer SELECT *, whose column order matches the
+            # cdrs.js columns array. It cannot be a bound parameter: a placeholder binds
+            # a VALUE, so 'ORDER BY :order_col' sorts by the constant 2 rather than by
+            # column 2, and the requested sort was silently ignored. The value is already
+            # int()-cast upstream; range-check it against the 17-column select and inline.
+            order_col = filter_params['order_col']
+            if not isinstance(order_col, int) or not 1 <= order_col <= 17:
+                order_col = 2
+            order_dir = 'DESC' if filter_params['order_dir'] == 'desc' else 'ASC'
+            sql = sql + f' ORDER BY {order_col} {order_dir}'
+        else:
+            # UNION ALL preserves no ordering of its own, so keep the deterministic
+            # newest-first default the table expects (cdrs.js: order [[1, 'desc']]).
+            sql = sql + ' ORDER BY call_start_time DESC'
         if filter_params['paging']:
             sql_params['page_start'] = filter_params['page_start']
             sql_params['page_len'] = filter_params['page_len']
@@ -2692,11 +2720,49 @@ def generateCDRS(
         #filtered_rows = len(rows)
         filtered_rows = total_rows
 
+        # Pre-fetch rate deck: carrier -> {dest_code: rate} for NPANXX prefix match.
+        # Pre-fetch OCN overrides: carrier -> {ocn: rate} checked before prefix match.
+        ratedeck_rows = db.execute(text(
+            "SELECT lc.name, rd.dest_code, rd.inter_rate "
+            "FROM dsip_lcr_ratedeck rd "
+            "JOIN dsip_lcr_carriers lc ON rd.carrier_id = lc.id "
+            "WHERE rd.enabled = 1"
+        )).all()
+        rate_lookup = {}  # carrier -> {dest_code: rate}
+        for rr in ratedeck_rows:
+            rate_lookup.setdefault(rr[0], {})[rr[1]] = float(rr[2])
+
+        ocn_rows = db.execute(text(
+            "SELECT lc.name, o.ocn, o.rate "
+            "FROM dsip_lcr_ocn_rates o "
+            "JOIN dsip_lcr_carriers lc ON o.carrier_id = lc.id "
+            "WHERE o.enabled = 1 AND o.match_type = 'ocn'"
+        )).all()
+        ocn_rate_lookup = {}  # carrier -> {ocn: rate}
+        for rr in ocn_rows:
+            ocn_rate_lookup.setdefault(rr[0], {})[rr[1]] = float(rr[2])
+
+        def _get_rate(carrier, lrn, ocn=None):
+            if not carrier or not lrn:
+                return 0.0
+            if ocn:
+                ocn_rate = ocn_rate_lookup.get(carrier, {}).get(ocn)
+                if ocn_rate is not None:
+                    return ocn_rate
+            lrn_digits = lrn.lstrip('+')
+            carrier_rates = rate_lookup.get(carrier, {})
+            for length in range(min(len(lrn_digits), 8), 0, -1):
+                rate = carrier_rates.get(lrn_digits[:length])
+                if rate is not None:
+                    return rate
+            return 0.0
+
         cdrs = []
         dataFields = [
             'cdr_id', 'call_start_time', 'call_duration', 'call_direction', 'src_gwgroupid',
             'src_gwgroupname', 'dst_gwgroupid', 'dst_gwgroupname', 'src_username',
-            'dst_username', 'src_address', 'dst_address', 'call_id'
+            'dst_username', 'src_address', 'dst_address', 'call_id', 'media_ip',
+            'lrn', 'lcr_carrier', 'lcr_ocn', 'cost_per_minute', 'total_cost'
         ]
         for row in rows:
             data = {}
@@ -2713,6 +2779,16 @@ def generateCDRS(
             data['src_address'] = row[10]
             data['dst_address'] = row[11]
             data['call_id'] = row[12]
+            data['media_ip'] = row[13]
+            data['lrn'] = row[14]
+            data['lcr_carrier'] = row[15]
+            data['lcr_ocn'] = row[16]
+            duration_secs = int(row[2]) if row[2] else 0
+            rate = _get_rate(row[15], row[14], row[16])
+            import math as _math
+            billed_min = _math.ceil(duration_secs / 6.0) * 6.0 / 60.0 if duration_secs > 0 else 0.0
+            data['cost_per_minute'] = round(rate, 6)
+            data['total_cost'] = round(rate * billed_min, 6) if duration_secs > 0 else 0.0
             cdrs.append(data)
 
         response_payload['status'] = "200"

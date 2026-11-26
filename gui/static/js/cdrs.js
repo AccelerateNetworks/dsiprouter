@@ -89,7 +89,8 @@
           {"data": "dst_username"},
           {"data": "src_address"},
           {"data": "dst_address"},
-          {"data": "call_id", "orderable": false}
+          {"data": "call_id", "orderable": false, "className": "text-dim-dark"},
+          {"data": "media_ip", "orderable": false}
         ],
         "order": [[1, 'desc']],
         "pageLength": 100

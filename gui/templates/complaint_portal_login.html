@@ -1,0 +1,50 @@
+{% extends 'login_layout.html' %}
+{% block title %}– Routing Portal Login{% endblock %}
+
+{% block body %}
+<div style="max-width:380px; margin:100px auto; padding:0 16px;">
+  <div style="background:#fff; border-radius:8px; box-shadow:0 2px 8px rgba(0,0,0,.1); padding:36px;">
+    <div style="text-align:center; margin-bottom:24px;">
+      <span style="font-size:2rem;">&#9743;</span>
+      <h2 style="margin:8px 0 4px; font-size:1.3rem; color:#2c3e50;">Routing Portal</h2>
+      <p style="color:#7f8c8d; font-size:.9rem; margin:0;">Sign in to report routing issues</p>
+    </div>
+
+    <div id="login-error" style="display:none;" class="alert alert-danger"></div>
+
+    <div class="form-group">
+      <input id="inp-user" type="text" class="form-control" placeholder="Username" autofocus>
+    </div>
+    <div class="form-group">
+      <input id="inp-pass" type="password" class="form-control" placeholder="Password">
+    </div>
+    <button id="btn-login" class="btn btn-primary btn-block">Sign In</button>
+  </div>
+</div>
+{% endblock %}
+
+{% block custom_js %}
+<script>
+function doLogin() {
+  $('#login-error').hide();
+  $.ajax({
+    url: '/complaints/login',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify({
+      username: $('#inp-user').val().trim(),
+      password: $('#inp-pass').val()
+    }),
+    success: function(r) {
+      if (r.success) { window.location = '/complaints'; }
+      else { $('#login-error').text(r.error).show(); }
+    },
+    error: function() {
+      $('#login-error').text('Login failed. Please try again.').show();
+    }
+  });
+}
+$('#btn-login').on('click', doLogin);
+$('#inp-pass').on('keydown', function(e){ if (e.key === 'Enter') doLogin(); });
+</script>
+{% endblock %}

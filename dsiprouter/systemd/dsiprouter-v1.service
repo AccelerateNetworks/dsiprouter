@@ -33,6 +33,11 @@ ExecStart=/usr/bin/dsiprouter exec
 TimeoutStopSec=3
 KillMode=mixed
 Restart=on-failure
+# Safety net: a runaway request (e.g. LCR sync over a large rate deck) should
+# degrade this service alone, not trigger the kernel OOM killer against the
+# whole host. MemoryLimit kills just this cgroup so systemd can restart it
+# cleanly. (Older systemd here lacks MemoryHigh's soft-throttle tier.)
+MemoryLimit=1536M
 
 [Install]
 WantedBy=multi-user.target

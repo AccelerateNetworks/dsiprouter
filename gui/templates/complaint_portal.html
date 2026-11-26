@@ -1,0 +1,988 @@
+{% extends 'login_layout.html' %}
+{% block title %}– Routing {% if magic_link_label %}Issue Report{% else %}Complaints{% endif %}{% endblock %}
+
+{% block custom_css %}
+<style>
+  body { background: #f5f6fa; }
+  .cp-card {
+    background: #fff;
+    border-radius: 8px;
+    box-shadow: 0 2px 8px rgba(0,0,0,.08);
+    padding: 32px;
+    margin-bottom: 24px;
+  }
+  .cp-header {
+    border-bottom: 2px solid #e8ecf0;
+    margin-bottom: 24px;
+    padding-bottom: 12px;
+  }
+  .cp-header h2 { margin: 0; font-size: 1.5rem; color: #2c3e50; }
+  .cp-header p  { margin: 4px 0 0; color: #7f8c8d; font-size: .9rem; }
+  .call-row {
+    border: 1px solid #e8ecf0;
+    border-radius: 6px;
+    padding: 12px 16px;
+    margin-bottom: 10px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .call-row:hover   { border-color: #3498db; background: #f0f7ff; }
+  .call-row.selected{ border-color: #2980b9; background: #e8f4fd; }
+  .call-row .call-time  { font-weight: 600; color: #2c3e50; }
+  .call-row .call-meta  { color: #7f8c8d; font-size: .85rem; margin-top: 2px; }
+  .call-row .call-carrier { float: right; font-size: .85rem;
+                            background: #eaf0fb; color: #2471a3;
+                            padding: 2px 8px; border-radius: 12px; }
+  .reason-btn {
+    display: block; width: 100%; text-align: left;
+    padding: 10px 14px; margin-bottom: 8px;
+    border: 1px solid #dce1e7; border-radius: 6px;
+    background: #fff; cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .reason-btn:hover    { border-color: #3498db; background: #f0f7ff; }
+  .reason-btn.selected { border-color: #2980b9; background: #e8f4fd; color: #1a5276; font-weight: 500; }
+  .ring-count-wrap { display: none; margin-top: 8px; }
+  #no-calls-msg { display: none; color: #7f8c8d; text-align: center; padding: 24px 0; }
+  #call-list    { display: none; }
+  #report-form  { display: none; }
+  #success-msg  { display: none; }
+  .step-badge {
+    display: inline-block; width: 24px; height: 24px; line-height: 24px;
+    text-align: center; border-radius: 50%;
+    background: #2980b9; color: #fff; font-size: .8rem;
+    font-weight: 700; margin-right: 8px; flex-shrink: 0;
+  }
+  .step-title { display: flex; align-items: center; margin-bottom: 18px; }
+  .step-title h4 { margin: 0; font-size: 1rem; color: #2c3e50; }
+  /* Magic link management */
+  #links-section { display: none; }
+  .link-row { border: 1px solid #e8ecf0; border-radius: 6px;
+              padding: 10px 14px; margin-bottom: 8px; }
+  .link-url { font-family: monospace; font-size: .8rem;
+              color: #555; word-break: break-all; }
+  .caller-id-tag {
+    display: inline-block; background: #eaf0fb; color: #2471a3;
+    padding: 1px 8px; border-radius: 10px; font-size: .8rem; margin: 2px;
+  }
+  /* Decline log */
+  #decline-section table { width:100%; font-size:.85rem; border-collapse:collapse; table-layout:auto; }
+  #decline-section th { background:#f5f6fa; color:#555; font-weight:600;
+                        padding:8px 10px; text-align:left; border-bottom:2px solid #e8ecf0; white-space:nowrap; }
+  #decline-section td { padding:7px 10px; border-bottom:1px solid #f0f0f0; vertical-align:top; word-break:break-word; }
+  #decline-section td.col-phone { white-space:nowrap; }
+  #decline-section tr:hover td { background:#fafbfc; }
+  .sip-badge { display:inline-block; padding:1px 7px; border-radius:10px; font-size:.8rem;
+               font-weight:600; background:#fdecea; color:#c0392b; }
+  .sip-badge.ok { background:#eafaf1; color:#1e8449; }
+  .handled-check { color:#27ae60; font-size:1rem; }
+  .handled-row td { opacity:.6; }
+  #decline-bulk-bar { display:none; background:#eaf4ff; border:1px solid #aed6f1;
+    border-radius:6px; padding:8px 14px; margin-bottom:10px;
+    align-items:center; gap:12px; flex-wrap:wrap; }
+  .decline-note-input { width:100%; font-size:.82rem; padding:2px 5px;
+    border:1px solid #ccc; border-radius:4px; margin-top:3px; }
+  .btn-save-note { font-size:.75rem; padding:1px 7px; margin-top:3px; }
+</style>
+{% endblock %}
+
+{% block body %}
+<div style="max-width:680px; margin: 40px auto; padding: 0 16px;">
+
+  <!-- Header -->
+  <div class="cp-card cp-header" style="padding: 20px 32px;">
+    <h2>
+      <span style="color:#2980b9;">&#9743;</span>
+      {% if magic_link_label %}{{ magic_link_label }}{% else %}Routing Issue Report{% endif %}
+    </h2>
+    <p>
+      {% if magic_link_label %}
+        Report a call routing problem. We'll investigate and fix it as quickly as possible.
+      {% else %}
+        Look up recent calls and flag routing issues.
+      {% endif %}
+    </p>
+  </div>
+
+  <!-- Step 1: Phone Number Lookup -->
+  <div class="cp-card" id="step-lookup">
+    <div class="step-title">
+      <span class="step-badge">1</span>
+      <h4>Enter the phone number you were trying to reach</h4>
+    </div>
+
+    {% if not magic_link_token and endpoint_groups %}
+    <div class="form-group" style="margin-bottom:14px;">
+      <label>Endpoint Group</label>
+      <select id="sel-gwgroup" class="form-control">
+        <option value="">— All —</option>
+        {% for g in endpoint_groups %}
+        <option value="{{ g.id }}">{{ g.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endif %}
+
+    <div class="input-group">
+      <input id="inp-phone" type="tel" class="form-control"
+             placeholder="e.g. 15095550100" style="font-size:1.1rem; height:44px;">
+      <span class="input-group-btn">
+        <button id="btn-lookup" class="btn btn-primary" style="height:44px;">
+          Look Up
+        </button>
+      </span>
+    </div>
+    <div id="lookup-spinner" style="display:none; margin-top:10px; color:#7f8c8d;">
+      Searching calls in the last 72 hours&hellip;
+    </div>
+  </div>
+
+  <!-- Step 2: Select a Call -->
+  <div class="cp-card" id="call-list">
+    <div class="step-title">
+      <span class="step-badge">2</span>
+      <h4>Select the call you had trouble with</h4>
+    </div>
+    <div id="call-list-inner"></div>
+  </div>
+
+  <div class="cp-card" id="no-calls-msg" style="text-align:center; color:#7f8c8d; padding:28px;">
+    <p style="font-size:1.5rem; margin:0;">&#128683;</p>
+    <p>No calls to that number were found in the last 72 hours.</p>
+    <p style="font-size:.85rem;">If the call was made more than 72 hours ago, please contact support directly.</p>
+  </div>
+
+  <!-- Step 3: Describe the Problem -->
+  <div class="cp-card" id="report-form">
+    <div class="step-title">
+      <span class="step-badge">3</span>
+      <h4>What happened when you called?</h4>
+    </div>
+
+    <div id="reason-btns">
+      <button class="reason-btn" data-reason="never_rang">
+        &#128263; Phone number never rang
+      </button>
+      <button class="reason-btn" data-reason="rang_endlessly">
+        &#9854; Phone number rang endlessly
+      </button>
+      <button class="reason-btn" data-reason="rang_silence">
+        &#128263; Phone number rang and connected to silence
+        <div class="ring-count-wrap">
+          <label style="font-weight:400; font-size:.85rem; margin-bottom:2px;">
+            How many times did it ring?
+          </label>
+          <input type="number" class="form-control ring-count-input" min="1" max="30"
+                 placeholder="Ring count" style="width:140px;" onclick="event.stopPropagation()">
+        </div>
+      </button>
+      <button class="reason-btn" data-reason="rang_no_voicemail">
+        &#128683; Phone number rang and hung up without reaching voicemail
+        <div class="ring-count-wrap">
+          <label style="font-weight:400; font-size:.85rem; margin-bottom:2px;">
+            How many times did it ring?
+          </label>
+          <input type="number" class="form-control ring-count-input" min="1" max="30"
+                 placeholder="Ring count" style="width:140px;" onclick="event.stopPropagation()">
+        </div>
+      </button>
+      <button class="reason-btn" data-reason="generic_voicemail">
+        &#128222; Generic voicemail greeting reached
+      </button>
+    </div>
+
+    <div class="form-group" style="margin-top:20px;">
+      <label>Who were you trying to reach? <span style="color:#7f8c8d;">(name or business)</span></label>
+      <input id="inp-contact-name" type="text" class="form-control"
+             placeholder="e.g. Dr. Smith's Office">
+    </div>
+
+    <div class="form-group">
+      <label>Additional notes <span style="color:#7f8c8d;">(optional)</span></label>
+      <textarea id="inp-notes" class="form-control" rows="2"
+                placeholder="Any other details about the issue…"></textarea>
+    </div>
+
+    <button id="btn-submit" class="btn btn-danger btn-block" disabled style="margin-top:8px;">
+      Submit Report
+    </button>
+    <div id="submit-spinner" style="display:none; margin-top:8px; color:#7f8c8d;">
+      Submitting&hellip;
+    </div>
+    <div id="submit-error" style="display:none; margin-top:8px;"
+         class="alert alert-danger"></div>
+  </div>
+
+  <!-- Success -->
+  <div class="cp-card" id="success-msg" style="text-align:center; padding:36px;">
+    <p style="font-size:2rem; margin:0;">&#9989;</p>
+    <h3 style="color:#27ae60; margin:12px 0 6px;">Report Submitted</h3>
+    <p id="success-detail" style="color:#555;"></p>
+    <button class="btn btn-default" onclick="resetPortal()">Report Another Issue</button>
+  </div>
+
+  <!-- Decline Log -->
+  {% if not magic_link_token %}
+  <div id="decline-section" class="cp-card">
+    <div class="cp-header" style="margin-bottom:16px;">
+      <h2 style="font-size:1.2rem;">&#128683; Decline Log
+        <span id="decline-count" style="font-size:.85rem; color:#7f8c8d; font-weight:400; margin-left:8px;"></span>
+      </h2>
+      <p>Call attempts in the last 72 hours that failed routing.</p>
+    </div>
+    <div style="margin-bottom:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      {% if endpoint_groups %}
+      <select id="decline-gwgroup" class="form-control" style="width:auto;">
+        <option value="">— All Groups —</option>
+        {% for g in endpoint_groups %}
+        <option value="{{ g.id }}">{{ g.name }}</option>
+        {% endfor %}
+      </select>
+      {% endif %}
+      <button class="btn btn-default btn-sm" onclick="loadDeclines()">&#8635; Refresh</button>
+    </div>
+    <div id="decline-bulk-bar" style="display:none;">
+      <span id="decline-sel-count" style="font-size:.85rem; font-weight:600;"></span>
+      <button class="btn btn-success btn-sm" id="btn-bulk-handled">&#10003; Mark Selected Handled</button>
+      <button class="btn btn-default btn-sm" id="btn-bulk-desel" style="margin-left:auto;">Deselect All</button>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:28px;"><input type="checkbox" id="decline-check-all" title="Select all"></th>
+            <th>Time</th>
+            <th>From</th>
+            <th>To</th>
+            <th>Provider</th>
+            <th>Code</th>
+            <th>Reason</th>
+            <th>Reason Header</th>
+            <th>Notes / Action</th>
+          </tr>
+        </thead>
+        <tbody id="decline-tbody">
+          <tr><td colspan="9" style="color:#7f8c8d; text-align:center; padding:20px;">
+            Loading&hellip;</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- Magic Link Management (admin only) -->
+  {% if not magic_link_token %}
+  <div id="links-section" class="cp-card">
+    <div class="cp-header" style="margin-bottom:20px;">
+      <h2 style="font-size:1.2rem;">&#128279; Magic Links</h2>
+      <p>Generate shareable links so your customers can report routing issues directly.</p>
+    </div>
+
+    <button class="btn btn-primary btn-sm" id="btn-show-create">
+      + Create New Link
+    </button>
+
+    <div id="create-link-form" style="display:none; margin-top:16px; padding:16px;
+         border:1px solid #e8ecf0; border-radius:6px;">
+      <div class="form-group">
+        <label>Label</label>
+        <input id="lnk-label" type="text" class="form-control"
+               placeholder="e.g. Acme Corp Portal">
+      </div>
+      {% if not scoped_gwgroupid %}
+      <div class="form-group">
+        <label>Endpoint Group</label>
+        <select id="lnk-gwgroup" class="form-control">
+          {% for g in endpoint_groups %}
+          <option value="{{ g.id }}">{{ g.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% else %}
+      <input type="hidden" id="lnk-gwgroup" value="{{ scoped_gwgroupid }}">
+      {% endif %}
+      <div class="form-group">
+        <label>Restrict to Caller IDs
+          <span style="color:#7f8c8d; font-weight:400;">(optional — comma-separated, blank = all)</span>
+        </label>
+        <input id="lnk-callerids" type="text" class="form-control"
+               placeholder="e.g. 12065550101, 12065550102">
+      </div>
+      <div class="form-group">
+        <label>Expires after (days) <span style="color:#7f8c8d; font-weight:400;">(optional)</span></label>
+        <input id="lnk-expires" type="number" class="form-control" min="1" max="3650"
+               placeholder="e.g. 30" style="width:160px;">
+      </div>
+      <button class="btn btn-success btn-sm" id="btn-create-link">Create Link</button>
+      <button class="btn btn-default btn-sm" id="btn-cancel-create">Cancel</button>
+      <div id="new-link-result" style="display:none; margin-top:12px;">
+        <label>Share this link:</label>
+        <div class="input-group">
+          <input id="new-link-url" type="text" class="form-control link-url" readonly>
+          <span class="input-group-btn">
+            <button class="btn btn-default btn-sm" onclick="copyLink()">Copy</button>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div id="links-table" style="margin-top:20px;"></div>
+
+    <!-- Portal Users -->
+    <div class="cp-header" style="margin-top:28px; margin-bottom:16px;">
+      <h2 style="font-size:1.2rem;">&#128100; Portal Users</h2>
+      <p>Accounts that can log into /complaints scoped to a single endpoint group.</p>
+    </div>
+    <button class="btn btn-primary btn-sm" id="btn-show-user-create">+ Create User</button>
+
+    <div id="create-user-form" style="display:none; margin-top:16px; padding:16px;
+         border:1px solid #e8ecf0; border-radius:6px;">
+      <div class="form-group">
+        <label>Username</label>
+        <input id="usr-username" type="text" class="form-control" style="width:220px;">
+      </div>
+      <div class="form-group">
+        <label>Password</label>
+        <input id="usr-password" type="password" class="form-control" style="width:220px;">
+      </div>
+      {% if not scoped_gwgroupid %}
+      <div class="form-group">
+        <label>Endpoint Group</label>
+        <select id="usr-gwgroup" class="form-control" style="width:auto;">
+          {% for g in endpoint_groups %}
+          <option value="{{ g.id }}">{{ g.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% else %}
+      <input type="hidden" id="usr-gwgroup" value="{{ scoped_gwgroupid }}">
+      {% endif %}
+      <div class="form-group">
+        <label>Label <span style="color:#7f8c8d; font-weight:400;">(optional)</span></label>
+        <input id="usr-label" type="text" class="form-control" style="width:220px;"
+               placeholder="e.g. carrier admin">
+      </div>
+      <button class="btn btn-success btn-sm" id="btn-create-user">Create</button>
+      <button class="btn btn-default btn-sm" id="btn-cancel-user">Cancel</button>
+    </div>
+    <div id="users-table" style="margin-top:16px;"></div>
+  </div>
+
+  <!-- Media IP Labels -->
+  {% if is_admin %}
+  <div id="media-ip-section" class="cp-card">
+    <div class="cp-header" style="margin-bottom:16px;">
+      <h2 style="font-size:1.2rem;">&#127991; Media IP Labels</h2>
+      <p>Unlabeled media IPs seen in the last 72 hours. ISP names are pre-filled — edit and save to label them.</p>
+    </div>
+    <div style="margin-bottom:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <button class="btn btn-default btn-sm" id="btn-refresh-ips">&#8635; Refresh</button>
+      <button class="btn btn-success btn-sm" id="btn-save-all-ips">Save All</button>
+      <span id="media-ip-status" style="font-size:.85rem; color:#7f8c8d;"></span>
+    </div>
+    <div id="media-ip-table-wrap" style="overflow-x:auto;">
+      <table id="media-ip-table" style="width:100%; font-size:.85rem; border-collapse:collapse;">
+        <thead>
+          <tr>
+            <th style="padding:8px 10px; text-align:left; border-bottom:2px solid #e8ecf0; white-space:nowrap;">IP Address</th>
+            <th style="padding:8px 10px; text-align:left; border-bottom:2px solid #e8ecf0;">Label</th>
+            <th style="padding:8px 10px; text-align:left; border-bottom:2px solid #e8ecf0; width:70px;"></th>
+          </tr>
+        </thead>
+        <tbody id="media-ip-tbody">
+          <tr><td colspan="3" style="padding:16px; color:#7f8c8d; text-align:center;">Loading…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {% endif %}
+  {% endif %}
+
+</div>
+{% endblock %}
+
+{% block custom_js %}
+<script>
+const MAGIC_TOKEN    = {{ magic_link_token|tojson }};
+const SCOPED_GWGROUP = {{ scoped_gwgroupid|tojson }};
+
+let selectedCallId  = null;
+let selectedReason  = null;
+let selectedRingCnt = null;
+let foundCalls      = [];
+
+// ── Lookup ────────────────────────────────────────────────────────────────────
+$('#btn-lookup').on('click', doLookup);
+$('#inp-phone').on('keydown', function(e){ if (e.key === 'Enter') doLookup(); });
+
+function doLookup() {
+  const phone = $('#inp-phone').val().trim();
+  if (!phone) return;
+
+  $('#lookup-spinner').show();
+  $('#call-list').hide();
+  $('#no-calls-msg').hide();
+  $('#report-form').hide();
+  $('#success-msg').hide();
+  selectedCallId = null;
+
+  const payload = { phone_number: phone };
+  if (MAGIC_TOKEN) {
+    payload.token = MAGIC_TOKEN;
+  } else {
+    const gw = $('#sel-gwgroup').val();
+    if (gw) payload.gwgroupid = gw;
+  }
+
+  $.ajax({
+    url: '/complaints/lookup',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify(payload),
+    success: function(resp) {
+      $('#lookup-spinner').hide();
+      if (!resp.success) { alert(resp.error); return; }
+      foundCalls = resp.calls;
+      if (!foundCalls.length) {
+        $('#no-calls-msg').show();
+        return;
+      }
+      renderCalls(foundCalls);
+      $('#call-list').show();
+    },
+    error: function() {
+      $('#lookup-spinner').hide();
+      alert('Lookup failed. Please try again.');
+    }
+  });
+}
+
+function renderCalls(calls) {
+  let html = '';
+  calls.forEach(function(c, i) {
+    const dur   = c.duration ? fmtDuration(c.duration) : 'No answer';
+    const badge = c.media_label || c.lcr_carrier || '—';
+    const src   = c.src_username || '—';
+    html += `
+      <div class="call-row" data-idx="${i}" onclick="selectCall(${i})">
+        <span class="call-carrier">${escHtml(badge)}</span>
+        <div class="call-time">${escHtml(c.call_start_time)} &nbsp;&middot;&nbsp; ${escHtml(dur)}</div>
+        <div class="call-meta">From: ${escHtml(src)} &nbsp;&rarr;&nbsp; ${escHtml(c.dst_username || c.lrn || '—')}</div>
+      </div>`;
+  });
+  $('#call-list-inner').html(html);
+}
+
+function selectCall(idx) {
+  $('.call-row').removeClass('selected');
+  $(`.call-row[data-idx="${idx}"]`).addClass('selected');
+  selectedCallId = foundCalls[idx].sip_call_id;
+  selectedReason = null;
+  $('.reason-btn').removeClass('selected');
+  $('.ring-count-wrap').hide();
+  $('#btn-submit').prop('disabled', true);
+  $('#report-form').show();
+  $('html, body').animate({ scrollTop: $('#report-form').offset().top - 20 }, 200);
+}
+
+// ── Reason selection ──────────────────────────────────────────────────────────
+$('.reason-btn').on('click', function() {
+  $('.reason-btn').removeClass('selected');
+  $('.ring-count-wrap').hide();
+  $(this).addClass('selected');
+  selectedReason = $(this).data('reason');
+
+  if (selectedReason === 'rang_silence' || selectedReason === 'rang_no_voicemail') {
+    $(this).find('.ring-count-wrap').show();
+  }
+  checkSubmitReady();
+});
+
+function checkSubmitReady() {
+  $('#btn-submit').prop('disabled', !(selectedCallId && selectedReason));
+}
+
+// ── Submit ────────────────────────────────────────────────────────────────────
+$('#btn-submit').on('click', function() {
+  if (!selectedCallId || !selectedReason) return;
+
+  // Gather ring count if applicable
+  selectedRingCnt = null;
+  if (selectedReason === 'rang_silence' || selectedReason === 'rang_no_voicemail') {
+    const rc = parseInt($('.reason-btn.selected .ring-count-input').val(), 10);
+    if (!isNaN(rc) && rc > 0) selectedRingCnt = rc;
+  }
+
+  const payload = {
+    phone_number:  $('#inp-phone').val().trim(),
+    sip_call_id:   selectedCallId,
+    reason:        selectedReason,
+    ring_count:    selectedRingCnt,
+    contact_name:  $('#inp-contact-name').val().trim(),
+    notes:         $('#inp-notes').val().trim(),
+  };
+  if (MAGIC_TOKEN) {
+    payload.token = MAGIC_TOKEN;
+  } else {
+    const gw = $('#sel-gwgroup').val();
+    if (gw) payload.gwgroupid = gw;
+  }
+
+  $('#btn-submit').prop('disabled', true);
+  $('#submit-spinner').show();
+  $('#submit-error').hide();
+
+  $.ajax({
+    url: '/complaints/report',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify(payload),
+    success: function(resp) {
+      $('#submit-spinner').hide();
+      if (!resp.success) {
+        $('#submit-error').text(resp.error).show();
+        $('#btn-submit').prop('disabled', false);
+        return;
+      }
+      let detail = 'Your report has been received and we will investigate the routing issue.';
+      if (resp.carrier_flagged) {
+        detail += ' Carrier <strong>' + escHtml(resp.carrier_flagged) + '</strong> has been flagged for review.';
+      }
+      $('#success-detail').html(detail);
+      $('#report-form').hide();
+      $('#call-list').hide();
+      $('#success-msg').show();
+    },
+    error: function() {
+      $('#submit-spinner').hide();
+      $('#submit-error').text('Submission failed. Please try again.').show();
+      $('#btn-submit').prop('disabled', false);
+    }
+  });
+});
+
+function resetPortal() {
+  selectedCallId = selectedReason = selectedRingCnt = null;
+  foundCalls = [];
+  $('#inp-phone').val('');
+  $('#inp-contact-name').val('');
+  $('#inp-notes').val('');
+  $('#call-list').hide();
+  $('#no-calls-msg').hide();
+  $('#report-form').hide();
+  $('#success-msg').hide();
+  $('.reason-btn').removeClass('selected');
+  $('.ring-count-wrap').hide();
+  $('#btn-submit').prop('disabled', true);
+}
+
+// ── Magic link management ─────────────────────────────────────────────────────
+{% if not magic_link_token %}
+$(document).ready(function() {
+  $('#links-section').show();
+  loadLinks();
+  loadUsers();
+  loadDeclines();
+});
+
+// ── Decline log ───────────────────────────────────────────────────────────────
+$('#decline-gwgroup').on('change', loadDeclines);
+
+function loadDeclines() {
+  const gw = $('#decline-gwgroup').val() || (SCOPED_GWGROUP || '');
+  const url = '/complaints/declines' + (gw ? '?gwgroupid=' + gw : '');
+  $.get(url, function(resp) {
+    if (!resp.success) {
+      $('#decline-tbody').html('<tr><td colspan="9" style="color:#c0392b;">Error loading declines.</td></tr>');
+      return;
+    }
+    $('#decline-count').text('(' + resp.declines.length + ' entries)');
+    $('#decline-check-all').prop('checked', false);
+    $('#decline-bulk-bar').hide();
+    if (!resp.declines.length) {
+      $('#decline-tbody').html('<tr><td colspan="9" style="color:#7f8c8d; text-align:center; padding:20px;">No declines in the last 72 hours.</td></tr>');
+      return;
+    }
+    let rows = '';
+    resp.declines.forEach(function(d) {
+      const codeCls    = (d.sip_code && d.sip_code[0] === '2') ? 'ok' : '';
+      const reasonHdr  = parseReasonHdrHtml(d.reason_header);
+      const handledCls = d.handled ? ' class="handled-row"' : '';
+      const checkDisab = d.handled ? ' disabled title="Already handled"' : '';
+      const handledBtn = d.handled
+        ? '<span class="handled-check">&#10003; Handled</span>'
+        : `<button class="btn btn-success btn-xs btn-mark-handled" data-id="${d.id}">&#10003; Mark Handled</button>`;
+      const noteHtml = `<div>
+          <input type="text" class="decline-note-input" data-id="${d.id}"
+            placeholder="Add note…" value="${escHtml(d.notes)}">
+          <button class="btn btn-default btn-xs btn-save-note" data-id="${d.id}">Save</button>
+        </div>`;
+      rows += `<tr data-id="${d.id}"${handledCls}>
+        <td><input type="checkbox" class="decline-chk" data-id="${d.id}"${checkDisab}></td>
+        <td style="white-space:nowrap;">${escHtml(d.created_at)}</td>
+        <td class="col-phone">${escHtml(d.src_username)}</td>
+        <td class="col-phone">${escHtml(d.dst_username)}</td>
+        <td>${escHtml(d.media_label || d.carrier || '—')}</td>
+        <td style="white-space:nowrap;"><span class="sip-badge ${codeCls}">${escHtml(d.sip_code)}</span></td>
+        <td>${escHtml(d.sip_reason)}</td>
+        <td style="color:#555;">${reasonHdr}</td>
+        <td>${handledBtn}${noteHtml}</td>
+      </tr>`;
+    });
+    $('#decline-tbody').html(rows);
+    updateBulkBar();
+  }).fail(function() {
+    $('#decline-tbody').html('<tr><td colspan="9" style="color:#c0392b;">Failed to load.</td></tr>');
+  });
+}
+
+function updateBulkBar() {
+  const checked = $('.decline-chk:checked').length;
+  if (checked > 0) {
+    $('#decline-sel-count').text(checked + ' selected');
+    $('#decline-bulk-bar').css('display', 'flex');
+  } else {
+    $('#decline-bulk-bar').hide();
+  }
+}
+
+$(document).on('change', '.decline-chk', updateBulkBar);
+
+$('#decline-check-all').on('change', function() {
+  $('.decline-chk:not(:disabled)').prop('checked', this.checked);
+  updateBulkBar();
+});
+
+$(document).on('click', '.btn-mark-handled', function() {
+  const id  = $(this).data('id');
+  const btn = $(this);
+  btn.prop('disabled', true).text('Saving…');
+  $.ajax({
+    url: '/complaints/declines/' + id,
+    method: 'PUT',
+    contentType: 'application/json',
+    data: JSON.stringify({handled: true}),
+    success: function(r) {
+      if (!r.success) { alert(r.error || 'Failed'); btn.prop('disabled', false).text('Mark Handled'); return; }
+      const row = btn.closest('tr');
+      row.addClass('handled-row');
+      btn.replaceWith('<span class="handled-check">&#10003; Handled</span>');
+      row.find('.decline-chk').prop('disabled', true).prop('checked', false);
+      updateBulkBar();
+    },
+    error: function() { alert('Failed to update.'); btn.prop('disabled', false).text('Mark Handled'); }
+  });
+});
+
+$(document).on('click', '.btn-save-note', function() {
+  const id   = $(this).data('id');
+  const note = $(this).closest('td').find('.decline-note-input').val().trim();
+  const btn  = $(this);
+  btn.prop('disabled', true).text('…');
+  $.ajax({
+    url: '/complaints/declines/' + id,
+    method: 'PUT',
+    contentType: 'application/json',
+    data: JSON.stringify({notes: note}),
+    success: function(r) {
+      if (!r.success) { alert(r.error || 'Failed'); }
+      btn.prop('disabled', false).text('Save');
+    },
+    error: function() { alert('Failed to save note.'); btn.prop('disabled', false).text('Save'); }
+  });
+});
+
+$('#btn-bulk-handled').on('click', function() {
+  const ids = $('.decline-chk:checked').map(function() { return $(this).data('id'); }).get();
+  if (!ids.length) return;
+  const btn = $(this);
+  btn.prop('disabled', true).text('Saving…');
+  $.ajax({
+    url: '/complaints/declines/bulk-handled',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify({ids: ids}),
+    success: function(r) {
+      btn.prop('disabled', false).text('&#10003; Mark Selected Handled');
+      if (!r.success) { alert(r.error || 'Failed'); return; }
+      ids.forEach(function(id) {
+        const row = $('tr[data-id="' + id + '"]');
+        row.addClass('handled-row');
+        row.find('.btn-mark-handled').replaceWith('<span class="handled-check">&#10003; Handled</span>');
+        row.find('.decline-chk').prop('disabled', true).prop('checked', false);
+      });
+      updateBulkBar();
+      $('#decline-check-all').prop('checked', false);
+    },
+    error: function() { alert('Bulk update failed.'); btn.prop('disabled', false).text('&#10003; Mark Selected Handled'); }
+  });
+});
+
+$('#btn-bulk-desel').on('click', function() {
+  $('.decline-chk').prop('checked', false);
+  $('#decline-check-all').prop('checked', false);
+  updateBulkBar();
+});
+
+// ── Portal users ──────────────────────────────────────────────────────────────
+$('#btn-show-user-create').on('click', function() { $('#create-user-form').toggle(); });
+$('#btn-cancel-user').on('click', function()       { $('#create-user-form').hide(); });
+
+$('#btn-create-user').on('click', function() {
+  $.ajax({
+    url: '/complaints/users',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify({
+      username:  $('#usr-username').val().trim(),
+      password:  $('#usr-password').val(),
+      gwgroupid: $('#usr-gwgroup').val(),
+      label:     $('#usr-label').val().trim(),
+    }),
+    success: function(r) {
+      if (!r.success) { alert(r.error); return; }
+      $('#create-user-form').hide();
+      $('#usr-username').val(''); $('#usr-password').val(''); $('#usr-label').val('');
+      loadUsers();
+    },
+    error: function() { alert('Failed to create user.'); }
+  });
+});
+
+function loadUsers() {
+  $.get('/complaints/users', function(resp) {
+    if (!resp.success) return;
+    let html = '';
+    if (!resp.users.length) {
+      html = '<p style="color:#7f8c8d; font-size:.9rem;">No portal users yet.</p>';
+    } else {
+      resp.users.forEach(function(u) {
+        html += `
+          <div class="link-row" style="display:flex; justify-content:space-between; align-items:center;">
+            <div>
+              <strong>${escHtml(u.username)}</strong>
+              <span style="color:#7f8c8d; font-size:.85rem; margin-left:8px;">${escHtml(u.group_name)}</span>
+              ${u.label ? '<span style="color:#555; font-size:.85rem; margin-left:6px;">— ' + escHtml(u.label) + '</span>' : ''}
+              <div style="font-size:.8rem; color:#aaa; margin-top:2px;">Login: <code>/complaints/login</code></div>
+            </div>
+            <button class="btn btn-default btn-xs" onclick="deleteUser(${u.id})">Delete</button>
+          </div>`;
+      });
+    }
+    $('#users-table').html(html);
+  });
+}
+
+function deleteUser(id) {
+  if (!confirm('Delete this portal user?')) return;
+  $.ajax({
+    url: '/complaints/users/' + id,
+    method: 'DELETE',
+    success: function(r) { if (r.success) loadUsers(); }
+  });
+}
+
+// ── Media IP Labels ───────────────────────────────────────────────────────────
+{% if is_admin %}
+function loadUnlabeledIPs() {
+  $('#media-ip-status').text('');
+  $('#media-ip-tbody').html('<tr><td colspan="3" style="padding:16px; color:#7f8c8d; text-align:center;">Loading…</td></tr>');
+  $.get('/complaints/media-ips/unlabeled', function(resp) {
+    if (!resp.success) {
+      $('#media-ip-tbody').html('<tr><td colspan="3" style="color:#c0392b; padding:12px;">Error: ' + escHtml(resp.error || 'Failed') + '</td></tr>');
+      return;
+    }
+    if (!resp.ips.length) {
+      $('#media-ip-tbody').html('<tr><td colspan="3" style="color:#27ae60; padding:16px; text-align:center;">&#10003; All media IPs are labeled.</td></tr>');
+      return;
+    }
+    let rows = '';
+    resp.ips.forEach(function(item) {
+      rows += `<tr data-ip="${escHtml(item.ip)}">
+        <td style="padding:6px 10px; border-bottom:1px solid #f0f0f0; white-space:nowrap; font-family:monospace;">${escHtml(item.ip)}</td>
+        <td style="padding:6px 10px; border-bottom:1px solid #f0f0f0;">
+          <input type="text" class="form-control input-sm media-ip-label" value="${escHtml(item.isp)}" placeholder="e.g. Bandwidth.com" style="width:100%;">
+        </td>
+        <td style="padding:6px 10px; border-bottom:1px solid #f0f0f0;">
+          <button class="btn btn-success btn-xs btn-save-ip">Save</button>
+        </td>
+      </tr>`;
+    });
+    $('#media-ip-tbody').html(rows);
+  }).fail(function() {
+    $('#media-ip-tbody').html('<tr><td colspan="3" style="color:#c0392b; padding:12px;">Failed to load.</td></tr>');
+  });
+}
+
+function saveMediaIP(ip, label, btn) {
+  btn.prop('disabled', true).text('…');
+  $.ajax({
+    url: '/complaints/media-ips',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify({ip_addr: ip, label: label}),
+    success: function(r) {
+      if (!r.success) { alert(r.error || 'Failed'); btn.prop('disabled', false).text('Save'); return; }
+      btn.closest('tr').fadeOut(300, function() { $(this).remove(); });
+    },
+    error: function() { alert('Save failed.'); btn.prop('disabled', false).text('Save'); }
+  });
+}
+
+$(document).on('click', '.btn-save-ip', function() {
+  const row   = $(this).closest('tr');
+  const ip    = row.data('ip');
+  const label = row.find('.media-ip-label').val().trim();
+  if (!label) { alert('Please enter a label.'); return; }
+  saveMediaIP(ip, label, $(this));
+});
+
+$('#btn-refresh-ips').on('click', loadUnlabeledIPs);
+
+$('#btn-save-all-ips').on('click', function() {
+  const rows = $('#media-ip-tbody tr[data-ip]');
+  if (!rows.length) return;
+  let pending = 0;
+  rows.each(function() {
+    const row   = $(this);
+    const ip    = row.data('ip');
+    const label = row.find('.media-ip-label').val().trim();
+    if (!label) return;
+    pending++;
+    const btn = row.find('.btn-save-ip');
+    btn.prop('disabled', true).text('…');
+    $.ajax({
+      url: '/complaints/media-ips',
+      method: 'POST',
+      contentType: 'application/json',
+      data: JSON.stringify({ip_addr: ip, label: label}),
+      success: function(r) {
+        if (r.success) {
+          row.fadeOut(200, function() { $(this).remove(); pending--; if (!pending) $('#media-ip-status').text('All saved.'); });
+        } else {
+          btn.prop('disabled', false).text('Save');
+          pending--;
+        }
+      },
+      error: function() { btn.prop('disabled', false).text('Save'); pending--; }
+    });
+  });
+});
+
+$(document).ready(function() { loadUnlabeledIPs(); });
+{% endif %}
+
+{% endif %}
+
+$('#btn-show-create').on('click', function() {
+  $('#create-link-form').toggle();
+  $('#new-link-result').hide();
+});
+$('#btn-cancel-create').on('click', function() {
+  $('#create-link-form').hide();
+});
+
+$('#btn-create-link').on('click', function() {
+  const payload = {
+    label:       $('#lnk-label').val().trim(),
+    gwgroupid:   $('#lnk-gwgroup').val(),
+    caller_ids:  $('#lnk-callerids').val().trim(),
+    expires_days:$('#lnk-expires').val() || null,
+  };
+  $.ajax({
+    url: '/complaints/links',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify(payload),
+    success: function(resp) {
+      if (!resp.success) { alert(resp.error); return; }
+      $('#new-link-url').val(resp.url);
+      $('#new-link-result').show();
+      loadLinks();
+    },
+    error: function() { alert('Failed to create link.'); }
+  });
+});
+
+function copyLink() {
+  const el = document.getElementById('new-link-url');
+  el.select();
+  document.execCommand('copy');
+}
+
+function loadLinks() {
+  $.get('/complaints/links', function(resp) {
+    if (!resp.success) return;
+    let html = '';
+    if (!resp.links.length) {
+      html = '<p style="color:#7f8c8d; font-size:.9rem;">No magic links yet.</p>';
+    } else {
+      resp.links.forEach(function(l) {
+        const url = window.location.origin + '/complaints/' + l.token;
+        const cids = l.caller_ids.length
+          ? l.caller_ids.map(c => `<span class="caller-id-tag">${escHtml(c)}</span>`).join(' ')
+          : '<span style="color:#aaa; font-size:.8rem;">all caller IDs</span>';
+        html += `
+          <div class="link-row">
+            <div style="display:flex; justify-content:space-between; align-items:start;">
+              <div>
+                <strong>${escHtml(l.label || '(no label)')}</strong>
+                <span style="color:#7f8c8d; font-size:.85rem; margin-left:8px;">${escHtml(l.group_name)}</span>
+              </div>
+              <button class="btn btn-default btn-xs" onclick="deleteLink(${l.id}, this)">Delete</button>
+            </div>
+            <div class="link-url" style="margin:6px 0;">${escHtml(url)}
+              <a href="${escHtml(url)}" target="_blank" style="margin-left:6px; font-size:.8rem;">&nearr;</a>
+            </div>
+            <div>${cids}</div>
+            ${l.expires_at ? `<div style="font-size:.8rem; color:#7f8c8d; margin-top:4px;">Expires ${escHtml(l.expires_at)}</div>` : ''}
+          </div>`;
+      });
+    }
+    $('#links-table').html(html);
+  });
+}
+
+function deleteLink(id, btn) {
+  if (!confirm('Delete this magic link? It will immediately stop working.')) return;
+  $.ajax({
+    url: '/complaints/links/' + id,
+    method: 'DELETE',
+    success: function(resp) {
+      if (resp.success) loadLinks();
+    }
+  });
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function parseReasonHdr(hdr) {
+  if (!hdr) return '';
+  const mq = hdr.match(/text="([^"]*)"/i);
+  if (mq) return mq[1];
+  const mu = hdr.match(/text=([^;]+)/i);
+  if (mu) return mu[1].trim();
+  return hdr;
+}
+
+function parseReasonHdrHtml(hdr) {
+  if (!hdr) return '';
+  // v=analytics1;url=<URL> → clickable link
+  const ma = hdr.match(/v=analytics1;url=(\S+)/i);
+  if (ma) {
+    const url = ma[1];
+    return '<a href="' + escHtml(url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(url) + '</a>';
+  }
+  return escHtml(parseReasonHdr(hdr));
+}
+
+function fmtDuration(secs) {
+  if (!secs) return '0s';
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return m ? `${m}m ${s}s` : `${s}s`;
+}
+function escHtml(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;')
+         .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+</script>
+{% endblock %}

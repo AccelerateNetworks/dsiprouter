@@ -15,6 +15,7 @@
   {{ link_tag('datatables.min') }}
   {{ link_tag('highlight/{}'.format(highlight_theme|default('github'))) }}
   {{ link_tag('main') }}
+  {{ link_tag('theme') }}
 
   <!-- custom CSS -->
   {% block custom_css %}
@@ -23,6 +24,10 @@
 </head>
 
 <body>
+<script>
+  /* Apply saved theme immediately to prevent flash of unstyled content */
+  document.body.setAttribute('data-theme', localStorage.getItem('dsip-theme') || 'dark');
+</script>
 
   <div class="container">
     <div class="wrap">
@@ -31,6 +36,9 @@
           <a class="navbar-brand" href="http://dopensource.com/dsiprouter"><img
               src="{{ url_for('static', filename='images/dsiprouter_x50px.png') }}"></a>
           <ul class="nav navbar-nav navbar-right">
+            <button id="theme-toggle" title="Toggle dark/light mode">
+              <i id="theme-icon" class="fa fa-sun-o"></i>
+            </button>
             <div class="btn-group" style="margin-right: 0.5em">
               {% if state.kam_reload_required == True or state.dsip_reload_required == True %}
                 <button type="button" class="btn btn-warning" id="reload">Reload</button>
@@ -138,8 +146,54 @@
           -->
           <li class="nav-header">
             <div class="link">
+              <i class="fa fa-lg fa-dollar"></i>
+              <a class="navlink" href="/lcr">Least Cost Routing</a>
+              <i class="fa fa-chevron-down"></i>
+            </div>
+          </li>
+
+          <li class="nav-header">
+            <div class="link">
               <i class="fa fa-lg fa-file-image-o"></i>
               <a class="navlink" href="/cdrs">Call Detail Records</a>
+              <i class="fa fa-chevron-down"></i>
+            </div>
+          </li>
+
+          <li class="nav-header">
+            <div class="link">
+              <i class="fa fa-lg fa-list-alt"></i>
+              <a class="navlink" href="#">Carrier Records</a>
+              <i class="glyphicon glyphicon-chevron-down"></i>
+            </div>
+            <ul class="submenu">
+              <li>
+                <a class="navlink" href="/enhanced-cdrs">
+                  <i class="fa fa-phone"></i> Call Records
+                </a>
+              </li>
+              <li>
+                <a class="navlink" href="/carrier-stats">
+                  <i class="fa fa-bar-chart"></i> Traffic Statistics
+                </a>
+              </li>
+              <li>
+                <a class="navlink" href="/decline-log">
+                  <i class="fa fa-ban"></i> Decline Log
+                </a>
+              </li>
+              <li>
+                <a class="navlink" href="/enhanced-cdrs/fas-report">
+                  <i class="fa fa-exclamation-triangle"></i> FAS Analysis
+                </a>
+              </li>
+            </ul>
+          </li>
+
+          <li class="nav-header">
+            <div class="link">
+              <i class="fa fa-lg fa-exclamation-circle"></i>
+              <a class="navlink" href="/complaints">Routing Complaints</a>
               <i class="fa fa-chevron-down"></i>
             </div>
           </li>
@@ -216,12 +270,50 @@
       $('pre code').each(function(i, block) {
         hljs.highlightBlock(block);
       });
+
+      /* auto-expand sidebar submenus when the current page is a child of one */
+      var path = window.location.pathname;
+      $('#side-menu .nav-header').each(function() {
+        var $header = $(this);
+        var $submenu = $header.find('.submenu');
+        if ($submenu.length && $submenu.find('a[href="' + path + '"]').length) {
+          $submenu.show();
+          $header.addClass('open');
+        }
+      });
     });
   </script>
 
   <!-- custom JS -->
   {% block custom_js %}
   {% endblock %}
+
+  <script>
+    /* ── Dark / light mode toggle ──────────────────────────────── */
+    (function() {
+      var STORAGE_KEY = 'dsip-theme';
+
+      function applyTheme(theme) {
+        document.body.setAttribute('data-theme', theme);
+        var icon = document.getElementById('theme-icon');
+        if (icon) {
+          icon.className = theme === 'dark' ? 'fa fa-sun-o' : 'fa fa-moon-o';
+        }
+        localStorage.setItem(STORAGE_KEY, theme);
+      }
+
+      /* Sync icon to whatever was set by the anti-flash script */
+      $(document).ready(function() {
+        var current = document.body.getAttribute('data-theme') || 'dark';
+        applyTheme(current);
+
+        $('#theme-toggle').on('click', function() {
+          var next = document.body.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+          applyTheme(next);
+        });
+      });
+    })();
+  </script>
 
 </body>
 </html>
