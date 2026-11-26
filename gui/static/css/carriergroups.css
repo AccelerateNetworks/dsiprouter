@@ -46,6 +46,12 @@
   background: rgba(255, 255, 255, 1.0);
 }
 
+[data-theme="dark"] .navbar { background: #2a2a2a; }
+[data-theme="dark"] .navbar > ul > li a { background: rgba(255, 255, 255, 0.08); color: #ccc; }
+[data-theme="dark"] .navbar > ul > li a:hover,
+[data-theme="dark"] .current-navlink.current-navlink:hover { color: #0fafff; }
+[data-theme="dark"] .current-navlink.current-navlink { background: rgba(255, 255, 255, 0.16); color: #7ab4f5; }
+
 .spinner {
   width: 40px;
   height: 40px;

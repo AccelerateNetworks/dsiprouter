@@ -1,0 +1,569 @@
+{% extends 'table_layout.html' %}
+
+{% block title %}Carrier Records{% endblock %}
+
+{% block custom_css %}
+  {{ link_tag('cdrs') }}
+  {{ link_tag('bootstrap-datepicker.min') }}
+  <style>
+
+    /* FAS email composer */
+    .fas-calls-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 4px; }
+    .fas-calls-wrap { max-height: 220px; overflow-y: auto; border: 1px solid #ddd; border-radius: 3px; }
+    .fas-calls-wrap td, .fas-calls-wrap th { font-size: 0.85em; white-space: nowrap; }
+    .fas-body {
+      border: 1px solid #ccc; border-radius: 3px; padding: 10px 12px; min-height: 220px;
+      max-height: 420px; overflow: auto; background: #fff; color: #222; font-family: Arial, sans-serif; font-size: 13px;
+    }
+    .fas-templates { border-top: 1px solid #eee; margin-top: 10px; padding-top: 10px; }
+    .fas-templates textarea { font-family: monospace; font-size: 12px; }
+    /* Date range picker */
+    #cdr-date-range { display: flex; gap: 6px; align-items: center; }
+    #cdr-date-range input { width: 105px; text-align: center; }
+    #cdr-date-range span { color: #888; font-size: 0.85em; }
+
+    /* Multi-filter widget */
+    .cdr-mf { position: relative; display: inline-block; }
+    .cdr-mf-label { font-size: 0.8em; color: #888; margin-bottom: 2px; }
+    .cdr-mf-trigger { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+    .cdr-mf-badge {
+      font-size: 0.72em; min-width: 18px; height: 18px; line-height: 18px;
+      padding: 0 4px; border-radius: 9px; background: #337ab7; color: #fff;
+      cursor: pointer; flex-shrink: 0;
+    }
+    /* Dot on the Apply Filters button: filter/search state has changed since
+       the last actual query. */
+    #cdrFilterPendingBadge {
+      font-size: 0.6em; vertical-align: 2px; background: transparent; color: #ffb400;
+    }
+    .cdr-mf-panel {
+      position: absolute; top: calc(100% + 3px); left: 0; z-index: 1060;
+      background: #fff; border: 1px solid #ccc; border-radius: 4px;
+      box-shadow: 0 3px 10px rgba(0,0,0,.18);
+      min-width: 200px; max-height: 230px; overflow-y: auto; padding: 4px 0;
+    }
+    [data-theme="dark"] .cdr-mf-panel { background: #2c2c2c; border-color: #555; }
+    .cdr-mf-list { margin: 0; padding: 2px 8px; }
+    .cdr-mf-list li { padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+    .cdr-mf-list li label { font-weight: normal; cursor: pointer; margin: 0; display: flex; align-items: center; gap: 5px; }
+    .cdr-mf-empty { padding: 6px 8px; color: #888; font-style: italic; font-size: 0.88em; }
+    .cdr-mf-footer { padding: 4px 8px; border-top: 1px solid #eee; font-size: 0.85em; }
+    [data-theme="dark"] .cdr-mf-footer { border-top-color: #444; }
+    .cdr-mf-apply { font-weight: bold; }
+    #cdr-filter-bar { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-start; padding: 8px 0 4px; }
+
+    /* Media IP cell highlight: the RTP source dsiprouter actually observed
+       (Actual IP) differs from the carrier-advertised Media IP. */
+    td.cdr-media-mismatch-cell { background-color: #fcf3cf; }
+    [data-theme="dark"] td.cdr-media-mismatch-cell { background-color: #4a4020; }
+
+    /* NOTE on wide-table horizontal scrolling: table_layout.html already
+       wraps the "table" block below in <div class="table-responsive ...">, and
+       Bootstrap's own .table-responsive rule (bootstrap.css) sets
+       overflow-x:auto unconditionally in this bundled version -- not just
+       under the small-viewport media query some older Bootstrap 3 builds
+       restrict it to. An earlier attempt at this fix added a second,
+       redundant .cdr-table-scroll wrapper around just the <table> here,
+       which inserted itself between .table-responsive and the
+       DataTables-generated #cdrs_wrapper -- breaking a direct-child rule in
+       datatables.min.css (`div.table-responsive>div.dataTables_wrapper>
+       div.row{margin:0}`) that depends on .dataTables_wrapper being a
+       direct child of .table-responsive. Removed; the table is a direct
+       child of the existing wrapper again. If wide-table scrolling still
+       doesn't work, the cause is further up the ancestor chain (.content /
+       .content-inner in main.css), not something to patch locally here. */
+
+    /* STIR/SHAKEN hover waterfall (popover content).
+       Bootstrap's default .popover caps at max-width:276px with 14px of
+       .popover-content padding each side (276 - 28 = 248px of usable
+       width) -- narrower than this widget needs to stay legible, so this
+       popover gets its own template class (see showSSPopover's `template`
+       option) to widen just this one instead of loosening the app-wide
+       default for every future popover. */
+    td.ss-cell { cursor: pointer; }
+    .popover.ss-popover { max-width: 360px; }
+    .ss-waterfall { width: 100%; }
+    .ss-wf-track {
+      position: relative; width: 100%; background: #f5f5f5;
+      border: 1px solid #ddd; border-radius: 3px; margin-bottom: 2px;
+    }
+    [data-theme="dark"] .ss-wf-track { background: #2c2c2c; border-color: #555; }
+    .ss-wf-sign, .ss-wf-dot {
+      position: absolute; top: 50%; transform: translate(-50%, -50%); cursor: default;
+    }
+    .ss-wf-sign {
+      width: 2px; height: 22px; background: #337ab7; top: 50%;
+    }
+    .ss-wf-dot {
+      /* Border uses a mid-gray at partial opacity so the dot outline reads
+         against both a light (#f5f5f5) and dark (#2c2c2c) track background,
+         instead of a black-based rgba that all but disappears on dark. */
+      width: 9px; height: 9px; border-radius: 50%; border: 1px solid rgba(128,128,128,.7);
+    }
+    .ss-wf-grid { position: relative; height: 14px; font-size: 0.72em; color: #999; }
+    .ss-wf-tick { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+    .ss-wf-legend { margin-top: 4px; max-height: 110px; overflow-y: auto; }
+    .ss-wf-legend-row { font-size: 0.82em; padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ss-wf-swatch {
+      display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+      margin-right: 5px; border: 1px solid rgba(128,128,128,.7); vertical-align: middle;
+    }
+    .ss-wf-note { font-size: 0.75em; margin-top: 4px; }
+
+    /* Narrow viewports: shrink the popover and give touch users a way to
+       dismiss it (no hover/mouseleave on a touchscreen -- see the JS tap
+       handler) via a visible close affordance. */
+    @media (max-width: 480px) {
+      .popover.ss-popover { max-width: 260px; }
+      .ss-wf-legend-row { white-space: normal; }
+    }
+    .ss-wf-close {
+      display: none; position: absolute; top: 2px; right: 4px; cursor: pointer;
+      color: #999; font-size: 16px; line-height: 1;
+    }
+    .ss-waterfall.ss-wf-pinned .ss-wf-close { display: block; }
+  </style>
+{% endblock %}
+
+{% block table_headers %}
+  <div>
+    <h3>Carrier Records</h3>
+  </div>
+
+  <div class="btn-group col-sm-3" id="menu">
+    <select class="btn-primary btn-md" id="endpointgroups">
+      <option class="hidden" value="0" selected disabled>Select Endpoint Group</option>
+    </select>
+    <i class="glyphicon glyphicon glyphicon-refresh" id="refreshCDR"></i>
+    <i class="glyphicon glyphicon-download-alt" id="downloadCDR"></i>
+  </div>
+
+  <div class="btn-group" style="margin-left: 1em;">
+    <button class="btn btn-default btn-md" id="manageLabelsBtn" data-toggle="modal" data-target="#mediaLabelsModal">
+      <span class="glyphicon glyphicon-tag"></span> Media IP Labels
+    </button>
+  </div>
+
+  <div class="btn-group" style="margin-left: 1em;">
+    <button class="btn btn-default btn-md" id="manageAsnOverridesBtn" data-toggle="modal" data-target="#asnOverridesModal">
+      <span class="glyphicon glyphicon-tag"></span> STIR/SHAKEN ASN Overrides
+    </button>
+  </div>
+
+  <div class="btn-group" style="margin-left: 1em;">
+    <button class="btn btn-default btn-md" id="fasEmailBtn"
+            title="Draft a FAS trouble report to a carrier from the media IP mismatch / one-way audio / manually flagged calls on this page">
+      <span class="glyphicon glyphicon-envelope"></span> FAS Email
+    </button>
+  </div>
+
+  <div>
+    <label for="toggle_dst_grp">
+    Destination Group
+    </label>
+    <input id="toggle_dst_grp" type="checkbox" data-toggle="toggle" value="1"
+           data-on="Hidden"
+           data-off="Visible"
+           data-width="90px">
+  </div>
+
+  <div>
+    <label for="toggle_src_addr">
+    Source Address
+    </label>
+    <input id="toggle_src_addr" type="checkbox" data-toggle="toggle" value="1"
+           data-on="Hidden"
+           data-off="Visible"
+           data-width="90px">
+  </div>
+
+  <div style="display:flex; gap:6px; align-items:center;">
+    <select id="cdr-filter-carrier" class="form-control input-sm" style="width:160px;">
+      <option value="">All Providers</option>
+    </select>
+  </div>
+
+  <div class="input-daterange" id="cdr-date-range" title="Limits how much call history is scanned — a narrower range loads and searches much faster">
+    <input type="text" class="form-control input-sm" id="cdr-filter-dtstart" autocomplete="off">
+    <span>to</span>
+    <input type="text" class="form-control input-sm" id="cdr-filter-dtend" autocomplete="off">
+  </div>
+{% endblock %}
+
+
+{% block table %}
+  <!-- Multi-filter bar -->
+  <div id="cdr-filter-bar">
+    <div class="cdr-mf" id="mf-ocn-wrap">
+      <div class="cdr-mf-label">OCN</div>
+      <div class="cdr-mf-trigger">
+        <input id="cdr-mf-ocn-input" class="form-control input-sm" placeholder="Search OCN…" autocomplete="off" style="width:130px;">
+        <span class="cdr-mf-badge" id="cdr-mf-ocn-badge" style="display:none"></span>
+      </div>
+      <div class="cdr-mf-panel" id="cdr-mf-ocn-panel" style="display:none">
+        <ul class="cdr-mf-list list-unstyled" id="cdr-mf-ocn-list"></ul>
+        <div class="cdr-mf-footer">
+          <a href="#" class="cdr-mf-apply">Apply</a> &middot; <a href="#" class="cdr-mf-clear">Clear all</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="cdr-mf" id="mf-rcpt-wrap">
+      <div class="cdr-mf-label">Recipient Carrier</div>
+      <div class="cdr-mf-trigger">
+        <input id="cdr-mf-rcpt-input" class="form-control input-sm" placeholder="Search carrier…" autocomplete="off" style="width:165px;">
+        <span class="cdr-mf-badge" id="cdr-mf-rcpt-badge" style="display:none"></span>
+      </div>
+      <div class="cdr-mf-panel" id="cdr-mf-rcpt-panel" style="display:none">
+        <ul class="cdr-mf-list list-unstyled" id="cdr-mf-rcpt-list"></ul>
+        <div class="cdr-mf-footer">
+          <a href="#" class="cdr-mf-apply">Apply</a> &middot; <a href="#" class="cdr-mf-clear">Clear all</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="cdr-mf" id="mf-label-wrap">
+      <div class="cdr-mf-label">Media IP Label</div>
+      <div class="cdr-mf-trigger">
+        <input id="cdr-mf-label-input" class="form-control input-sm" placeholder="Search label…" autocomplete="off" style="width:175px;">
+        <span class="cdr-mf-badge" id="cdr-mf-label-badge" style="display:none"></span>
+      </div>
+      <div class="cdr-mf-panel" id="cdr-mf-label-panel" style="display:none">
+        <ul class="cdr-mf-list list-unstyled" id="cdr-mf-label-list"></ul>
+        <div class="cdr-mf-footer">
+          <a href="#" class="cdr-mf-apply">Apply</a> &middot; <a href="#" class="cdr-mf-clear">Clear all</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="cdr-mf" id="mf-qflags-wrap">
+      <div class="cdr-mf-label">Quality Flags</div>
+      <div class="cdr-mf-trigger">
+        <input id="cdr-mf-qflags-input" class="form-control input-sm" placeholder="Search flags…" autocomplete="off" style="width:160px;">
+        <span class="cdr-mf-badge" id="cdr-mf-qflags-badge" style="display:none"></span>
+      </div>
+      <div class="cdr-mf-panel" id="cdr-mf-qflags-panel" style="display:none">
+        <ul class="cdr-mf-list list-unstyled" id="cdr-mf-qflags-list"></ul>
+        <div class="cdr-mf-footer">
+          <a href="#" class="cdr-mf-apply">Apply</a> &middot; <a href="#" class="cdr-mf-clear">Clear all</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="cdr-mf" id="mf-sipcode-wrap">
+      <div class="cdr-mf-label">SIP Code</div>
+      <div class="cdr-mf-trigger">
+        <input id="cdr-mf-sipcode-input" class="form-control input-sm" placeholder="e.g. 200, 404…" autocomplete="off" style="width:140px;">
+        <span class="cdr-mf-badge" id="cdr-mf-sipcode-badge" style="display:none"></span>
+      </div>
+      <div class="cdr-mf-panel" id="cdr-mf-sipcode-panel" style="display:none">
+        <ul class="cdr-mf-list list-unstyled" id="cdr-mf-sipcode-list"></ul>
+        <div class="cdr-mf-footer">
+          <a href="#" class="cdr-mf-apply">Apply</a> &middot; <a href="#" class="cdr-mf-clear">Clear all</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="cdr-mf" id="mf-ssip-wrap">
+      <div class="cdr-mf-label">STIR/SHAKEN IP</div>
+      <div class="cdr-mf-trigger">
+        <input id="cdr-mf-ssip-input" class="form-control input-sm" placeholder="Search fetch IP…" autocomplete="off" style="width:150px;">
+        <span class="cdr-mf-badge" id="cdr-mf-ssip-badge" style="display:none"></span>
+      </div>
+      <div class="cdr-mf-panel" id="cdr-mf-ssip-panel" style="display:none">
+        <ul class="cdr-mf-list list-unstyled" id="cdr-mf-ssip-list"></ul>
+        <div class="cdr-mf-footer">
+          <a href="#" class="cdr-mf-apply">Apply</a> &middot; <a href="#" class="cdr-mf-clear">Clear all</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="cdr-mf" id="mf-sslabel-wrap">
+      <div class="cdr-mf-label">STIR/SHAKEN Label</div>
+      <div class="cdr-mf-trigger">
+        <input id="cdr-mf-sslabel-input" class="form-control input-sm" placeholder="Search label…" autocomplete="off" style="width:170px;">
+        <span class="cdr-mf-badge" id="cdr-mf-sslabel-badge" style="display:none"></span>
+      </div>
+      <div class="cdr-mf-panel" id="cdr-mf-sslabel-panel" style="display:none">
+        <ul class="cdr-mf-list list-unstyled" id="cdr-mf-sslabel-list"></ul>
+        <div class="cdr-mf-footer">
+          <a href="#" class="cdr-mf-apply">Apply</a> &middot; <a href="#" class="cdr-mf-clear">Clear all</a>
+        </div>
+      </div>
+    </div>
+
+    <div style="align-self:flex-end;">
+      <!-- OCN/Recipient Carrier/Media IP Label/Quality Flags/SIP Code/STIR-SHAKEN
+           IP/STIR-SHAKEN Label checkbox toggles above, and the Search box in the
+           table's own toolbar, only update in-memory filter state -- nothing
+           re-queries the (potentially expensive) CDR table until this is clicked. -->
+      <button type="button" id="cdrFilterApplyBtn" class="btn btn-primary btn-sm"
+              title="Apply the filter and search changes above">
+        Apply Filters
+        <span class="badge" id="cdrFilterPendingBadge" style="display:none;" title="Unapplied changes">&#9679;</span>
+      </button>
+    </div>
+  </div>
+
+  <div id="cdr-ajax-error" class="alert alert-danger" style="display:none; white-space:pre-wrap;"></div>
+
+  <table id="cdrs" class="table table-striped table-centered">
+    <thead>
+    <tr class='element-row'>
+      <th data-field="call_start_time">Call Start</th>
+      <th data-field="call_duration">Call Duration</th>
+      <th data-field="sip_code">SIP Code</th>
+      <th data-field="call_direction">Call Direction</th>
+      <th data-field="dst_gwgroupid" class="hidden"></th>
+      <th data-field="dst_gwgroupname">Destination Group</th>
+      <th data-field="src_username">Source</th>
+      <th data-field="dst_username">Destination</th>
+      <th data-field="lrn">LRN</th>
+      <th data-field="lrn_company">Recipient Carrier</th>
+      <th data-field="rate_per_min">Rate/Min</th>
+      <th data-field="total_cost">Cost</th>
+      <th data-field="src_address">Source Address</th>
+      <th data-field="lcr_carrier">Provider</th>
+      <th data-field="media_ip" title="Highlighted when the RTP source dsiprouter actually observed (Actual IP) differs from the carrier-advertised Media IP">Media IP</th>
+      <th data-field="quality_flags">Quality Flags</th>
+      <th data-field="ss_fetched" title="Whether the terminating carrier's server actually fetched our STIR/SHAKEN certificate for this call, vs. just accepting the Identity header unverified">STIR/SHAKEN</th>
+      <th data-field="has_recording" title="Linked when a FusionPBX (pbx.example.net) recording was matched for this call -- opt-in per user/extension, disclosed to both parties">Rec</th>
+    </tr>
+    </thead>
+  </table>
+{% endblock %}
+
+
+{% block custom_modals %}
+<!-- Media IP Labels Management Modal -->
+<div class="modal fade" id="mediaLabelsModal" tabindex="-1" role="dialog" aria-labelledby="mediaLabelsModalLabel" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <button type="button" class="close" data-dismiss="modal" aria-hidden="true">&times;</button>
+        <h4 class="modal-title" id="mediaLabelsModalLabel">
+          <span class="glyphicon glyphicon-tag"></span> Media IP Labels
+        </h4>
+      </div>
+      <div class="modal-body">
+
+        <!-- Add / update form -->
+        <form id="addLabelForm" class="form-inline" style="margin-bottom: 1em;">
+          <div class="form-group" style="margin-right: 0.5em;">
+            <label class="sr-only" for="labelIpInput">IP / CIDR</label>
+            <input type="text" class="form-control" id="labelIpInput" placeholder="IP or CIDR (e.g. 10.0.0.0/24)"
+                   style="width: 185px;" autocomplete="off" list="seenIpsList">
+            <datalist id="seenIpsList"></datalist>
+            <div id="labelSuggestion" class="text-info small" style="display:none; cursor:pointer; margin-top: 3px;"></div>
+            <div id="labelRdns" class="text-muted small" style="display:none; margin-top: 2px;"></div>
+          </div>
+          <div class="form-group" style="margin-right: 0.5em;">
+            <label class="sr-only" for="labelNameInput">Label</label>
+            <input type="text" class="form-control" id="labelNameInput" placeholder="Label (e.g. Bandwidth)" style="width: 160px;">
+          </div>
+          <button type="submit" class="btn btn-primary">Save</button>
+        </form>
+
+        <!-- Unlabeled IPs seen in CDR data -->
+        <div id="unlabeledIpsWrap" style="margin-bottom: 1em; display:none;">
+          <div class="small text-muted" style="margin-bottom:0.3em;">
+            Unlabeled IPs seen &mdash; click one to label it:
+          </div>
+          <div id="unlabeledIpsList" style="max-height:110px; overflow-y:auto;"></div>
+        </div>
+
+        <!-- Existing labels table -->
+        <table class="table table-condensed table-striped" id="labelsTable">
+          <thead>
+            <tr>
+              <th>IP / CIDR</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="labelsTableBody">
+            <tr id="labelsEmptyRow">
+              <td colspan="2" class="text-center text-muted">No labels defined yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- STIR/SHAKEN ASN Override Management Modal -->
+<div class="modal fade" id="asnOverridesModal" tabindex="-1" role="dialog" aria-labelledby="asnOverridesModalLabel" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <button type="button" class="close" data-dismiss="modal" aria-hidden="true">&times;</button>
+        <h4 class="modal-title" id="asnOverridesModalLabel">
+          <span class="glyphicon glyphicon-tag"></span> STIR/SHAKEN ASN Overrides
+        </h4>
+      </div>
+      <div class="modal-body">
+        <p class="text-muted small">
+          Replaces the auto-detected ASN/org/ISP shown next to a STIR/SHAKEN cert-fetch IP,
+          for cases where the automatic lookup is wrong, blank, or unhelpful.
+        </p>
+
+        <!-- Add / update form -->
+        <form id="addAsnOverrideForm" class="form-inline" style="margin-bottom: 1em;">
+          <div class="form-group" style="margin-right: 0.5em;">
+            <label class="sr-only" for="asnIpInput">IP / CIDR</label>
+            <input type="text" class="form-control" id="asnIpInput" placeholder="IP or CIDR (e.g. 10.0.0.0/24)"
+                   style="width: 185px;" autocomplete="off" list="seenFetchIpsList">
+            <datalist id="seenFetchIpsList"></datalist>
+            <div id="asnSuggestion" class="text-info small" style="display:none; cursor:pointer; margin-top: 3px;"></div>
+            <div id="asnRdns" class="text-muted small" style="display:none; margin-top: 2px;"></div>
+          </div>
+          <div class="form-group" style="margin-right: 0.5em;">
+            <label class="sr-only" for="asnOverrideInput">Override</label>
+            <input type="text" class="form-control" id="asnOverrideInput" placeholder="ASN / carrier name (e.g. AT&amp;T)" style="width: 200px;">
+          </div>
+          <button type="submit" class="btn btn-primary">Save</button>
+        </form>
+
+        <!-- Unlabeled STIR/SHAKEN fetch IPs seen in CDR data -->
+        <div id="unlabeledFetchIpsWrap" style="margin-bottom: 1em; display:none;">
+          <div class="small text-muted" style="margin-bottom:0.3em;">
+            STIR/SHAKEN fetch IPs with no override yet &mdash; click one to add one:
+          </div>
+          <div id="unlabeledFetchIpsList" style="max-height:110px; overflow-y:auto;"></div>
+        </div>
+
+        <!-- Existing overrides table -->
+        <table class="table table-condensed table-striped" id="asnOverridesTable">
+          <thead>
+            <tr>
+              <th>IP / CIDR</th>
+              <th>Override</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="asnOverridesTableBody">
+            <tr id="asnOverridesEmptyRow">
+              <td colspan="3" class="text-center text-muted">No ASN overrides defined yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- FAS trouble-report email composer (static/js/fas_email.js) -->
+<div class="modal fade" id="fasEmailModal" tabindex="-1" role="dialog" aria-labelledby="fasEmailModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-lg" style="width: 92%; max-width: 1300px;">
+    <div class="modal-content">
+      <div class="modal-header">
+        <button type="button" class="close" data-dismiss="modal" aria-hidden="true">&times;</button>
+        <h4 class="modal-title" id="fasEmailModalLabel">
+          <span class="glyphicon glyphicon-envelope"></span> FAS Trouble Report Email
+        </h4>
+      </div>
+      <div class="modal-body">
+        <div class="row">
+          <div class="col-sm-4 form-group">
+            <label for="fasCarrierName">Carrier</label>
+            <input type="text" class="form-control input-sm" id="fasCarrierName" list="fasContactsList"
+                   placeholder="e.g. Example Carrier" autocomplete="off">
+            <datalist id="fasContactsList"></datalist>
+          </div>
+          <div class="col-sm-6 form-group">
+            <label for="fasCarrierEmail">To</label>
+            <input type="text" class="form-control input-sm" id="fasCarrierEmail"
+                   placeholder="Example Carrier &lt;noc@carrier.example&gt;" autocomplete="off">
+          </div>
+          <div class="col-sm-2 form-group">
+            <label>&nbsp;</label>
+            <div>
+              <button type="button" class="btn btn-default btn-sm" id="fasDeleteContactBtn" title="Remove this carrier from the address book">
+                <span class="glyphicon glyphicon-trash"></span> Forget
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="fas-calls-head">
+          <strong>Calls</strong>
+          <select id="fasScope" class="form-control input-sm" style="width: auto; display: inline-block;">
+            <option value="all" selected>All calls matching the grid's filters (up to 500)</option>
+            <option value="page">Only the grid's current page</option>
+          </select>
+          <span class="text-muted" style="font-size: 0.85em;">
+            narrow the grid first (dates, Quality Flags, Media IP Label, search)
+          </span>
+          <label style="font-weight: normal; margin-left: auto;">
+            <input type="checkbox" id="fasIncludeUnflagged"> Include unflagged calls
+          </label>
+        </div>
+        <div class="fas-calls-wrap">
+          <table class="table table-condensed table-striped" id="fasCallsTable" style="margin-bottom: 0;">
+            <thead>
+              <tr>
+                <th style="width: 24px;"><input type="checkbox" id="fasSelectAll" checked></th>
+                <th>Call Start</th><th>Dur</th><th>Destination</th><th>Recipient Carrier</th>
+                <th>Media IP</th><th>Section</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <div class="form-group" style="margin-top: 12px;">
+          <label for="fasSubject">Subject</label>
+          <input type="text" class="form-control input-sm" id="fasSubject">
+        </div>
+        <div class="form-group">
+          <label>Body <span class="text-muted" style="font-weight: normal; font-size: 0.85em;">
+            (editable &mdash; edits are kept until you change the carrier or the call selection)</span></label>
+          <div id="fasBody" class="fas-body" contenteditable="true"></div>
+        </div>
+
+        <div id="fasTemplatesPanel" class="fas-templates" style="display: none;">
+          <p class="text-muted" style="font-size: 0.85em;">
+            Placeholders: <span id="fasPlaceholderHelp"></span>.
+            <code>{also}</code> becomes &ldquo;also &rdquo; in every section after the first.
+            The pitch is placed after the first section's paragraph.
+          </p>
+          <div id="fasTemplateFields"></div>
+          <button type="button" class="btn btn-primary btn-sm" id="fasSaveTemplatesBtn">Save templates</button>
+          <button type="button" class="btn btn-default btn-sm" id="fasResetTemplatesBtn"
+                  title="Fill every field with the built-in default (not saved until you click Save)">Reset to defaults</button>
+        </div>
+
+        <div id="fasStatus" class="text-muted" style="min-height: 1.4em; margin-top: 6px;"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-default pull-left" id="fasToggleTemplatesBtn">
+          <span class="glyphicon glyphicon-pencil"></span> Edit templates
+        </button>
+        <button type="button" class="btn btn-default" id="fasRegenerateBtn" title="Rebuild subject and body from the templates, discarding edits">
+          <span class="glyphicon glyphicon-refresh"></span> Regenerate
+        </button>
+        <button type="button" class="btn btn-default" id="fasMailtoBtn" title="Open your mail client with To and Subject filled in">
+          <span class="glyphicon glyphicon-send"></span> Open in mail client
+        </button>
+        <button type="button" class="btn btn-primary" id="fasCopyBtn" title="Copy the body (tables included) to paste into your mail client">
+          <span class="glyphicon glyphicon-copy"></span> Copy body
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+
+{% block custom_js %}
+  {{ script_tag('jquery.tabledit') }}
+  {{ script_tag('bootstrap-datepicker.min') }}
+  {{ script_tag('enhanced_cdrs') }}
+  {{ script_tag('fas_email') }}
+{% endblock %}

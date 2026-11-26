@@ -3,7 +3,7 @@
 {%- endmacro -%}
 
 {%- macro script_tag(location) -%}
-        <script src="/static/js/{{ location }}.js"></script>
+        <script src="/static/js/{{ location }}.js?v={{ settings.VERSION if settings is defined else '' }}"></script>
 {%- endmacro -%}
 
 {%- macro tracked_link(title, url) -%}

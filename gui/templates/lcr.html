@@ -1,0 +1,1192 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}Least Cost Routing{% endblock %}
+
+{% block custom_css %}
+<style>
+  .lcr-tabs { margin-bottom: 20px; }
+  .tab-content { padding-top: 15px; }
+  .rate-small { font-size: 0.85em; color: #555; }
+  .badge-lrn    { background:#5bc0de; }
+  .badge-ocn    { background:#f0ad4e; }
+  .badge-number { background:#d9534f; }
+  .import-drop  { border: 2px dashed #aaa; border-radius:6px; padding:30px; text-align:center;
+                  color:#888; cursor:pointer; transition:border-color .2s; }
+  .import-drop:hover, .import-drop.dragover { border-color:#337ab7; color:#337ab7; }
+  .import-results { display:none; margin-top:10px; }
+  #lrn-test-result pre { background:#f5f5f5; padding:10px; border-radius:4px; max-height:300px; overflow:auto; }
+  #tbl-cost-carriers tbody tr:first-child { font-weight:bold; background:#dff0d8; }
+  #cost-summary .winner-badge { font-size:1.1em; }
+  .cost-no-route { color:#a94442; }
+
+  [data-theme="dark"] #lrn-test-result pre { background: #2a2a2a; border-color: #444; color: #e0e0e0; }
+  [data-theme="dark"] #tbl-cost-carriers tbody tr:first-child { background: #234a2e; color: #e0e0e0; }
+</style>
+{% endblock %}
+
+{% block body %}
+
+<div class="wrapper-horizontal edge-centered children-align-inherit content-header">
+  <div><h3>Least Cost Routing</h3></div>
+</div>
+
+<div class="content-section">
+
+  <!-- Tabs -->
+  <ul class="nav nav-tabs lcr-tabs" role="tablist">
+    <li role="presentation" class="active">
+      <a href="#tab-carriers"  data-toggle="tab"><i class="fa fa-truck"></i> LCR Carriers</a>
+    </li>
+    <li role="presentation">
+      <a href="#tab-ratedeck"  data-toggle="tab"><i class="fa fa-table"></i> Rate Decks</a>
+    </li>
+    <li role="presentation">
+      <a href="#tab-overrides" data-toggle="tab"><i class="fa fa-random"></i> Routing Overrides</a>
+    </li>
+    <li role="presentation">
+      <a href="#tab-exclusions" data-toggle="tab"><i class="fa fa-ban"></i> Carrier Exclusions</a>
+    </li>
+    <li role="presentation">
+      <a href="#tab-ocn-rates" data-toggle="tab"><i class="fa fa-usd"></i> OCN Rates</a>
+    </li>
+    <li role="presentation">
+      <a href="#tab-quality" data-toggle="tab"><i class="fa fa-flag"></i> Call Quality</a>
+    </li>
+    <li role="presentation">
+      <a href="#tab-ss-routes" data-toggle="tab"><i class="fa fa-certificate"></i> STIR/SHAKEN Routes</a>
+    </li>
+    <li role="presentation">
+      <a href="#tab-settings"  data-toggle="tab"><i class="fa fa-cog"></i> Settings &amp; LRN Test</a>
+    </li>
+  </ul>
+
+  <div class="tab-content">
+
+    <!-- ===================== CARRIERS TAB ===================== -->
+    <div role="tabpanel" class="tab-pane active" id="tab-carriers">
+
+      <div class="wrapper-horizontal edge-centered children-align-inherit" style="margin-bottom:10px;">
+        <div></div>
+        <div>
+          <button class="btn btn-success btn-sm" id="btn-add-carrier">
+            <i class="fa fa-plus"></i> Add LCR Carrier
+          </button>
+        </div>
+      </div>
+
+      <table id="tbl-carriers" class="table table-striped table-condensed">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Name</th>
+            <th>Carrier Group</th>
+            <th>Priority</th>
+            <th>Enabled</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- ===================== RATE DECK TAB ===================== -->
+    <div role="tabpanel" class="tab-pane" id="tab-ratedeck">
+
+      <div class="row" style="margin-bottom:10px;">
+        <div class="col-sm-4">
+          <select id="rd-carrier-filter" class="form-control">
+            <option value="">-- Filter by Carrier --</option>
+          </select>
+        </div>
+        <div class="col-sm-8 text-right">
+          <button class="btn btn-default btn-sm" id="btn-export-ratedeck">
+            <i class="fa fa-download"></i> Export CSV
+          </button>
+          <button class="btn btn-default btn-sm" id="btn-import-ratedeck">
+            <i class="fa fa-upload"></i> Import
+          </button>
+          <button class="btn btn-warning btn-sm" id="btn-sync-kamailio">
+            <i class="fa fa-refresh"></i> Sync to Kamailio
+          </button>
+          <button class="btn btn-success btn-sm" id="btn-add-ratedeck">
+            <i class="fa fa-plus"></i> Add Entry
+          </button>
+        </div>
+      </div>
+
+      <div id="sync-result" style="display:none;" class="alert" role="alert"></div>
+
+      <table id="tbl-ratedeck" class="table table-striped table-condensed">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Carrier</th>
+            <th>Dest Code</th>
+            <th>Interstate Rate</th>
+            <th>Intrastate Rate</th>
+            <th>Enabled</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- ===================== OVERRIDES TAB ===================== -->
+    <div role="tabpanel" class="tab-pane" id="tab-overrides">
+
+      <div class="wrapper-horizontal edge-centered children-align-inherit" style="margin-bottom:10px;">
+        <div>
+          <p class="text-muted" style="margin:0;">
+            Overrides bypass rate-deck selection. Priority: <strong>Number &gt; OCN &gt; LRN</strong>.
+          </p>
+        </div>
+        <div>
+          <button class="btn btn-success btn-sm" id="btn-add-override">
+            <i class="fa fa-plus"></i> Add Override
+          </button>
+        </div>
+      </div>
+
+      <table id="tbl-overrides" class="table table-striped table-condensed">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Type</th>
+            <th>Value</th>
+            <th>Carrier</th>
+            <th>Priority</th>
+            <th>Description</th>
+            <th>Enabled</th>
+            <th>Stop / Reply</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- ===================== EXCLUSIONS TAB ===================== -->
+    <div role="tabpanel" class="tab-pane" id="tab-exclusions">
+
+      <div class="wrapper-horizontal edge-centered children-align-inherit" style="margin-bottom:10px;">
+        <div>
+          <p class="text-muted" style="margin:0;">
+            Block a carrier from being used when the dialed number's OCN matches.
+            Kamailio skips excluded carriers and tries the next in priority order.
+          </p>
+        </div>
+        <div>
+          <button class="btn btn-success btn-sm" id="btn-add-exclusion">
+            <i class="fa fa-plus"></i> Add Exclusion
+          </button>
+        </div>
+      </div>
+
+      <table id="tbl-exclusions" class="table table-striped table-condensed">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Carrier</th>
+            <th>OCN</th>
+            <th>Description</th>
+            <th>Enabled</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- ===================== OCN RATES TAB ===================== -->
+    <div role="tabpanel" class="tab-pane" id="tab-ocn-rates">
+
+      <div class="wrapper-horizontal edge-centered children-align-inherit" style="margin-bottom:10px;">
+        <div>
+          <p class="text-muted" style="margin:0;">
+            Override the per-minute rate for calls routed via a carrier when the terminating number's OCN matches.
+            OCN rates take priority over rate-deck entries.
+          </p>
+        </div>
+        <div>
+          <button class="btn btn-success btn-sm" id="btn-add-ocn-rate">
+            <i class="fa fa-plus"></i> Add OCN Rate
+          </button>
+        </div>
+      </div>
+
+      <table id="tbl-ocn-rates" class="table table-striped table-condensed">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Carrier</th>
+            <th>Type</th>
+            <th>OCN / SPID</th>
+            <th>Rate ($/min)</th>
+            <th>Enabled</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- ===================== STIR/SHAKEN ROUTES TAB ===================== -->
+    <div role="tabpanel" class="tab-pane" id="tab-ss-routes">
+
+      <div class="wrapper-horizontal edge-centered children-align-inherit" style="margin-bottom:10px;">
+        <div>
+          <p class="text-muted" style="margin:0;">
+            For each carrier + destination OCN (last 14 days): <strong>Looked up</strong> = anyone fetched
+            our cert within 60s of signing; <strong>Destination verified</strong> = the destination carrier's
+            own verifier did (most prompt fetchers are third parties or the handoff carrier itself).
+            Calls missing either on a route that normally gets it are flagged
+            <span class="label label-warning">no cert lookup</span> /
+            <span class="label label-warning">dest not verified</span> in Enhanced CDRs.
+            A <span class="label label-danger">degraded</span> destination status means that route's
+            destination stopped verifying well below its own normal rate.
+            Display only &mdash; does not affect routing.
+          </p>
+          <p class="text-muted" style="margin:4px 0 0;" id="ssr-summary"></p>
+        </div>
+        <div>
+          <select class="form-control input-sm" id="ssr-status-filter" style="width:auto;display:inline-block;">
+            <option value="dest-degraded">Destination degraded</option>
+            <option value="dest-watch">Destination verifies &ge;97%</option>
+            <option value="dest-any">Destination verification known</option>
+            <option value="active">Lookups: whitelisted + degraded</option>
+            <option value="nolearning" selected>All except learning</option>
+            <option value="">All</option>
+            <option value="degraded">Degraded</option>
+            <option value="whitelisted">Whitelisted</option>
+            <option value="inconsistent">Inconsistent</option>
+            <option value="never">Never</option>
+            <option value="learning">Learning</option>
+          </select>
+          <button class="btn btn-default btn-sm" id="btn-ssr-refresh"><i class="fa fa-refresh"></i></button>
+        </div>
+      </div>
+
+      <table id="tbl-ss-routes" class="table table-striped table-condensed">
+        <thead>
+          <tr>
+            <th>Carrier</th>
+            <th>OCN</th>
+            <th>Company</th>
+            <th>Lookup status</th>
+            <th class="text-right">Looked up (14d)</th>
+            <th class="text-right">Last 24h</th>
+            <th>Destination status</th>
+            <th class="text-right">Dest. verified (14d)</th>
+            <th class="text-right">Last 24h</th>
+            <th>Last flagged</th>
+            <th>Usual fetchers</th>
+            <th>Override</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <!-- ===================== CALL QUALITY TAB ===================== -->
+    <div role="tabpanel" class="tab-pane" id="tab-quality">
+
+      <div class="wrapper-horizontal edge-centered children-align-inherit" style="margin-bottom:10px;">
+        <div>
+          <p class="text-muted" style="margin:0;">
+            LRNs flagged for carrier quality issues (slow 183+SDP or multiple 183+SDP).
+            Flagged carriers are automatically skipped for that LRN — calls fall through to Sinch.
+          </p>
+        </div>
+        <div>
+          <button class="btn btn-warning btn-sm" id="btn-archive-selected-quality" style="display:none;">
+            <span class="glyphicon glyphicon-inbox"></span> Archive Selected
+          </button>
+          <button class="btn btn-danger btn-sm" id="btn-delete-selected-quality" style="display:none;">
+            <span class="glyphicon glyphicon-trash"></span> Delete Selected
+          </button>
+          <button class="btn btn-default btn-sm" id="btn-analyze-quality" title="Check last 24h CDRs for ASR degradation and PDD regression">
+            <span class="glyphicon glyphicon-stats"></span> Analyze Now
+          </button>
+          <button class="btn btn-success btn-sm" id="btn-add-quality">
+            <span class="glyphicon glyphicon-plus"></span> Add Manual Flag
+          </button>
+        </div>
+      </div>
+
+      <div class="form-inline" style="margin-bottom:8px;">
+        <div class="form-group" style="margin-right:8px;">
+          <input type="text" id="quality-filter-ocn" class="form-control input-sm" placeholder="Filter by OCN" style="width:140px;">
+        </div>
+        <div class="form-group" style="margin-right:8px;">
+          <select id="quality-filter-carrier" class="form-control input-sm" style="width:180px;">
+            <option value="">All Carriers</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <input type="text" id="quality-filter-media-label" class="form-control input-sm" placeholder="Filter by Media IP label" style="width:180px;">
+        </div>
+      </div>
+
+      <table id="tbl-quality" class="table table-striped table-condensed">
+        <thead>
+          <tr>
+            <th style="width:32px;"><input type="checkbox" id="chk-quality-all" title="Select all"></th>
+            <th>Phone #</th>
+            <th>LRN</th>
+            <th>OCN</th>
+            <th>Call UUID</th>
+            <th>Carrier</th>
+            <th>Reason</th>
+            <th style="min-width:260px;">Description</th>
+            <th>Media IP</th>
+            <th>Flags</th>
+            <th>Last Flagged</th>
+            <th>Enabled</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+
+      <!-- Archived flags (collapsed by default) -->
+      <div style="margin-top:18px;">
+        <a href="#quality-archive-body" data-toggle="collapse" style="font-size:0.9em; color:#888;">
+          <span class="glyphicon glyphicon-inbox"></span>
+          Archived Flags <span id="quality-archive-count" style="display:none;" class="badge"></span>
+          <span class="caret"></span>
+        </a>
+        <div id="quality-archive-body" class="collapse" style="margin-top:8px;">
+          <table id="tbl-quality-archive" class="table table-condensed" style="font-size:0.88em;">
+            <thead>
+              <tr>
+                <th>Phone #</th>
+                <th>LRN</th>
+                <th>Carrier</th>
+                <th>Reason</th>
+                <th>Flags</th>
+                <th>Last Flagged</th>
+                <th>Archived</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== SETTINGS TAB ===================== -->
+    <div role="tabpanel" class="tab-pane" id="tab-settings">
+      <div class="row">
+        <div class="col-md-6">
+          <div class="panel panel-default">
+            <div class="panel-heading"><strong>LRN API Settings</strong></div>
+            <div class="panel-body">
+              <div class="form-group">
+                <label>API URL</label>
+                <input type="text" id="s-lrn-api-url" class="form-control"
+                       placeholder="http://lrn.bulkvs.com/">
+              </div>
+              <div class="form-group">
+                <label>API Key / ID</label>
+                <input type="text" id="s-lrn-api-key" class="form-control"
+                       placeholder="API key">
+              </div>
+              <div class="form-group">
+                <label>Cache TTL (seconds, 0=disabled)</label>
+                <input type="number" id="s-lrn-cache-ttl" class="form-control" value="3600" min="0">
+              </div>
+              <div class="form-group">
+                <label>Enable LRN Lookup</label>
+                <div>
+                  <input type="checkbox" id="s-lrn-enabled" data-toggle="toggle"
+                         data-on="Enabled" data-off="Disabled">
+                </div>
+              </div>
+              <button class="btn btn-primary" id="btn-save-settings">
+                <i class="fa fa-save"></i> Save Settings
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="col-md-6">
+          <div class="panel panel-default">
+            <div class="panel-heading"><strong>LRN Test Lookup</strong></div>
+            <div class="panel-body">
+              <div class="form-group">
+                <label>Destination Number (DID)</label>
+                <input type="text" id="lrn-test-did" class="form-control" placeholder="12125550100">
+              </div>
+              <div class="form-group">
+                <label>Calling Number (ANI) <span class="text-muted">(optional)</span></label>
+                <input type="text" id="lrn-test-ani" class="form-control" placeholder="same as DID">
+              </div>
+              <button class="btn btn-info" id="btn-lrn-test">
+                <i class="fa fa-search"></i> Lookup
+              </button>
+              <div id="lrn-test-result" class="import-results">
+                <pre id="lrn-test-output"></pre>
+              </div>
+            </div>
+          </div>
+
+
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:10px;">
+        <div class="col-md-12">
+          <div class="panel panel-info">
+            <div class="panel-heading"><strong><i class="fa fa-usd"></i> Cost Lookup</strong></div>
+            <div class="panel-body">
+              <div class="row">
+                <div class="col-sm-5">
+                  <label class="control-label">Destination Number</label>
+                  <div class="input-group">
+                    <input type="text" id="cost-number" class="form-control"
+                           placeholder="+12125550100 or 12125550100">
+                  </div>
+                </div>
+                <div class="col-sm-4">
+                  <label class="control-label">ANI (Calling Party) <small class="text-muted">— for intra/inter rate</small></label>
+                  <input type="text" id="cost-ani" class="form-control"
+                         placeholder="Optional: +13605550100">
+                </div>
+                <div class="col-sm-3" style="padding-top:25px;">
+                  <button class="btn btn-info btn-block" id="btn-cost-lookup">
+                    <span class="glyphicon glyphicon-search"></span> Lookup Cost
+                  </button>
+                </div>
+              </div>
+              <p class="text-muted small" style="margin-top:8px;">
+                Uses the same per-carrier COALESCE(7-digit, 4-digit, 1-digit) prefix match as Kamailio.
+                If LRN lookup is enabled the LRN is fetched and used for prefix matching.
+                Provide ANI to see which rate type (intrastate/interstate) applies.
+              </p>
+              <div id="cost-result" style="display:none; margin-top:15px;">
+                <div id="cost-summary" class="well well-sm" style="margin-bottom:10px;"></div>
+                <table class="table table-condensed table-bordered" id="tbl-cost-carriers">
+                  <thead>
+                    <tr>
+                      <th>Order</th>
+                      <th>Carrier</th>
+                      <th>Prefix</th>
+                      <th>Interstate ($/min)</th>
+                      <th>Intrastate ($/min)</th>
+                      <th>Applicable Rate</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div><!-- /.tab-content -->
+</div><!-- /.content-section -->
+
+
+<!-- ======================== CARRIER MODALS ======================== -->
+
+<div class="modal fade" id="modal-carrier-add" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Add LCR Carrier</h4>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>Name</label>
+        <input type="text" id="ca-name" class="form-control" placeholder="Carrier Name">
+      </div>
+      <div class="form-group">
+        <label>Carrier Group</label>
+        <select id="ca-gwgroupid" class="form-control">
+          {% for g in gwgroups %}
+          <option value="{{ g.id }}">{{ g.name }} ({{ g.id }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Priority <span class="text-muted">(higher = preferred when rates equal)</span></label>
+        <input type="number" id="ca-priority" class="form-control" value="0">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="ca-enabled" data-toggle="toggle" data-on="Yes" data-off="No" checked>
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-carrier-add-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-carrier-edit" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Edit LCR Carrier</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="ce-id">
+      <div class="form-group">
+        <label>Name</label>
+        <input type="text" id="ce-name" class="form-control">
+      </div>
+      <div class="form-group">
+        <label>Carrier Group</label>
+        <select id="ce-gwgroupid" class="form-control">
+          {% for g in gwgroups %}
+          <option value="{{ g.id }}">{{ g.name }} ({{ g.id }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Priority</label>
+        <input type="number" id="ce-priority" class="form-control">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="ce-enabled" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-primary" id="btn-carrier-edit-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-carrier-delete" tabindex="-1">
+  <div class="modal-dialog modal-sm"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Delete Carrier</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="cd-id">
+      <p>Delete carrier <strong id="cd-name"></strong> and all its rate deck entries and overrides?</p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-carrier-delete-confirm">Delete</button>
+    </div>
+  </div></div>
+</div>
+
+
+<!-- ======================== RATE DECK MODALS ======================== -->
+
+<div class="modal fade" id="modal-rd-add" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Add Rate Deck Entry</h4>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>Carrier</label>
+        <select id="ra-carrier" class="form-control rd-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>Dest Code <span class="text-muted">(1–7 digit prefix, e.g. 1212763)</span></label>
+        <input type="text" id="ra-destcode" class="form-control" placeholder="e.g. 1212, 1212763">
+      </div>
+      <div class="row">
+        <div class="col-sm-6">
+          <div class="form-group">
+            <label>Interstate Rate ($/min)</label>
+            <input type="number" id="ra-inter" class="form-control" step="0.000001" value="0.000000">
+          </div>
+        </div>
+        <div class="col-sm-6">
+          <div class="form-group">
+            <label>Intrastate Rate ($/min)</label>
+            <input type="number" id="ra-intra" class="form-control" step="0.000001" value="0.000000">
+          </div>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="ra-enabled" data-toggle="toggle" data-on="Yes" data-off="No" checked>
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-rd-add-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-rd-edit" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Edit Rate Deck Entry</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="re-id">
+      <div class="form-group">
+        <label>Carrier</label>
+        <select id="re-carrier" class="form-control rd-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>Dest Code</label>
+        <input type="text" id="re-destcode" class="form-control">
+      </div>
+      <div class="row">
+        <div class="col-sm-6">
+          <div class="form-group">
+            <label>Interstate Rate ($/min)</label>
+            <input type="number" id="re-inter" class="form-control" step="0.000001">
+          </div>
+        </div>
+        <div class="col-sm-6">
+          <div class="form-group">
+            <label>Intrastate Rate ($/min)</label>
+            <input type="number" id="re-intra" class="form-control" step="0.000001">
+          </div>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="re-enabled" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-primary" id="btn-rd-edit-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-rd-delete" tabindex="-1">
+  <div class="modal-dialog modal-sm"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Delete Entry</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="rd-del-id">
+      <p>Delete dest code <strong id="rd-del-dc"></strong>?</p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-rd-delete-confirm">Delete</button>
+    </div>
+  </div></div>
+</div>
+
+<!-- Rate Deck CSV Import Modal -->
+<div class="modal fade" id="modal-rd-import" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Import Rate Deck (CSV)</h4>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>Carrier</label>
+        <select id="ri-carrier" class="form-control rd-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>
+          <input type="checkbox" id="ri-replace"> Replace existing entries for this carrier
+        </label>
+      </div>
+      <div class="import-drop" id="ri-drop">
+        <i class="fa fa-3x fa-cloud-upload"></i><br>
+        Drag &amp; drop CSV or XLSX here, or click to browse<br>
+        <small>
+          <strong>CSV:</strong> <code>DestCode, InterstateRate, IntrastateRate</code><br>
+          <strong>XLSX (Sinch/Accelerate):</strong> <code>NPA, NXX, RATE_INTER, RATE_INTRA</code>
+          &mdash; dest_code built as <code>1+NPA+NXX</code>
+        </small>
+        <input type="file" id="ri-file" accept=".csv,.txt,.xlsx,.xls" style="display:none">
+      </div>
+      <div id="ri-results" class="import-results alert alert-info"></div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+      <button type="button" class="btn btn-primary" id="btn-ri-upload" disabled>Upload</button>
+    </div>
+  </div></div>
+</div>
+
+
+<!-- ======================== OVERRIDE MODALS ======================== -->
+
+<div class="modal fade" id="modal-ovr-add" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Add Routing Override</h4>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>Override Type</label>
+        <select id="oa-type" class="form-control">
+          <option value="lrn">LRN (Local Routing Number – 10 digit)</option>
+          <option value="ocn">OCN (Operating Company Number – 4 char)</option>
+          <option value="number">Phone Number</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Value <span class="text-muted" id="oa-type-hint">(10-digit LRN)</span></label>
+        <input type="text" id="oa-value" class="form-control" placeholder="">
+      </div>
+      <div class="form-group">
+        <label>Route to Carrier</label>
+        <select id="oa-carrier" class="form-control ovr-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>Priority <span class="text-muted">(higher wins when multiple match)</span></label>
+        <input type="number" id="oa-priority" class="form-control" value="0">
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <input type="text" id="oa-desc" class="form-control" placeholder="Optional note">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="oa-enabled" data-toggle="toggle" data-on="Yes" data-off="No" checked>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Stop on Failure <span class="text-muted">(don't try other carriers if this one fails)</span></label>
+        <div>
+          <input type="checkbox" id="oa-stop" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+      <div class="form-group" id="oa-reply-group" style="display:none;">
+        <label>Reply Code to Originator <span class="text-muted">(sent when stop on failure triggers)</span></label>
+        <select id="oa-reply" class="form-control">
+          <option value="">— relay carrier response —</option>
+          <option value="486">486 Busy Here  (stops FusionPBX routing; Q.850 cause 17)</option>
+          <option value="600">600 Busy Everywhere  (stops FusionPBX routing; Q.850 cause 17)</option>
+          <option value="404">404 Not Found  (stops FusionPBX routing; Q.850 cause 1)</option>
+          <option value="480">480 Temporarily Unavailable  (⚠ cause 18 — FusionPBX may continue routing)</option>
+          <option value="503">503 Service Unavailable  (⚠ cause 41 — FusionPBX may continue routing)</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-ovr-add-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-ovr-edit" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Edit Routing Override</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="oe-id">
+      <div class="form-group">
+        <label>Override Type</label>
+        <select id="oe-type" class="form-control">
+          <option value="lrn">LRN</option>
+          <option value="ocn">OCN</option>
+          <option value="number">Phone Number</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Value</label>
+        <input type="text" id="oe-value" class="form-control">
+      </div>
+      <div class="form-group">
+        <label>Route to Carrier</label>
+        <select id="oe-carrier" class="form-control ovr-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>Priority</label>
+        <input type="number" id="oe-priority" class="form-control">
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <input type="text" id="oe-desc" class="form-control">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="oe-enabled" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Stop on Failure <span class="text-muted">(don't try other carriers if this one fails)</span></label>
+        <div>
+          <input type="checkbox" id="oe-stop" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+      <div class="form-group" id="oe-reply-group" style="display:none;">
+        <label>Reply Code to Originator <span class="text-muted">(sent when stop on failure triggers)</span></label>
+        <select id="oe-reply" class="form-control">
+          <option value="">— relay carrier response —</option>
+          <option value="486">486 Busy Here  (stops FusionPBX routing; Q.850 cause 17)</option>
+          <option value="600">600 Busy Everywhere  (stops FusionPBX routing; Q.850 cause 17)</option>
+          <option value="404">404 Not Found  (stops FusionPBX routing; Q.850 cause 1)</option>
+          <option value="480">480 Temporarily Unavailable  (⚠ cause 18 — FusionPBX may continue routing)</option>
+          <option value="503">503 Service Unavailable  (⚠ cause 41 — FusionPBX may continue routing)</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-primary" id="btn-ovr-edit-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-ovr-delete" tabindex="-1">
+  <div class="modal-dialog modal-sm"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Delete Override</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="od-id">
+      <p>Delete override for <strong id="od-value"></strong>?</p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-ovr-delete-confirm">Delete</button>
+    </div>
+  </div></div>
+</div>
+
+<!-- ==================== CARRIER EXCLUSION MODALS ==================== -->
+<div class="modal fade" id="modal-excl-add" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Add Carrier Exclusion</h4>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>Carrier</label>
+        <select id="xa-carrier" class="form-control excl-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>OCN <span class="text-muted">(4-digit Operating Company Number)</span></label>
+        <input type="text" id="xa-ocn" class="form-control" placeholder="e.g. 6529" maxlength="16">
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <input type="text" id="xa-desc" class="form-control" placeholder="Optional note">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="xa-enabled" data-toggle="toggle" data-on="Yes" data-off="No" checked>
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-excl-add-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-excl-edit" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Edit Carrier Exclusion</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="xe-id">
+      <div class="form-group">
+        <label>Carrier</label>
+        <select id="xe-carrier" class="form-control excl-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>OCN <span class="text-muted">(4-digit Operating Company Number)</span></label>
+        <input type="text" id="xe-ocn" class="form-control" maxlength="16">
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <input type="text" id="xe-desc" class="form-control">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="xe-enabled" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-excl-edit-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-excl-delete" tabindex="-1">
+  <div class="modal-dialog modal-sm"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Delete Exclusion</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="xd-id">
+      <p>Remove exclusion for OCN <strong id="xd-ocn"></strong> on <strong id="xd-carrier"></strong>?</p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-excl-delete-confirm">Delete</button>
+    </div>
+  </div></div>
+</div>
+
+<!-- ==================== OCN RATE MODALS ==================== -->
+<div class="modal fade" id="modal-ocnr-add" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Add OCN Rate</h4>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>Carrier</label>
+        <select id="ora-carrier" class="form-control ocnr-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>Match Type</label>
+        <select id="ora-match-type" class="form-control">
+          <option value="ocn">OCN (Operating Company Number)</option>
+          <option value="spid">SPID (Service Provider ID)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Value</label>
+        <input type="text" id="ora-ocn" class="form-control" placeholder="e.g. 6529 or 392A" maxlength="16">
+      </div>
+      <div class="form-group">
+        <label>Rate ($/min)</label>
+        <input type="number" id="ora-rate" class="form-control" placeholder="e.g. 0.0099" step="0.000001" min="0">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="ora-enabled" data-toggle="toggle" data-on="Yes" data-off="No" checked>
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-ocnr-add-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-ocnr-edit" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Edit OCN Rate</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="ore-id">
+      <div class="form-group">
+        <label>Carrier</label>
+        <select id="ore-carrier" class="form-control ocnr-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>Match Type</label>
+        <select id="ore-match-type" class="form-control">
+          <option value="ocn">OCN (Operating Company Number)</option>
+          <option value="spid">SPID (Service Provider ID)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Value</label>
+        <input type="text" id="ore-ocn" class="form-control" maxlength="16">
+      </div>
+      <div class="form-group">
+        <label>Rate ($/min)</label>
+        <input type="number" id="ore-rate" class="form-control" step="0.000001" min="0">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="ore-enabled" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-ocnr-edit-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-ocnr-delete" tabindex="-1">
+  <div class="modal-dialog modal-sm"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Delete OCN Rate</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="ord-id">
+      <p>Remove rate for <span id="ord-type"></span> <strong id="ord-ocn"></strong> on <strong id="ord-carrier"></strong>?</p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-ocnr-delete-confirm">Delete</button>
+    </div>
+  </div></div>
+</div>
+
+<!-- ==================== CALL QUALITY MODALS ==================== -->
+<div class="modal fade" id="modal-quality-add" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Add Manual Quality Flag</h4>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>LRN <span class="text-muted">(E.164 routing number, e.g. +12065550100)</span></label>
+        <input type="text" id="qa-lrn" class="form-control" placeholder="+12065550100" maxlength="20">
+      </div>
+      <div class="form-group">
+        <label>Carrier to flag</label>
+        <select id="qa-carrier" class="form-control quality-carrier-select"></select>
+      </div>
+      <div class="form-group">
+        <label>Reason Code</label>
+        <select id="qa-reason" class="form-control">
+          <option value="manual">manual</option>
+          <option value="slow_183">slow_183</option>
+          <option value="multiple_183">multiple_183</option>
+          <option value="slow_answer">slow_answer</option>
+          <option value="high_pdd">high_pdd</option>
+          <option value="short_call">short_call</option>
+          <option value="early_disconnect">early_disconnect</option>
+          <option value="no_early_media">no_early_media</option>
+          <option value="ring_then_503">ring_then_503</option>
+          <option value="ring_then_timeout">ring_then_timeout</option>
+          <option value="media_ip_mismatch">media_ip_mismatch</option>
+          <option value="excessive_reinvite">excessive_reinvite</option>
+          <option value="asr_degradation">asr_degradation</option>
+          <option value="pdd_regression">pdd_regression</option>
+          <option value="bad_identity_info">bad_identity_info</option>
+          <option value="sip_reason_warning">sip_reason_warning</option>
+          <option value="combined">combined</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <input type="text" id="qa-desc" class="form-control" placeholder="Optional note">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="qa-enabled" data-toggle="toggle" data-on="Yes" data-off="No" checked>
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-quality-add-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-quality-edit" tabindex="-1">
+  <div class="modal-dialog"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Edit Quality Flag</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="qe-id">
+      <div class="form-group">
+        <label>LRN</label>
+        <input type="text" id="qe-lrn" class="form-control" readonly>
+      </div>
+      <div class="form-group">
+        <label>Carrier</label>
+        <input type="text" id="qe-carrier" class="form-control" readonly>
+      </div>
+      <div class="form-group">
+        <label>Reason Code</label>
+        <select id="qe-reason" class="form-control">
+          <option value="manual">manual</option>
+          <option value="slow_183">slow_183</option>
+          <option value="multiple_183">multiple_183</option>
+          <option value="slow_answer">slow_answer</option>
+          <option value="high_pdd">high_pdd</option>
+          <option value="short_call">short_call</option>
+          <option value="early_disconnect">early_disconnect</option>
+          <option value="no_early_media">no_early_media</option>
+          <option value="ring_then_503">ring_then_503</option>
+          <option value="ring_then_timeout">ring_then_timeout</option>
+          <option value="media_ip_mismatch">media_ip_mismatch</option>
+          <option value="excessive_reinvite">excessive_reinvite</option>
+          <option value="asr_degradation">asr_degradation</option>
+          <option value="pdd_regression">pdd_regression</option>
+          <option value="bad_identity_info">bad_identity_info</option>
+          <option value="sip_reason_warning">sip_reason_warning</option>
+          <option value="combined">combined</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Description</label>
+        <input type="text" id="qe-desc" class="form-control">
+      </div>
+      <div class="form-group">
+        <label>Enabled</label>
+        <div>
+          <input type="checkbox" id="qe-enabled" data-toggle="toggle" data-on="Yes" data-off="No">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-success" id="btn-quality-edit-save">Save</button>
+    </div>
+  </div></div>
+</div>
+
+<div class="modal fade" id="modal-quality-delete" tabindex="-1">
+  <div class="modal-dialog modal-sm"><div class="modal-content">
+    <div class="modal-header">
+      <button type="button" class="close" data-dismiss="modal"><span class="glyphicon glyphicon-remove"></span></button>
+      <h4 class="modal-title">Delete Quality Flag</h4>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="qd-id">
+      <p>Remove quality flag for LRN <strong id="qd-lrn"></strong> on carrier <strong id="qd-carrier"></strong>?</p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-quality-delete-confirm">Delete</button>
+    </div>
+  </div></div>
+</div>
+
+{% endblock %}
+
+{% block custom_js %}
+<script src="{{ url_for('static', filename='js/lcr.js') }}"></script>
+{% endblock %}

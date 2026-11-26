@@ -1,0 +1,341 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}FAS Analysis{% endblock %}
+
+{% block custom_css %}
+<style>
+  .fas-header { display: flex; align-items: baseline; gap: 1em; flex-wrap: wrap; margin-bottom: 1em; }
+  .fas-summary-bar {
+    display: flex; gap: 1.5em; flex-wrap: wrap; align-items: center;
+    background: #f9f9f9; border: 1px solid #e0e0e0; border-radius: 4px;
+    padding: 10px 16px; margin-bottom: 1.2em;
+  }
+  [data-theme="dark"] .fas-summary-bar { background: #2c2c2c; border-color: #444; }
+  .fas-stat { text-align: center; }
+  .fas-stat .fas-stat-val { font-size: 1.5em; font-weight: bold; }
+  .fas-stat .fas-stat-lbl { font-size: 0.78em; color: #888; }
+
+  .fas-controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 1em; }
+  .fas-controls .form-group { margin: 0; }
+  .fas-controls label { font-size: 0.8em; color: #888; margin-bottom: 2px; display: block; }
+
+  .fas-label-section { margin-bottom: 1.6em; }
+  .fas-label-header {
+    display: flex; align-items: center; gap: 10px; cursor: pointer;
+    background: #f0f4f8; border: 1px solid #d0dae4; border-radius: 4px 4px 0 0;
+    padding: 8px 14px;
+  }
+  [data-theme="dark"] .fas-label-header { background: #2a333c; border-color: #3a4a58; }
+  .fas-label-name { font-weight: bold; font-size: 1.05em; flex: 1; }
+  .fas-label-meta { font-size: 0.82em; color: #666; }
+  [data-theme="dark"] .fas-label-meta { color: #aaa; }
+  .fas-label-body { border: 1px solid #d0dae4; border-top: none; border-radius: 0 0 4px 4px; overflow: hidden; }
+  [data-theme="dark"] .fas-label-body { border-color: #3a4a58; }
+
+  .fas-pair-table { width: 100%; border-collapse: collapse; font-size: 0.86em; }
+  .fas-pair-table thead th {
+    background: #e8ecf0; padding: 6px 10px; text-align: left;
+    border-bottom: 2px solid #c8d0da; white-space: nowrap;
+  }
+  [data-theme="dark"] .fas-pair-table thead th { background: #303840; border-color: #3a4a58; }
+  .fas-pair-table tbody tr:nth-child(even) { background: #f7f9fb; }
+  [data-theme="dark"] .fas-pair-table tbody tr:nth-child(even) { background: #252d35; }
+  .fas-pair-table tbody tr:hover { background: #edf3fa; }
+  [data-theme="dark"] .fas-pair-table tbody tr:hover { background: #2a3540; }
+  .fas-pair-table td { padding: 5px 10px; border-bottom: 1px solid #eaeaea; vertical-align: middle; }
+  [data-theme="dark"] .fas-pair-table td { border-color: #333; }
+  .fas-pair-table .num { font-family: monospace; }
+
+  .sev-badge {
+    display: inline-block; padding: 2px 7px; border-radius: 10px;
+    font-size: 0.78em; font-weight: bold; color: #fff; white-space: nowrap;
+  }
+  .sev-critical { background: #c0392b; }
+  .sev-high     { background: #e67e22; }
+  .sev-medium   { background: #f1c40f; color: #333; }
+  .sev-low      { background: #27ae60; }
+
+  .fas-ips { font-size: 0.78em; color: #666; }
+  [data-theme="dark"] .fas-ips { color: #aaa; }
+  .fas-duration-bar {
+    display: inline-flex; gap: 2px; align-items: center; font-family: monospace;
+  }
+  .fas-dur-pip {
+    display: inline-block; width: 6px; border-radius: 1px;
+  }
+
+  #fas-empty { text-align: center; color: #888; padding: 2em; display: none; }
+  #fas-loading { text-align: center; padding: 2em; }
+  .fas-collapse-icon { transition: transform 0.2s; }
+  .fas-collapsed .fas-collapse-icon { transform: rotate(-90deg); }
+</style>
+{% endblock %}
+
+{% block body %}
+<div class="row">
+  <div class="col-md-12">
+
+    <div class="fas-header">
+      <h2 style="margin:0;">False Answer Supervision Analysis</h2>
+      <span class="text-muted" style="font-size:0.88em;">
+        Identifies ANI/DNIS pairs with multiple SIP&nbsp;200 completions in a short window —
+        the signature of a carrier playing fake ringback, silence, or a dead voicemail box.
+      </span>
+    </div>
+
+    <!-- Controls -->
+    <div class="fas-controls">
+      <div class="form-group">
+        <label>Look-back (days)</label>
+        <input type="number" id="fas-days" class="form-control input-sm" value="30" min="1" max="90" style="width:80px;">
+      </div>
+      <div class="form-group">
+        <label>Min retries</label>
+        <input type="number" id="fas-min-retries" class="form-control input-sm" value="2" min="2" max="20" style="width:70px;">
+      </div>
+      <div class="form-group">
+        <label>Max window (hours)</label>
+        <input type="number" id="fas-max-span" class="form-control input-sm" value="24" min="1" max="168" style="width:80px;">
+      </div>
+      <div class="form-group">
+        <label>Endpoint Group</label>
+        <select id="fas-gwgroupid" class="form-control input-sm" style="width:180px;">
+          <option value="">All Groups</option>
+        </select>
+      </div>
+      <button id="fas-run" class="btn btn-primary btn-sm">Analyze</button>
+    </div>
+
+    <!-- Summary bar -->
+    <div class="fas-summary-bar" id="fas-summary" style="display:none;">
+      <div class="fas-stat">
+        <div class="fas-stat-val" id="sum-labels">—</div>
+        <div class="fas-stat-lbl">Vendors Flagged</div>
+      </div>
+      <div class="fas-stat">
+        <div class="fas-stat-val" id="sum-pairs">—</div>
+        <div class="fas-stat-lbl">ANI/DNIS Pairs</div>
+      </div>
+      <div class="fas-stat">
+        <div class="fas-stat-val" id="sum-attempts">—</div>
+        <div class="fas-stat-lbl">Total Attempts</div>
+      </div>
+      <div class="fas-stat">
+        <div class="fas-stat-val" id="sum-window">—</div>
+        <div class="fas-stat-lbl">Days Analyzed</div>
+      </div>
+    </div>
+
+    <div id="fas-loading" style="display:none;">
+      <i class="fa fa-spinner fa-spin fa-2x"></i>
+      <p class="text-muted" style="margin-top:.5em;">Scanning call records…</p>
+    </div>
+    <div id="fas-empty">No flagged pairs found for the selected parameters.</div>
+    <div id="fas-results"></div>
+
+  </div>
+</div>
+{% endblock %}
+
+{% block custom_js %}
+<script>
+(function () {
+  'use strict';
+
+  // Interactive click-through recording link (session-auth, 10-minute presigned
+  // URL generated fresh per click) -- not the long-lived email-embed one used by
+  // fas_email.js's batch endpoint, since this report is viewed in-session.
+  var RECORDING_BASE = window.location.origin + '/enhanced-cdrs/api/recording/';
+
+  /* ── Severity helpers ───────────────────────────────────────────── */
+  function sevClass(score) {
+    if (score >= 100) return 'sev-critical';
+    if (score >= 60)  return 'sev-high';
+    if (score >= 30)  return 'sev-medium';
+    return 'sev-low';
+  }
+  function sevLabel(score) {
+    if (score >= 100) return 'Critical';
+    if (score >= 60)  return 'High';
+    if (score >= 30)  return 'Medium';
+    return 'Low';
+  }
+
+  function fmtSeconds(s) {
+    if (s == null) return '—';
+    s = parseInt(s, 10);
+    if (s < 60)   return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+  }
+
+  function escHtml(s) {
+    return $('<span>').text(String(s || '')).html();
+  }
+
+  /* One headphone link per call_id in this pair that has a matched FusionPBX
+     recording (recording is opt-in per user/extension on pbx, disclosed to
+     both parties -- most pairs will have none). Each attempt gets its own
+     link since they can land on different media IPs. */
+  function recordingLinksHtml(recordedCallIds) {
+    if (!recordedCallIds || !recordedCallIds.length) return '';
+    return recordedCallIds.map(function (cid, i) {
+      var url = RECORDING_BASE + encodeURIComponent(cid);
+      return '<a href="' + url + '" target="_blank" rel="noopener" title="Play recording for attempt ' + (i + 1) + '">'
+           + '<span class="glyphicon glyphicon-headphones"></span></a>';
+    }).join(' ');
+  }
+
+  /* ── Duration spark: small coloured pip per call ───────────────── */
+  function durationSpark(durations, avg) {
+    if (!durations || !durations.length) return '';
+    var pips = durations.map(function (d) {
+      var h = Math.min(Math.round((d / Math.max(avg * 2, 1)) * 14) + 2, 16);
+      var col = d < 10 ? '#c0392b' : d < 30 ? '#e67e22' : '#27ae60';
+      return '<span class="fas-dur-pip" title="' + d + 's" style="height:' + h
+        + 'px;background:' + col + ';"></span>';
+    }).join('');
+    return '<div class="fas-duration-bar">' + pips + '</div>'
+         + '<small class="text-muted"> avg&nbsp;' + (avg || 0).toFixed(1) + 's</small>';
+  }
+
+  /* ── Render one label section ───────────────────────────────────── */
+  function renderLabelSection(lbl) {
+    var totalAttempts = lbl.total_attempts;
+    var $section = $('<div class="fas-label-section">');
+
+    var $hdr = $('<div class="fas-label-header">').append(
+      '<i class="fa fa-chevron-down fas-collapse-icon"></i>',
+      '<span class="fas-label-name">' + escHtml(lbl.label) + '</span>',
+      '<span class="fas-label-meta">'
+        + lbl.total_pairs + ' pair' + (lbl.total_pairs !== 1 ? 's' : '')
+        + ' &nbsp;·&nbsp; '
+        + totalAttempts + ' flagged attempt' + (totalAttempts !== 1 ? 's' : '')
+        + '</span>'
+    );
+
+    var $body = $('<div class="fas-label-body">');
+    var $tbl  = $('<table class="fas-pair-table">').append($('<thead>').append(
+      '<tr>'
+        + '<th>Sev.</th>'
+        + '<th>Source (ANI)</th>'
+        + '<th>Destination (DNIS)</th>'
+        + '<th>Retries</th>'
+        + '<th>Min Interval</th>'
+        + '<th>Duration (per attempt)</th>'
+        + '<th>First Attempt</th>'
+        + '<th>Last Attempt</th>'
+        + '<th>Window</th>'
+        + '<th>Media IPs</th>'
+        + '<th>Provider(s)</th>'
+        + '<th>Rec</th>'
+      + '</tr>'
+    ));
+    var $tbody = $('<tbody>');
+
+    lbl.pairs.forEach(function (p) {
+      var sclass = sevClass(p.severity);
+      var slabel = sevLabel(p.severity);
+      $tbody.append(
+        '<tr>'
+          + '<td><span class="sev-badge ' + sclass + '">' + slabel + '</span></td>'
+          + '<td class="num">' + escHtml(p.src) + '</td>'
+          + '<td class="num">' + escHtml(p.dst) + '</td>'
+          + '<td class="num" style="text-align:center;">' + p.attempt_count + '</td>'
+          + '<td class="num">' + (p.min_interval_sec != null ? fmtSeconds(p.min_interval_sec) : '—') + '</td>'
+          + '<td>' + durationSpark(p.durations, p.avg_duration) + '</td>'
+          + '<td class="num">' + escHtml(p.first_attempt) + '</td>'
+          + '<td class="num">' + escHtml(p.last_attempt)  + '</td>'
+          + '<td class="num">' + fmtSeconds(p.span_sec) + '</td>'
+          + '<td class="fas-ips">' + p.media_ips.map(escHtml).join('<br>') + '</td>'
+          + '<td class="fas-ips">' + p.carriers.map(escHtml).join('<br>') + '</td>'
+          + '<td>' + recordingLinksHtml(p.recorded_call_ids) + '</td>'
+        + '</tr>'
+      );
+    });
+
+    $tbl.append($tbody);
+    $body.append($tbl);
+
+    $hdr.on('click', function () {
+      var $s = $section;
+      var collapsed = $s.hasClass('fas-collapsed');
+      if (collapsed) {
+        $s.removeClass('fas-collapsed');
+        $body.slideDown(150);
+      } else {
+        $s.addClass('fas-collapsed');
+        $body.slideUp(150);
+      }
+    });
+
+    $section.append($hdr, $body);
+    return $section;
+  }
+
+  /* ── Run analysis ───────────────────────────────────────────────── */
+  function runAnalysis() {
+    var days      = parseInt($('#fas-days').val(), 10)      || 30;
+    var minRet    = parseInt($('#fas-min-retries').val(), 10) || 2;
+    var maxSpan   = parseInt($('#fas-max-span').val(), 10)  || 24;
+    var gwgroupid = $('#fas-gwgroupid').val() || '';
+
+    $('#fas-results').empty();
+    $('#fas-summary').hide();
+    $('#fas-empty').hide();
+    $('#fas-loading').show();
+
+    $.ajax({
+      type: 'GET',
+      url: '/enhanced-cdrs/api/fas-analysis',
+      data: { days: days, min_retries: minRet, max_span_hours: maxSpan, gwgroupid: gwgroupid },
+      dataType: 'json',
+      success: function (resp) {
+        $('#fas-loading').hide();
+        if (!resp.by_label || !resp.by_label.length) {
+          $('#fas-empty').show();
+          return;
+        }
+
+        $('#sum-labels').text(resp.by_label.length);
+        $('#sum-pairs').text(resp.total_flagged_pairs);
+        $('#sum-attempts').text(resp.total_flagged_attempts);
+        $('#sum-window').text(resp.days);
+        $('#fas-summary').show();
+
+        var $results = $('#fas-results');
+        resp.by_label.forEach(function (lbl) {
+          $results.append(renderLabelSection(lbl));
+        });
+      },
+      error: function (xhr) {
+        $('#fas-loading').hide();
+        alert('Analysis failed: ' + (xhr.responseJSON && xhr.responseJSON.error || xhr.statusText));
+      }
+    });
+  }
+
+  /* ── Init ───────────────────────────────────────────────────────── */
+  $(function () {
+    /* load endpoint groups */
+    $.ajax({
+      type: 'GET',
+      url: API_BASE_URL + 'endpointgroups',
+      dataType: 'json',
+      success: function (resp) {
+        var $sel = $('#fas-gwgroupid');
+        (resp.data || []).forEach(function (g) {
+          $sel.append($('<option>').val(g.gwgroupid).text(g.name));
+        });
+      }
+    });
+
+    $('#fas-run').on('click', runAnalysis);
+
+    /* auto-run on page load */
+    runAnalysis();
+  });
+
+}());
+</script>
+{% endblock %}

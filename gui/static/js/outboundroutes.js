@@ -6,7 +6,7 @@
     $('#outboundmapping').DataTable({
       "columnDefs": [
         {"orderable": true, "targets": [1, 3, 4, 5, 6, 7, 8, 9]},
-        {"orderable": false, "targets": [0, 2, 10, 11]},
+        {"orderable": false, "targets": [0, 2, 10, 11, 12]},
       ],
       "order": [[1, 'asc']]
     });
@@ -15,7 +15,7 @@
     $('#addOutboundRoutes').validator({
       custom: {
         tocheck: function ($el) {
-          return $el.length > 0 && $('prefix').length > 0;
+          return $el.length > 0 && $('input.prefix').val().length > 0;
         }
       },
       errors: {

@@ -1,0 +1,281 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}Decline Log{% endblock %}
+
+{% block custom_css %}
+<style>
+  .dl-toolbar { display: flex; align-items: center; gap: 0.6em; margin-bottom: 1em; flex-wrap: wrap; }
+  .dl-toolbar label { margin: 0; font-weight: normal; }
+  .dl-handled-badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 0.82em; cursor: pointer; }
+  .dl-handled-badge.yes { background: #5cb85c; color: #fff; }
+  .dl-handled-badge.no  { background: #d9534f; color: #fff; }
+  .dl-notes-cell { max-width: 220px; }
+  .dl-notes-cell textarea { width: 100%; resize: vertical; font-size: 0.85em; min-height: 40px; }
+  .dl-notes-save { font-size: 0.78em; padding: 1px 6px; margin-top: 3px; }
+  .dl-reason { font-size: 0.82em; word-break: break-all; max-width: 260px; }
+  .dl-callid { font-size: 0.75em; color: #888; word-break: break-all; }
+  #decline-table_wrapper .dataTables_filter { float: right; }
+</style>
+{% endblock %}
+
+{% block body %}
+<div class="row">
+  <div class="col-md-12">
+    <h2>6xx Decline Log</h2>
+    <p class="text-muted">All 603 and other 6xx responses received from carriers. Use the <strong>Handled</strong> toggle to mark entries reviewed and add notes for follow-up.</p>
+
+    <div class="dl-toolbar">
+      <label>Filter:&nbsp;
+        <select id="dl-handled-filter" class="form-control input-sm" style="width:auto;display:inline-block;">
+          <option value="">All</option>
+          <option value="0">Unhandled</option>
+          <option value="1">Handled</option>
+        </select>
+      </label>
+      <label style="margin-left:0.8em;">
+        <input type="checkbox" id="dl-group-caller"> Group by Caller
+      </label>
+      <button id="dl-export-btn" class="btn btn-default btn-sm">
+        <span class="glyphicon glyphicon-download-alt"></span> Export CSV
+      </button>
+    </div>
+
+    <table id="decline-table" class="table table-bordered table-hover table-condensed" style="width:100%">
+      <thead id="decline-table-head">
+        <tr>
+          <th>Date / Time</th>
+          <th>Endpoint</th>
+          <th>Carrier</th>
+          <th>Recipient Carrier</th>
+          <th>Caller</th>
+          <th>Called</th>
+          <th>LRN</th>
+          <th>Code</th>
+          <th>Reason</th>
+          <th>Reason Hdr</th>
+          <th>Handled</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block custom_js %}
+<script>
+$(function() {
+  var handledFilter = '';
+  var grouped = false;
+  var dt = null;
+
+  var FLAT_HEAD =
+    '<tr>' +
+      '<th>Date / Time</th><th>Endpoint</th><th>Carrier</th><th>Recipient Carrier</th>' +
+      '<th>Caller</th><th>Called</th><th>LRN</th><th>Code</th><th>Reason</th>' +
+      '<th>Reason Hdr</th><th>Handled</th><th>Notes</th>' +
+    '</tr>';
+  var GROUP_HEAD =
+    '<tr>' +
+      '<th>Last Decline</th><th>Caller</th><th>Declines</th><th>Distinct Called #s</th>' +
+      '<th>Distinct Carriers</th><th>Handled</th><th>First Decline</th><th>SIP Codes</th><th>Latest Reason</th>' +
+    '</tr>';
+
+  var FLAT_COLUMNS = [
+    { data: 'created_at',     width: '140px' },
+    { data: 'endpoint_group',    width: '110px' },
+    { data: 'carrier',           width: '100px' },
+    { data: 'recipient_carrier', width: '120px' },
+    { data: 'src_username',      width: '100px' },
+    { data: 'dst_username',   width: '100px' },
+    { data: 'lrn',            width: '110px' },
+    { data: 'sip_code',       width: '55px', className: 'text-center' },
+    { data: 'sip_reason',     width: '120px' },
+    {
+      data: 'reason_header',
+      render: function(val) {
+        if (!val) return '<span class="text-muted">—</span>';
+        return '<span class="dl-reason">' + $('<span>').text(val).html() + '</span>';
+      }
+    },
+    {
+      data: 'handled',
+      className: 'text-center',
+      width: '80px',
+      render: function(val, type, row) {
+        if (type !== 'display') return val ? 1 : 0;
+        var cls = val ? 'yes' : 'no';
+        var lbl = val ? 'Yes' : 'No';
+        return '<span class="dl-handled-badge ' + cls + '" data-id="' + row.id + '" data-handled="' + (val ? 1 : 0) + '">'
+             + lbl + '</span>';
+      }
+    },
+    {
+      data: 'notes',
+      className: 'dl-notes-cell',
+      render: function(val, type, row) {
+        if (type !== 'display') return val;
+        var escaped = $('<span>').text(val || '').html();
+        return '<textarea class="form-control dl-notes-ta" data-id="' + row.id + '">' + escaped + '</textarea>'
+             + '<button class="btn btn-xs btn-default dl-notes-save" data-id="' + row.id + '">Save</button>';
+      }
+    }
+  ];
+
+  var GROUP_COLUMNS = [
+    { data: 'last_seen',  width: '140px' },
+    {
+      data: 'src_username',
+      width: '110px',
+      render: function(val, type) {
+        if (type !== 'display') return val;
+        var escaped = $('<span>').text(val || '').html();
+        return '<a href="#" class="dl-drill" data-caller="' + escaped + '">' + escaped + '</a>';
+      }
+    },
+    { data: 'decline_count',     className: 'text-center', width: '80px' },
+    { data: 'distinct_dst',      className: 'text-center', width: '110px' },
+    { data: 'distinct_carriers', className: 'text-center', width: '110px' },
+    {
+      data: 'handled_count',
+      className: 'text-center',
+      width: '90px',
+      render: function(val, type, row) {
+        if (type !== 'display') return val;
+        return val + ' / ' + row.decline_count;
+      }
+    },
+    { data: 'first_seen', width: '140px' },
+    { data: 'sip_codes',  width: '90px' },
+    {
+      data: 'latest_reason',
+      render: function(val) {
+        if (!val) return '<span class="text-muted">—</span>';
+        return '<span class="dl-reason">' + $('<span>').text(val).html() + '</span>';
+      }
+    }
+  ];
+
+  function initTable() {
+    $('#decline-table-head').html(grouped ? GROUP_HEAD : FLAT_HEAD);
+    dt = $('#decline-table').DataTable({
+      processing:  true,
+      serverSide:  true,
+      order:       [[0, 'desc']],
+      pageLength:  25,
+      ajax: {
+        url:  GUI_BASE_URL + 'decline-log/api/list',
+        type: 'GET',
+        data: function(d) {
+          if (handledFilter !== '') d.handled = handledFilter;
+          if (grouped) d.group = 'caller';
+          return d;
+        },
+        error: function(xhr) {
+          console.error('Decline log fetch error', xhr.responseText);
+        }
+      },
+      columns: grouped ? GROUP_COLUMNS : FLAT_COLUMNS,
+      rowCallback: !grouped ? function(row, data) {
+        /* add call-id as a sub-row tooltip */
+        if (data.call_id) {
+          $(row).attr('title', 'Call-ID: ' + data.call_id);
+        }
+      } : undefined,
+      language: {
+        emptyTable: 'No decline log entries found.'
+      }
+    });
+  }
+
+  initTable();
+
+  /* handled toggle (flat view only) */
+  $('#decline-table tbody').on('click', '.dl-handled-badge', function() {
+    var $el  = $(this);
+    var id   = $el.data('id');
+    var was  = parseInt($el.data('handled'), 10);
+    var next = was ? 0 : 1;
+
+    $.ajax({
+      url:         GUI_BASE_URL + 'decline-log/api/' + id,
+      type:        'PUT',
+      contentType: 'application/json',
+      data:        JSON.stringify({ handled: next === 1 }),
+      success: function() {
+        $el.data('handled', next);
+        if (next) {
+          $el.removeClass('no').addClass('yes').text('Yes');
+        } else {
+          $el.removeClass('yes').addClass('no').text('No');
+        }
+      },
+      error: function(xhr) {
+        alert('Error updating handled status: ' + (xhr.responseJSON && xhr.responseJSON.error || xhr.statusText));
+      }
+    });
+  });
+
+  /* notes save (flat view only) */
+  $('#decline-table tbody').on('click', '.dl-notes-save', function() {
+    var $btn  = $(this);
+    var id    = $btn.data('id');
+    var notes = $btn.closest('td').find('.dl-notes-ta').val();
+
+    $btn.prop('disabled', true).text('…');
+    $.ajax({
+      url:         GUI_BASE_URL + 'decline-log/api/' + id,
+      type:        'PUT',
+      contentType: 'application/json',
+      data:        JSON.stringify({ notes: notes }),
+      success: function() {
+        $btn.prop('disabled', false).text('Saved');
+        setTimeout(function() { $btn.text('Save'); }, 1500);
+      },
+      error: function(xhr) {
+        $btn.prop('disabled', false).text('Save');
+        alert('Error saving notes: ' + (xhr.responseJSON && xhr.responseJSON.error || xhr.statusText));
+      }
+    });
+  });
+
+  /* drill-in: clicking a caller in the grouped view switches back to the flat
+     per-event view, filtered to just that number */
+  $('#decline-table tbody').on('click', '.dl-drill', function(e) {
+    e.preventDefault();
+    var caller = $(this).data('caller');
+    grouped = false;
+    $('#dl-group-caller').prop('checked', false);
+    dt.destroy();
+    initTable();
+    dt.search(caller).draw();
+  });
+
+  /* export (flat view only -- grouped view has no CSV export yet) */
+  $('#dl-export-btn').on('click', function() {
+    var params = {};
+    var search = dt.search();
+    if (search) params.search = search;
+    if (handledFilter !== '') params.handled = handledFilter;
+    var qs = Object.keys(params).map(function(k) {
+      return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+    }).join('&');
+    window.location.href = GUI_BASE_URL + 'decline-log/api/export.csv' + (qs ? '?' + qs : '');
+  });
+
+  /* handled filter */
+  $('#dl-handled-filter').on('change', function() {
+    handledFilter = $(this).val();
+    dt.ajax.reload();
+  });
+
+  /* group by caller toggle */
+  $('#dl-group-caller').on('change', function() {
+    grouped = $(this).is(':checked');
+    dt.destroy();
+    initTable();
+  });
+});
+</script>
+{% endblock %}
