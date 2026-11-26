@@ -159,6 +159,12 @@ SINCH_SFTP_PORT = 22
 SINCH_SFTP_USER = ''
 SINCH_SFTP_PASS = ''
 SINCH_SFTP_ACCOUNT = ''
+# Pinned SSH host key for the Sinch SFTP server (RejectPolicy: unknown keys fail).
+# Create once, after checking the fingerprint with Sinch, e.g. with paramiko:
+#   Transport(('<host>', 22)).start_client(); key = t.get_remote_server_key()
+#   echo "<host> <key.get_name()> <key.get_base64()>" > /etc/dsiprouter/sinch_known_hosts
+# The server offers only ssh-rsa, which OpenSSH's ssh-keyscan no longer negotiates.
+SINCH_SFTP_KNOWN_HOSTS = '/etc/dsiprouter/sinch_known_hosts'
 # carrier api credentials
 BULKVS_API_USER = ''
 BULKVS_API_TOKEN = ''
