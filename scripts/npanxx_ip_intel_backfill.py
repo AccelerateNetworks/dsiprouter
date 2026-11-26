@@ -104,6 +104,10 @@ def _query_telcodata(npa, nxx):
     """Returns dict (found), {} (definitive miss), or None (transient error)."""
     try:
         resp = requests.get(
+            # Plain HTTP on purpose: TelcoData's https:// endpoint 302-redirects
+            # back to http:// (checked 2026-11-26), so the apikey crosses the
+            # network in clear either way. Keep this key low-privilege, rotate
+            # it, and switch to https once TelcoData serves the API there.
             'http://www.telcodata.us/query/queryexchangevalid.html',
             params={'npa': npa, 'nxx': nxx, 'apikey': TELCODATA_API_KEY},
             timeout=HTTP_TIMEOUT,

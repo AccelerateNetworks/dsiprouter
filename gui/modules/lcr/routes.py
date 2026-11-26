@@ -335,10 +335,22 @@ def _get_settings(db):
     return {r[0]: r[1] for r in rows}
 
 
+def _https_url(url):
+    """The LRN API key rides in the query string, so only send it over TLS.
+    http:// is upgraded (BulkVS serves the same API on https); anything
+    else is refused."""
+    url = (url or '').strip()
+    if url.lower().startswith('http://'):
+        url = 'https://' + url[7:]
+    if not url.lower().startswith('https://'):
+        raise ValueError('LRN API URL must be https://')
+    return url
+
+
 def _lrn_lookup(number, ani, api_url, api_key):
-    url = api_url.rstrip('/')
+    url = _https_url(api_url).rstrip('/')
     params = {'id': api_key, 'did': number, 'ani': ani, 'format': 'json'}
-    resp = requests.get(url, params=params, timeout=10)
+    resp = requests.get(url, params=params, timeout=10, allow_redirects=False)
     resp.raise_for_status()
     return resp.json()
 
@@ -2560,6 +2572,11 @@ def save_lcr_settings():
         db = startSession()
         _ensure_tables(db)
         data = request.get_json(force=True)
+        if data.get('lrn_api_url'):
+            try:
+                data['lrn_api_url'] = _https_url(data['lrn_api_url'])
+            except ValueError as ex:
+                return jsonify({'success': False, 'error': str(ex)}), 400
         for key in ('lrn_api_url', 'lrn_api_key', 'lrn_enabled', 'lrn_cache_ttl'):
             if key in data:
                 db.execute(text(
