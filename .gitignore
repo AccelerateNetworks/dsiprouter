@@ -12,3 +12,17 @@ venv/
 docs/build/
 gui/modules/fusionpbx/certs/cert.key
 gui/modules/fusionpbx/certs/cert_combined.crt
+# Site data and secrets that must never be committed (see docs/site-ops/SECRETS.md)
+*.pcap
+*.pcapng
+*.bak
+*.bak.*
+*.bak-*
+*.orig
+scripts/.stirshaken_ingest_state.json
+kamailio/configs/kamailio_local.cfg
+kamailio_local.cfg
+lrn-api-id
+privkey
+*.pem
+*.key
