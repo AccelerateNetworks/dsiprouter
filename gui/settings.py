@@ -96,6 +96,18 @@ FLOWROUTE_ACCESS_KEY = ''
 FLOWROUTE_SECRET_KEY = ''
 FLOWROUTE_API_ROOT_URL = 'https://api.flowroute.com/v2'
 
+# BulkVS LRN dip settings (see gui/modules/ocnfraud/lrn.py)
+# TODO: encrypt/decrypt this cred instead of storing in plaintext, as for FLOWROUTE_* above
+BULKVS_LRN_API_ID = ''
+BULKVS_LRN_API_URL = 'https://lrn.bulkvs.com/'
+
+# CallerAPI DID reputation settings (see gui/modules/ocnfraud/did_reputation.py)
+# BILLED: 1 credit per lookup, so nothing that renders a page may dip -- only the
+# manual /ocnfraud/did-lookup form and the bounded warmDidReputation() cron job do.
+# TODO: encrypt/decrypt this cred instead of storing in plaintext, as for FLOWROUTE_* above
+CALLERAPI_API_KEY = ''
+CALLERAPI_API_URL = 'https://api.callerapi.com'
+
 # Homer settings
 HOMER_ID = None
 HOMER_HEP_HOST = ''

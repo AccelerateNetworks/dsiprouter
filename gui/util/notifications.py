@@ -4,6 +4,7 @@ if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
 import os, smtplib
+from datetime import datetime
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.text import MIMEText
@@ -13,11 +14,55 @@ from util.security import AES_CTR
 from shared import debugException
 import settings
 
+# Where a skipped email's full content goes when MAIL_SERVER isn't
+# configured, so the alert itself isn't lost the way it silently was before
+# (see below) -- /var/lib/dsiprouter is writable by the dsiprouter user (the
+# cron jobs' own user), unlike /var/log/dsiprouter.log, which is root:root
+# and not writable by a cron-invoked script (confirmed: appending as
+# dsiprouter fails with Permission denied).
+MAIL_FALLBACK_LOG_PATH = '/var/lib/dsiprouter/mail_fallback.log'
+
+
+def _log_skipped_email(recipients, subject, text_body, data=None):
+    """
+    Records what would have been sent, in full, when sendEmail() skips due
+    to no MAIL_SERVER being configured. Best-effort: a failure here must
+    never raise past sendEmail() and mask the fact that the original alert
+    already didn't go out.
+    """
+    try:
+        os.makedirs(os.path.dirname(MAIL_FALLBACK_LOG_PATH), exist_ok=True)
+        lines = [
+            f"=== {datetime.now().isoformat()} -- sendEmail() skipped (MAIL_SERVER not configured) ===",
+            f"To: {', '.join(recipients)}",
+            f"Subject: {subject}",
+        ]
+        if data:
+            lines.append("Data: " + ", ".join(f"{k}={v}" for k, v in data.items()))
+        lines.append(text_body)
+        lines.append("")
+        with open(MAIL_FALLBACK_LOG_PATH, 'a') as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
 @thread
 def sendEmail(recipients, text_body, html_body=None, subject=settings.MAIL_DEFAULT_SUBJECT,
                sender=settings.MAIL_DEFAULT_SENDER, data=None, attachments=[]):
     """
-    Send an Email asynchronously to recipients
+    Send an Email asynchronously to recipients.
+
+    Skips cleanly (no connection attempt) and logs the full message to
+    MAIL_FALLBACK_LOG_PATH instead when MAIL_SERVER is unconfigured (blank)
+    -- previously this still attempted a real connection every time (first
+    to a stale Gmail default, then to an empty host after that was removed),
+    failing with a different exception each time but always silently: no
+    local MTA, no FileHandler configured for cron-invoked scripts, so the
+    failure -- and the alert content along with it -- went nowhere anyone
+    would ever see, for every internal ocnfraud alert (staleness, rapid
+    signer-flip, new fraud-signer match, TN mismatch, escalation deadline)
+    that tried to fire.
 
     :param recipients:      email addresses we are sending to
     :type recipients:       list|tuple
@@ -36,6 +81,10 @@ def sendEmail(recipients, text_body, html_body=None, subject=settings.MAIL_DEFAU
     :return:                no return value
     :rtype:                 None
     """
+
+    if not settings.MAIL_SERVER:
+        _log_skipped_email(recipients, subject, text_body, data)
+        return
 
     try:
         if data is not None:

@@ -1,0 +1,159 @@
+{#- Bulk evidence-flagging script shared by the signer-calls and carrier-search pages.
+    Expects: bulk_ocn (restrict flags to this signer, or none to file each call under its own OCN). -#}
+<script>
+(function () {
+  var OCN = {{ (bulk_ocn or none) | tojson }};  // null on pages spanning several signers
+  var csrf = document.getElementById('ocnfraud-csrf').value;
+  var table = document.getElementById('ocnfraud-calls');
+  var statusEl = document.getElementById('bulk-status');
+  var countEl = document.getElementById('bulk-count');
+  var reasonEl = document.getElementById('bulk-reason');
+
+  function boxes() { return Array.prototype.slice.call(table.querySelectorAll('input.row-select')); }
+  function selected() { return boxes().filter(function (b) { return b.checked; }); }
+  function rowOf(el) { return el.closest('tr'); }
+  function updateCount() { countEl.textContent = selected().length; }
+  function setStatus(msg, ok) {
+    statusEl.textContent = msg;
+    statusEl.className = 'bulk-status text-' + (ok ? 'success' : 'danger');
+  }
+
+  function post(url, callids, extra) {
+    var fd = new FormData();
+    fd.append('csrf_token', csrf);
+    if (OCN) { fd.append('ocn_code', OCN); }
+    callids.forEach(function (c) { fd.append('callid', c); });
+    Object.keys(extra || {}).forEach(function (k) { fd.append(k, extra[k]); });
+    return fetch(url, { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-CSRFToken': csrf } })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok) { throw new Error(j.error || ('HTTP ' + r.status)); }
+          return j;
+        });
+      });
+  }
+
+  // Rebuild one row's Evidence cell + checkbox state after a flag/unflag,
+  // so the page never has to reload.
+  function renderEvidence(tr, reason) {
+    var cell = tr.querySelector('td.evidence-cell');
+    var box = tr.querySelector('input.row-select');
+    var isRule67 = cell.getAttribute('data-rule67') === '1';
+    var callid = tr.getAttribute('data-callid');
+    cell.textContent = '';
+    if (reason) {
+      var label = document.createElement('span');
+      label.className = 'label label-info';
+      label.title = 'Flagged: ' + reason;
+      label.textContent = 'Flagged: ' + reason;
+      var btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'btn btn-default btn-xs'; btn.textContent = 'Unflag';
+      btn.style.marginLeft = '4px';
+      btn.addEventListener('click', function () { unflag([callid]); });
+      cell.appendChild(label); cell.appendChild(btn);
+    } else if (isRule67) {
+      var auto = document.createElement('span');
+      auto.className = 'label label-default'; auto.textContent = 'Auto-included';
+      cell.appendChild(auto);
+    } else {
+      var input = document.createElement('input');
+      input.className = 'form-control input-sm'; input.type = 'text';
+      input.placeholder = 'Reason, e.g. Invalid phone number';
+      input.style.width = '170px'; input.style.display = 'inline-block';
+      var fbtn = document.createElement('button');
+      fbtn.type = 'button'; fbtn.className = 'btn btn-warning btn-xs'; fbtn.textContent = 'Flag as Evidence';
+      fbtn.style.marginLeft = '4px';
+      fbtn.addEventListener('click', function () {
+        if (!input.value.trim()) { input.focus(); return; }
+        flag([callid], input.value.trim());
+      });
+      cell.appendChild(input); cell.appendChild(fbtn);
+    }
+    if (box) {
+      box.setAttribute('data-flagged', reason ? '1' : '0');
+      box.checked = false;
+      if (isRule67 && !reason) { box.remove(); }
+    } else if (reason) {
+      // a Rule 67 row that just got flagged needs a checkbox so it can be bulk-unflagged
+      var nb = document.createElement('input');
+      nb.type = 'checkbox'; nb.className = 'row-select'; nb.setAttribute('data-flagged', '1');
+      tr.querySelector('td.ocnfraud-select').appendChild(nb);
+    }
+  }
+
+  function flag(callids, reason) {
+    setStatus('Flagging ' + callids.length + '…', true);
+    return post('/ocnfraud/flag-calls', callids, { reason: reason }).then(function (j) {
+      j.flagged.forEach(function (c) {
+        var tr = table.querySelector('tr[data-callid="' + CSS.escape(c) + '"]');
+        if (tr) { renderEvidence(tr, j.reason); }
+      });
+      var skipped = callids.length - j.flagged.length;
+      setStatus('Flagged ' + j.flagged.length + ' call' + (j.flagged.length === 1 ? '' : 's') +
+                (skipped ? ' (' + skipped + ' skipped: ' + (OCN ? 'not signed by ' + OCN : 'signer has no OCN mapping') + ')' : '') + '.', true);
+      updateCount();
+    }).catch(function (e) { setStatus('Flag failed: ' + e.message, false); });
+  }
+
+  function unflag(callids) {
+    if (!confirm('Remove the evidence flag from ' + callids.length + ' call' + (callids.length === 1 ? '' : 's') + '?')) { return; }
+    setStatus('Unflagging ' + callids.length + '…', true);
+    return post('/ocnfraud/unflag-calls', callids).then(function (j) {
+      j.unflagged.forEach(function (c) {
+        var tr = table.querySelector('tr[data-callid="' + CSS.escape(c) + '"]');
+        if (tr) { renderEvidence(tr, null); }
+      });
+      setStatus('Unflagged ' + j.removed + ' call' + (j.removed === 1 ? '' : 's') + '.', true);
+      updateCount();
+    }).catch(function (e) { setStatus('Unflag failed: ' + e.message, false); });
+  }
+
+  // single-row forms: intercept and do it in place instead of a full page post
+  table.addEventListener('submit', function (ev) {
+    var form = ev.target;
+    if (!form.classList.contains('js-flag') && !form.classList.contains('js-unflag')) { return; }
+    ev.preventDefault();
+    var callid = form.querySelector('input[name=callid]').value;
+    if (form.classList.contains('js-flag')) {
+      flag([callid], form.querySelector('input[name=reason]').value.trim());
+    } else {
+      unflag([callid]);
+    }
+  });
+
+  table.addEventListener('change', function (ev) {
+    if (ev.target.classList.contains('row-select')) { updateCount(); }
+  });
+  document.getElementById('select-all').addEventListener('change', function () {
+    var on = this.checked;
+    boxes().forEach(function (b) { b.checked = on; });
+    updateCount();
+  });
+  document.getElementById('bulk-select-unflagged').addEventListener('click', function () {
+    boxes().forEach(function (b) {
+      var tr = rowOf(b);
+      b.checked = b.getAttribute('data-flagged') === '0' &&
+                  tr.querySelector('td.evidence-cell').getAttribute('data-rule67') === '0';
+    });
+    updateCount();
+  });
+  document.getElementById('bulk-clear').addEventListener('click', function () {
+    boxes().forEach(function (b) { b.checked = false; });
+    document.getElementById('select-all').checked = false;
+    updateCount();
+  });
+  document.getElementById('bulk-flag').addEventListener('click', function () {
+    var reason = reasonEl.value.trim();
+    var ids = selected().map(function (b) { return rowOf(b).getAttribute('data-callid'); });
+    if (!ids.length) { setStatus('Select at least one call first.', false); return; }
+    if (!reason) { setStatus('Enter a reason first.', false); reasonEl.focus(); return; }
+    flag(ids, reason);
+  });
+  document.getElementById('bulk-unflag').addEventListener('click', function () {
+    var ids = selected().filter(function (b) { return b.getAttribute('data-flagged') === '1'; })
+                        .map(function (b) { return rowOf(b).getAttribute('data-callid'); });
+    if (!ids.length) { setStatus('None of the selected calls are flagged.', false); return; }
+    unflag(ids);
+  });
+})();
+</script>

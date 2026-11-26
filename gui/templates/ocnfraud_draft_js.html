@@ -1,0 +1,28 @@
+<script>
+  // Copies the rendered draft body (greeting/prose/table/signature) as rich
+  // HTML so pasting into a mail client's HTML compose window (Thunderbird,
+  // Outlook, etc.) keeps the table as an actual table -- mailto: itself has
+  // no way to carry HTML, so this is the paste-based workaround for that.
+  function ocnfraudCopyRichBody(btn) {
+    var container = btn.closest('.ocnfraud-section').querySelector('[id^="ocnfraudDraftBody-"]');
+    if (!container) { return; }
+
+    var range = document.createRange();
+    range.selectNodeContents(container);
+    var selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    var ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (err) {
+      ok = false;
+    }
+    selection.removeAllRanges();
+
+    var original = btn.textContent;
+    btn.textContent = ok ? 'Copied - now paste into your email' : 'Copy failed - select the text below manually';
+    setTimeout(function () { btn.textContent = original; }, 2500);
+  }
+</script>
