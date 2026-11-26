@@ -7,12 +7,15 @@ import ipaddress
 import json
 import re
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta
 from functools import lru_cache
 
 import requests as http_requests
 from flask import Blueprint, abort, jsonify, redirect, render_template, request, session, url_for
 from sqlalchemy.sql import text
+from werkzeug.security import check_password_hash, generate_password_hash
 
 import settings
 from database import DummySession, startSession
@@ -270,7 +273,65 @@ def _resolve_token(db, token):
 
 
 def _pw_hash(password):
-    return hashlib.sha256(password.encode()).hexdigest()
+    """Salted, slow hash (werkzeug PBKDF2-SHA256, 600k rounds by default)."""
+    return generate_password_hash(password)
+
+
+_LEGACY_SHA256 = re.compile(r'[0-9a-f]{64}')
+# Burned on unknown usernames so a miss costs the same as a wrong password.
+_DUMMY_HASH = generate_password_hash(secrets.token_hex(16))
+
+
+def _pw_check(stored, password):
+    """Return (ok, needs_rehash). Accepts legacy unsalted SHA-256 rows so
+    existing users can still log in; those get rehashed on success."""
+    if stored and _LEGACY_SHA256.fullmatch(stored):
+        legacy = hashlib.sha256(password.encode()).hexdigest()
+        return secrets.compare_digest(stored, legacy), True
+    return check_password_hash(stored or _DUMMY_HASH, password), False
+
+
+# ── login throttling ──────────────────────────────────────────────────────────
+# Failed attempts per client IP and per username in a sliding window. The GUI
+# runs as one bjoern process, so process memory is shared by all requests.
+_LOGIN_WINDOW_SECS = 15 * 60
+_LOGIN_MAX_PER_USER = 5
+_LOGIN_MAX_PER_IP = 20
+_login_failures = {}
+_login_lock = threading.Lock()
+
+
+def _login_recent(key, now):
+    hits = [t for t in _login_failures.get(key, ()) if now - t < _LOGIN_WINDOW_SECS]
+    if hits:
+        _login_failures[key] = hits
+    else:
+        _login_failures.pop(key, None)
+    return hits
+
+
+def _login_blocked(ip, username):
+    """Return seconds until the next attempt is allowed, or 0."""
+    now = time.monotonic()
+    with _login_lock:
+        wait = 0
+        for key, limit in ((('ip', ip), _LOGIN_MAX_PER_IP), (('user', username.lower()), _LOGIN_MAX_PER_USER)):
+            hits = _login_recent(key, now)
+            if len(hits) >= limit:
+                wait = max(wait, int(_LOGIN_WINDOW_SECS - (now - hits[0])) + 1)
+        return wait
+
+
+def _login_failed(ip, username):
+    now = time.monotonic()
+    with _login_lock:
+        for key in (('ip', ip), ('user', username.lower())):
+            _login_failures.setdefault(key, []).append(now)
+
+
+def _login_succeeded(username):
+    with _login_lock:
+        _login_failures.pop(('user', username.lower()), None)
 
 
 def _portal_auth():
@@ -306,16 +367,30 @@ def portal_login():
     if not username or not password:
         return jsonify({'success': False, 'error': 'Username and password required'}), 400
 
+    client_ip = request.remote_addr or ''
+    wait = _login_blocked(client_ip, username)
+    if wait:
+        resp = jsonify({'success': False, 'error': 'Too many failed logins, try again later'})
+        resp.headers['Retry-After'] = str(wait)
+        return resp, 429
+
     db = DummySession()
     try:
         db = startSession()
         _ensure_tables(db)
         row = db.execute(text(
-            "SELECT gwgroupid FROM dsip_complaint_users "
-            "WHERE username = :u AND password = :p AND enabled = 1"
-        ), {'u': username, 'p': _pw_hash(password)}).first()
-        if not row:
+            "SELECT id, gwgroupid, password FROM dsip_complaint_users "
+            "WHERE username = :u AND enabled = 1"
+        ), {'u': username}).first()
+        ok, needs_rehash = _pw_check(row.password if row else None, password)
+        if not row or not ok:
+            _login_failed(client_ip, username)
             return jsonify({'success': False, 'error': 'Invalid credentials'}), 401
+        _login_succeeded(username)
+        if needs_rehash:
+            db.execute(text("UPDATE dsip_complaint_users SET password = :p WHERE id = :i"),
+                       {'p': _pw_hash(password), 'i': row.id})
+            db.commit()
         session['complaint_user_gwgroupid'] = row.gwgroupid
         session['complaint_username']       = username
         return jsonify({'success': True})
