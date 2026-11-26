@@ -750,8 +750,12 @@ def lookup():
     gwgroupid  = data.get('gwgroupid')
     caller_ids = []
 
+    # Admins, scoped portal users, or holders of a valid magic-link token
+    # (checked by _resolve_token below) only.
+    authed, restriction = _portal_auth()
+    if not authed and not token:
+        return jsonify({'success': False, 'error': 'Authentication required'}), 401
     # Enforce restriction for portal-user logins
-    _, restriction = _portal_auth()
     if restriction:
         gwgroupid = restriction
 
@@ -804,8 +808,12 @@ def report():
     if not phone or not reason:
         return jsonify({'success': False, 'error': 'phone_number and reason required'}), 400
 
+    # Admins, scoped portal users, or holders of a valid magic-link token
+    # (checked by _resolve_token below) only.
+    authed, restriction = _portal_auth()
+    if not authed and not token:
+        return jsonify({'success': False, 'error': 'Authentication required'}), 401
     # Enforce restriction for portal-user logins
-    _, restriction = _portal_auth()
     if restriction:
         gwgroupid = restriction
 
@@ -826,9 +834,18 @@ def report():
         # Find the most relevant CDR for LRN + carrier
         cdr = None
         if sip_call_id:
-            cdr = db.execute(text(
-                "SELECT lrn, lcr_carrier FROM cdrs WHERE sip_call_id = :cid LIMIT 1"
-            ), {'cid': sip_call_id}).first()
+            sql = "SELECT lrn, lcr_carrier FROM cdrs WHERE sip_call_id = :cid"
+            params = {'cid': sip_call_id}
+            # Scoped callers (portal user or magic link) may only report
+            # their own group's calls, never another tenant's.
+            if restriction or token:
+                sql += " AND src_gwgroupid = :gwg"
+                params['gwg'] = str(gwgroupid)
+                if caller_ids:
+                    sql += " AND src_username IN (" + ", ".join(
+                        f":cid_{i}" for i in range(len(caller_ids))) + ")"
+                    params.update({f'cid_{i}': c for i, c in enumerate(caller_ids)})
+            cdr = db.execute(text(sql + " LIMIT 1"), params).first()
         if not cdr:
             rows = _lookup_cdrs(db, phone, gwgroupid=gwgroupid,
                                 caller_ids=caller_ids or None, hours=72)
