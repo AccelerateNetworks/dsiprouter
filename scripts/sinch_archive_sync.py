@@ -31,7 +31,14 @@ FOLDERS = [
 
 def sftp_connect():
     ssh = paramiko.SSHClient()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    # Pin the server's host key. AutoAddPolicy trusted any key, so anyone on
+    # the path could pose as the server and collect the SFTP password.
+    # Create the pin once:  see SINCH_SFTP_KNOWN_HOSTS in settings.py
+    ssh.load_system_host_keys()
+    known_hosts = getattr(settings, 'SINCH_SFTP_KNOWN_HOSTS', '/etc/dsiprouter/sinch_known_hosts')
+    if os.path.exists(known_hosts):
+        ssh.load_host_keys(known_hosts)
+    ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
     ssh.connect(
         settings.SINCH_SFTP_HOST,
         port=settings.SINCH_SFTP_PORT,
