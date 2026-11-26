@@ -1,0 +1,97 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}OCN Fraud - Signer Calls{% endblock %}
+
+{% block custom_css %}
+{% include 'ocnfraud_bulk_flag_css.html' %}
+{% endblock %}
+
+{% block body %}
+
+  <div class="col-md-12">
+    <p><a href="/ocnfraud">&larr; Back to OCN Fraud</a></p>
+    <h4>Calls signed by {{ ocn_code or x5u }}{% if orig_tn %} from caller <span style="font-family:monospace">{{ orig_tn }}</span>{% endif %}{% if carrier_filter %} from carrier &ldquo;{{ carrier_filter }}&rdquo;{% endif %}</h4>
+    {% if ocn_code %}<p>Resolved OCN: <strong>{{ ocn_code }}</strong>{% if carrier_name %} -- {{ carrier_name }}{% endif %}</p>{% else %}<p>Cert URL (no OCN mapping yet): <code>{{ x5u }}</code></p>{% endif %}
+
+    {% if ocn_code %}
+      {% if is_registered %}
+      <p><span class="label label-success">Already in OCN Registry</span></p>
+      {% else %}
+      <form action="/ocnfraud/registry" method="POST" class="form-inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+        <input type="hidden" name="ocn_code" value="{{ ocn_code }}"/>
+        <input type="hidden" name="carrier_name" value="{{ carrier_name }}"/>
+        <button type="submit" class="btn btn-success btn-sm">Add {{ ocn_code }}{% if carrier_name %} ({{ carrier_name }}){% endif %} to OCN Registry</button>
+      </form>
+      {% endif %}
+    {% else %}
+    <p class="ocnfraud-empty">This signer's cert hasn't been mapped to an OCN yet -- it can't be added to the registry until it is (see Cert URL Mappings on the main page).</p>
+    {% endif %}
+
+    {% if orig_tn %}
+    <p>Scoped to caller ID <strong>{{ orig_tn }}</strong>{% if carrier_filter %} and carrier &ldquo;{{ carrier_filter }}&rdquo;{% endif %} &mdash;
+       <strong>{{ calls|length }}</strong> call{{ '' if calls|length == 1 else 's' }} signed by {{ ocn_code or 'this cert' }}.
+       <a href="/ocnfraud/signer-calls?{% if ocn_code %}ocn_code={{ ocn_code }}{% else %}x5u={{ x5u | urlencode }}{% endif %}">See all of this signer's calls &rarr;</a></p>
+    <p><a href="/ocnfraud/spam">&larr; Back to Caller ID Spam List</a></p>
+    {% elif carrier_filter %}
+    <p>Filtered to callers whose carrier of record matches &ldquo;{{ carrier_filter }}&rdquo; &mdash;
+       <strong>{{ calls|length }}</strong> call{{ '' if calls|length == 1 else 's' }} signed by {{ ocn_code or 'this cert' }}.
+       <a href="/ocnfraud/signer-calls?{% if ocn_code %}ocn_code={{ ocn_code }}{% else %}x5u={{ x5u | urlencode }}{% endif %}">See all of this signer's calls &rarr;</a></p>
+    {% endif %}
+    <p>Showing this signer's <strong>whole capture history</strong>{% if calls|length >= signer_limit %}, capped at the most recent <strong>{{ signer_limit }}</strong> (there are more){% else %} -- <strong>{{ calls|length }}</strong> call{{ '' if calls|length == 1 else 's' }}{% endif %}.</p>
+    <p>Rows tinted green landed on a real inbound route -- Kamailio's actual post-routing destination (Routed To) differs from Rule ID 67's hard-forward target, +12065550199. Untinted rows were forwarded there instead of reaching their originally-dialed destination.</p>
+    <p><strong>LRN / Originating Carrier</strong> is the caller ID's <em>carrier of record</em> -- the carrier the number is allocated or ported to, from an LRN dip (BulkVS). That is a different question from who <em>signed</em> the call ({{ ocn_code or 'this signer' }}): a number hosted at a VoIP carrier can legitimately be presented as caller ID by an unrelated originator, so an <span class="label label-warning">IPES</span> tag on its own is not evidence of spoofing. <span class="label label-danger">Unallocated</span> means the dip succeeded but the number belongs to no carrier in the LERG -- a much stronger signal. Blank means the number hasn't been dipped yet.</p>
+    {% if ocn_code %}
+    <p><strong>Evidence</strong> -- a Rule 67 Fwd call is automatically citable in an escalation draft (it provably
+       never reached a real destination). A Real Route call normally isn't, since that's a weaker, easier-to-dispute
+       claim -- but it can be manually flagged as evidence anyway with a reason (e.g. "Invalid phone number") that
+       supplies the missing justification. See "Generate Draft" on the main OCN Fraud page.</p>
+    {% endif %}
+    {% if ocn_code %}
+    {% include 'ocnfraud_bulk_flag_bar.html' %}
+    {% endif %}
+    <table class="table table-striped table-centered" id="ocnfraud-calls">
+      <thead>
+        <tr>{% if ocn_code %}<th class="ocnfraud-select"><input type="checkbox" id="select-all" title="Select every selectable row"></th>{% endif %}<th>Call Time</th><th>Caller #</th><th>LRN</th><th>Originating Carrier (of caller ID)</th><th>Callee # (attested)</th><th>Routed To</th><th>Attest</th><th>Duration</th><th>Identity Header (JWT)</th>{% if ocn_code %}<th>Evidence</th>{% endif %}</tr>
+      </thead>
+      <tbody>
+        {% for row in calls %}
+        <tr data-callid="{{ row.callid }}" {% if not row.is_rule67 %}style="background-color: rgba(92, 184, 92, 0.15);"{% endif %}>
+          {% if ocn_code %}
+          <td class="ocnfraud-select">{% if not row.is_rule67 or row.flag_reason %}<input type="checkbox" class="row-select" data-flagged="{{ 1 if row.flag_reason else 0 }}">{% endif %}</td>
+          {% endif %}
+          <td>{{ row.call_start_time }}</td>
+          <td>{{ row.orig_tn }}</td>
+          <td>{{ row.lrn or '' }}</td>
+          <td>
+            {% if row.lrn_dip_error %}
+              <span class="label label-default" title="{{ row.lrn_dip_error }}">dip failed</span>
+            {% elif row.lrn_ocn_code %}
+              {{ row.lrn_carrier or '(unnamed)' }}
+              <small>{{ row.lrn_ocn_code }}{% if row.lrn_rate_center %} &middot; {{ row.lrn_rate_center }}, {{ row.lrn_state }}{% endif %}</small>
+              {% if row.lrn_lec_type == 'IPES' %}<span class="label label-warning">IPES</span>{% elif row.lrn_lec_type %}<span class="label label-default">{{ row.lrn_lec_type }}</span>{% endif %}
+            {% elif row.lrn %}
+              <span class="label label-danger">Unallocated</span>
+            {% endif %}
+          </td>
+          <td>{{ row.dest_tn }}</td>
+          <td>{{ row.dst_username }}{% if not row.is_rule67 %} <span class="label label-success">Real Route</span>{% else %} <span class="label label-default">Rule 67 Fwd</span>{% endif %}</td>
+          <td>{{ row.attest }}</td>
+          <td>{{ row.duration }}s</td>
+          {% include 'ocnfraud_jwt_cell.html' %}
+          {% if ocn_code %}
+          {% set return_to = 'signer-calls' %}{% include 'ocnfraud_evidence_cell.html' %}
+          {% endif %}
+        </tr>
+        {% else %}
+        <tr><td colspan="{{ 11 if ocn_code else 9 }}" class="ocnfraud-empty">No calls found for this signer in the last 30 days.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+{% endblock %}
+
+{% block custom_js %}
+{% if ocn_code %}{% set bulk_ocn = ocn_code %}{% include 'ocnfraud_bulk_flag_js.html' %}{% endif %}
+{% endblock %}

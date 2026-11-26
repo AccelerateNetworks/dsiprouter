@@ -79,6 +79,10 @@ CREATE TABLE `cdrs` (
   );
 /*!40101 SET character_set_client = @saved_cs_client */;
 
+-- 2026-10-18: lets kamailio_cdrs() find its recent unprocessed INVITEs without
+-- scanning all of acc (see the comment in its cursor below).
+ALTER TABLE acc ADD INDEX IF NOT EXISTS acc_method_cdr_time (method, cdr_id, time);
+
 --
 -- Dumping routines for database 'kamailio'
 --
@@ -116,7 +120,14 @@ BEGIN
            media_ip
     FROM acc
     WHERE method = 'INVITE'
-      AND cdr_id = '0';
+      AND cdr_id = '0'
+      -- 2026-10-18: only INVITEs from the last 2 days. An INVITE that never
+      -- got a BYE stays cdr_id=0 forever, and every 5-minute run re-checked
+      -- all of them one by one (39,307, none ever matched): runs took ~5-6 s,
+      -- right at Kamailio db_mysql's ~6 s cutoff (timeout_interval 2 s x 3),
+      -- so ~1/3 of runs logged "Lost connection" and were retried, which can
+      -- double-insert a CDR. Nothing older than 2 days ever gains a BYE.
+      AND time >= NOW() - INTERVAL 2 DAY;
   DECLARE CONTINUE HANDLER FOR SQLSTATE '02000' SET done = 1;
   OPEN inv_cursor;
   REPEAT

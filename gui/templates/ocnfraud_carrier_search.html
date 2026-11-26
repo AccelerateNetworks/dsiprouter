@@ -1,0 +1,85 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}OCN Fraud - Carrier Search{% endblock %}
+
+{% block custom_css %}
+{% include 'ocnfraud_bulk_flag_css.html' %}
+{% endblock %}
+
+{% block body %}
+
+  <div class="col-md-12">
+    <p><a href="/ocnfraud">&larr; Back to OCN Fraud</a></p>
+    <h4>Search Calls by Originating Carrier</h4>
+    <p>Finds captured calls where the <strong>calling number's carrier of record</strong> (an LRN dip, not who
+       signed the call) matches the search term -- e.g. "Qwest" matches "QWEST CORPORATION". This spans every
+       signer that has ever presented one of that carrier's numbers as caller ID, which is the point: a legacy
+       ILEC/CLEC's numbers routinely show up signed by several different upstream tandems, and comparing their
+       attestation side by side is what tells apart the expected pattern from an anomaly.</p>
+
+    <form action="/ocnfraud/carrier-search" method="GET" class="form-inline">
+      <input class="form-control" type="text" name="carrier" placeholder="Carrier name, e.g. Qwest" value="{{ carrier }}" style="width: 320px;">
+      <button type="submit" class="btn btn-primary btn-sm">Search</button>
+    </form>
+
+    {% if carrier %}
+    <p style="margin-top: 15px;">
+      {% if calls %}
+        <strong>{{ calls|length }}</strong> call{{ '' if calls|length == 1 else 's' }} matching "{{ carrier }}"{% if calls|length >= search_limit %}, capped at the most recent <strong>{{ search_limit }}</strong> (there are more){% endif %},
+        across the whole capture history.
+      {% else %}
+        No captured calls found for a carrier of record matching "{{ carrier }}".
+      {% endif %}
+    </p>
+
+    {% if calls %}
+    <p>Rows tinted green landed on a real inbound route -- Kamailio's actual post-routing destination (Routed To)
+       differs from Rule ID 67's hard-forward target, +12065550199. Untinted rows were forwarded there instead of
+       reaching their originally-dialed destination.</p>
+    <p><strong>Evidence</strong> -- a Rule 67 Fwd call is automatically citable in its signer's escalation draft. A Real
+       Route call can be flagged as evidence with a reason (e.g. "Invalid phone number"); each flag is filed under the
+       OCN that signed that call, so one bulk action here can cover several signers. Calls whose signing cert has no
+       OCN mapping can't be flagged.</p>
+    {% include 'ocnfraud_bulk_flag_bar.html' %}
+    <table class="table table-striped table-centered" id="ocnfraud-calls">
+      <thead>
+        <tr>
+          <th class="ocnfraud-select"><input type="checkbox" id="select-all" title="Select every selectable row"></th>
+          <th>Call Time</th><th>Caller #</th><th>Carrier of Record</th><th>Signed By</th><th>Attest</th>
+          <th>Callee # (attested)</th><th>Routed To</th><th>Duration</th><th>Identity Header (JWT)</th><th>Evidence</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in calls %}
+        <tr data-callid="{{ row.callid }}" {% if not row.is_rule67 %}style="background-color: rgba(92, 184, 92, 0.15);"{% endif %}>
+          <td class="ocnfraud-select">{% if row.ocn_code and (not row.is_rule67 or row.flag_reason) %}<input type="checkbox" class="row-select" data-flagged="{{ 1 if row.flag_reason else 0 }}">{% endif %}</td>
+          <td>{{ row.call_start_time }}</td>
+          <td><a href="/ocnfraud/signer-calls?{% if row.ocn_code %}ocn_code={{ row.ocn_code }}{% else %}x5u={{ row.x5u | urlencode }}{% endif %}&orig_tn={{ row.orig_tn }}">{{ row.orig_tn }}</a></td>
+          <td>
+            {{ row.lrn_carrier or '(unnamed)' }}
+            <small>{% if row.lrn_rate_center %}{{ row.lrn_rate_center }}, {{ row.lrn_state }}{% endif %}</small>
+            {% if row.lrn_lec_type == 'IPES' %}<span class="label label-warning">IPES</span>{% elif row.lrn_lec_type %}<span class="label label-default">{{ row.lrn_lec_type }}</span>{% endif %}
+          </td>
+          <td>
+            <a href="/ocnfraud/signer-calls?{% if row.ocn_code %}ocn_code={{ row.ocn_code }}{% else %}x5u={{ row.x5u | urlencode }}{% endif %}&carrier={{ carrier | urlencode }}">{{ row.ocn_code or row.x5u }}</a>
+            {% if row.signer_carrier_name %}<br><small>{{ row.signer_carrier_name }}</small>{% endif %}
+          </td>
+          <td><strong>{{ row.attest or '(none)' }}</strong></td>
+          <td>{{ row.dest_tn }}</td>
+          <td>{{ row.dst_username }}{% if not row.is_rule67 %} <span class="label label-success">Real Route</span>{% else %} <span class="label label-default">Rule 67 Fwd</span>{% endif %}</td>
+          <td>{{ row.duration }}s</td>
+          {% include 'ocnfraud_jwt_cell.html' %}
+          {% set return_to = 'carrier-search' %}{% set carrier_filter = carrier %}{% set orig_tn = '' %}{% include 'ocnfraud_evidence_cell.html' %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% endif %}
+  </div>
+
+{% endblock %}
+
+{% block custom_js %}
+{% if calls %}{% set bulk_ocn = none %}{% include 'ocnfraud_bulk_flag_js.html' %}{% endif %}
+{% endblock %}
