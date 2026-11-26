@@ -43,4 +43,5 @@ Contains the Unittest number and a description of what the tests validates
 |19|dSIPRouter API|
 |20|DNSmasq is started|
 |21|DNS Resolver Test|
+|22|SET_DST_MEDIA / STIR-SHAKEN pvar regression check (static config check, no deployment required)|
 **More to come

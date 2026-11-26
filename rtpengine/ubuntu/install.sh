@@ -121,6 +121,14 @@ function install {
         return 1
     fi
 
+    # ffmpeg build used by RTPEngine's AMR-WB codec support (libopencore-amrwb/libvo-amrwbenc)
+    # is excluded from the standard libavcodec package on Ubuntu; pull in the codec-rich build
+    apt-get install -y libavcodec-extra
+    if (( $? != 0 )); then
+        printerr "Problem installing libavcodec-extra for RTPEngine"
+        return 1
+    fi
+
     # try installing kernel dev headers in the following order:
     # 1: headers from security.ubuntu.com
     # 2: headers from archive.ubuntu.com
