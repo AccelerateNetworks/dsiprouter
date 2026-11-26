@@ -1,0 +1,96 @@
+{#- Draft preview card (and draft_error), shared by /ocnfraud and /ocnfraud/draft. -#}
+    {% if draft %}
+    <div class="ocnfraud-section">
+      <h4>✉️ Draft {{ 'caller ID mismatch' if draft.kind == 'mismatch' else 'unsolicited calls' }} escalation email for {{ draft.ocn_code }} ({{ draft.carrier_name }})</h4>
+
+      {% set mailto_href = "mailto:" ~ (draft.to or "") ~ "?cc=" ~ (draft.cc|urlencode) ~ "&subject=" ~ (draft.subject|urlencode) ~ "&body=" ~ (draft.mailto_body|urlencode) %}
+      {% if not draft.to %}
+      <div class="ocnfraud-draft-warning">No contact email on file for {{ draft.ocn_code }} -- fill in "To" yourself once opened, or use "Look Up RMD" / "Add / Update OCN" below first.</div>
+      {% endif %}
+
+      <p><strong>mailto: links can't carry a formatted table</strong> -- that's a limit of the mailto: scheme itself (plain
+         text only), not this page, and no amount of reformatting fixes it: a mail client composing in HTML mode (Thunderbird's
+         default) collapses spacing and uses a proportional font, so a plain-text grid that lines up perfectly on this page
+         will look different once it lands in the message. So: click <strong>"Open in Mail Client"</strong> first to fill in
+         To/Cc/Subject and the message text (it leaves a placeholder where the table goes), then click
+         <strong>"Copy Formatted Email"</strong> and paste (Ctrl+V) over that placeholder line to drop in the real table.</p>
+      <p>
+        <a class="btn btn-primary" href="{{ mailto_href }}">Open in Mail Client</a>
+        <button type="button" class="btn btn-default" onclick="ocnfraudCopyRichBody(this)">Copy Formatted Email</button>
+      </p>
+
+      <div class="ocnfraud-draft-card">
+        <table class="ocnfraud-draft-meta">
+          <tr><td>To</td><td>{{ draft.to or '(unknown -- look up via FCC RMD)' }}</td></tr>
+          <tr><td>Cc</td><td>{{ draft.cc }}</td></tr>
+          <tr><td>Subject</td><td>{{ draft.subject }}</td></tr>
+        </table>
+
+        <div class="ocnfraud-draft-body" id="ocnfraudDraftBody-{{ draft.ocn_code }}">
+          <p>Hello {{ draft.contact_first_name }},</p>
+          {% if draft.kind == 'mismatch' %}
+          <p>We have identified calls attested by {{ draft.carrier_name }} ({{ draft.ocn_code }}) where the calling number
+             cryptographically signed in the STIR/SHAKEN Identity header does not match the calling number actually
+             delivered to the called party. For legitimately attested traffic these must always agree -- attestation
+             exists specifically to vouch that the signed number is the real, authorized caller. A mismatch here means
+             either the Identity header was reused from a different call, the caller ID was altered after signing
+             without re-signing, or the attestation itself does not describe the traffic it was attached to.</p>
+          <p>Please advise:</p>
+          <ul>
+            <li>Why the attested and delivered calling numbers differ for the calls below</li>
+            <li>Contact information for the originator (name, email address, phone number, mailing address)</li>
+            <li>If this traffic was not sent by your direct customer, please advise these same details for the originating carrier</li>
+          </ul>
+          {% else %}
+          <p>We have identified the following unsolicited calls that were attested by {{ draft.carrier_name }} ({{ draft.ocn_code }}).</p>
+          <p>Please advise:</p>
+          <ul>
+            <li>Contact information for the originator (name, email address, phone number, mailing address)</li>
+            <li>If this traffic was not sent by your direct customer, please advise these same details for the originating carrier</li>
+          </ul>
+          {% endif %}
+          <p>If we do not hear back from you, we will have to mitigate this traffic and we will refer this matter upstream.</p>
+
+          <div class="table-responsive">
+            <table class="ocnfraud-evidence-table" style="border-collapse: collapse; width: 100%;">
+              <thead>
+                <tr>
+                  {% for label, key in draft.columns %}
+                  <th style="border: 1px solid #999; padding: 6px 8px; background: #f0f0f0; text-align: left;">{{ label }}</th>
+                  {% endfor %}
+                </tr>
+              </thead>
+              <tbody>
+                {% for row in draft.evidence_rows %}
+                <tr>
+                  {% for label, key in draft.columns %}
+                  <td class="{{ 'ocnfraud-jwt' if key == 'jwt' }}" style="border: 1px solid #999; padding: 6px 8px;">{{ row[key] }}</td>
+                  {% endfor %}
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+
+          <p>Sincerely,<br>Accelerate Networks Trust &amp; Safety<br>206-555-0105 (call/text)</p>
+        </div>
+      </div>
+
+      <details>
+        <summary>Plain-text version (copy/paste if neither button above works)</summary>
+        <div class="ocnfraud-draft-plaintext">To: {{ draft.to or '(unknown -- look up via FCC RMD)' }}
+Cc: {{ draft.cc }}
+Subject: {{ draft.subject }}
+
+{{ draft.text_body }}</div>
+      </details>
+
+      <p>Nothing was sent automatically. Once you actually send it, click "Open Escalation" below for {{ draft.ocn_code }} to start the 8-day clock.</p>
+    </div>
+    {% endif %}
+
+    {% if draft_error %}
+    <div class="ocnfraud-section">
+      <p style="color: #a94442;">{{ draft_error }}</p>
+    </div>
+    {% endif %}

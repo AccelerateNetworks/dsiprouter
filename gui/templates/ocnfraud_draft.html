@@ -1,0 +1,27 @@
+{% extends 'fullwidth_layout.html' %}
+
+{% block title %}OCN Fraud - Draft {{ ocn_code }}{% endblock %}
+
+{% block custom_css %}
+{% include 'ocnfraud_css.html' %}
+{% endblock %}
+
+{% block body %}
+  <div class="col-md-12">
+    <p>
+      <a href="/ocnfraud">&larr; Back to OCN Fraud</a>
+      &nbsp;|&nbsp; <a href="/ocnfraud/signer-calls?ocn_code={{ ocn_code | urlencode }}">View {{ ocn_code }}'s calls</a>
+      &nbsp;|&nbsp;
+      {% if kind == 'mismatch' %}
+      <a href="{{ url_for('displayOcnDraft', ocn_code=ocn_code) }}">Unsolicited-calls draft instead</a>
+      {% else %}
+      <a href="{{ url_for('displayOcnDraft', ocn_code=ocn_code, kind='mismatch') }}">Caller ID mismatch draft instead</a>
+      {% endif %}
+    </p>
+    {% include 'ocnfraud_draft_section.html' %}
+  </div>
+{% endblock %}
+
+{% block custom_js %}
+{% include 'ocnfraud_draft_js.html' %}
+{% endblock %}

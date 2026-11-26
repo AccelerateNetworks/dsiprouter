@@ -1,0 +1,10 @@
+<input type="hidden" id="ocnfraud-csrf" value="{{ csrf_token() }}"/>
+<div class="ocnfraud-bulkbar form-inline" id="ocnfraud-bulkbar">
+  <strong><span id="bulk-count">0</span> selected</strong> &nbsp;
+  <input class="form-control input-sm" type="text" id="bulk-reason" maxlength="255" placeholder="Reason, e.g. Invalid phone number">
+  <button type="button" class="btn btn-warning btn-sm" id="bulk-flag">Flag selected as Evidence</button>
+  <button type="button" class="btn btn-default btn-sm" id="bulk-unflag">Unflag selected</button>
+  <button type="button" class="btn btn-link btn-sm" id="bulk-select-unflagged">Select all unflagged Real Route</button>
+  <button type="button" class="btn btn-link btn-sm" id="bulk-clear">Clear selection</button>
+  <span class="bulk-status" id="bulk-status"></span>
+</div>

@@ -8,11 +8,17 @@
 #   api
 #   cdr
 #   fusionpbx
+#   ocnfraud
 # supported commands:
 #   api         -   cleanleases
 #               -   synclicenses
 #   cdr         -   sendreport <gwgroupid>
 #   fusionpbx   -   sync
+#   ocnfraud    -   ingestanddetect
+#               -   checkdeadlines
+#               -   refreshrmd
+#               -   lrnbackfill
+#               -   didreputation
 #
 
 import sys
@@ -47,6 +53,28 @@ if __name__ == '__main__':
             from modules.fusionpbx.fusionpbx_sync_functions import run_sync
             import settings
             run_sync(settings)
+            sys.exit(0)
+
+    elif mod == 'ocnfraud':
+        if cmd == 'ingestanddetect':
+            from modules.ocnfraud.cron_functions import ingestAndDetect
+            ingestAndDetect()
+            sys.exit(0)
+        elif cmd == 'checkdeadlines':
+            from modules.ocnfraud.cron_functions import checkEscalationDeadlines
+            checkEscalationDeadlines()
+            sys.exit(0)
+        elif cmd == 'refreshrmd':
+            from modules.ocnfraud.cron_functions import refreshRmdCache
+            refreshRmdCache()
+            sys.exit(0)
+        elif cmd == 'lrnbackfill':
+            from modules.ocnfraud.cron_functions import backfillLrn
+            backfillLrn()
+            sys.exit(0)
+        elif cmd == 'didreputation':
+            from modules.ocnfraud.cron_functions import warmDidReputation
+            warmDidReputation()
             sys.exit(0)
 
     sys.exit(1)

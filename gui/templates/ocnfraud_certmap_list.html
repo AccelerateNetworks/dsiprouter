@@ -1,0 +1,23 @@
+{#- Fragment loaded into /ocnfraud's Cert URL Mappings section on first expand (/ocnfraud/certmap/list).
+    Remove buttons carry their x5u in data-x5u; the page has one delegated handler for all of them. -#}
+{% for ocn_code, group in cert_map|groupby('ocn_code') %}
+{% set labels = group | map(attribute='subject_name') | select | list %}
+<details class="ocnfraud-certmap-group">
+  <summary><strong>{{ ocn_code }}</strong>{% if labels %} -- {{ labels[0] }}{% endif %} (<span class="certmap-group-count">{{ group|length }}</span> cert URL{{ 's' if group|length != 1 }})</summary>
+  <table class="table table-striped table-centered">
+    <thead><tr><th>x5u</th><th>Label</th><th>Last Seen</th><th>Actions</th></tr></thead>
+    <tbody>
+      {% for row in group %}
+      <tr>
+        <td style="word-break: break-all;">{{ row.x5u }}</td>
+        <td>{{ row.subject_name or '(unresolved)' }}</td>
+        <td>{{ row.last_seen or 'never' }}</td>
+        <td><button type="button" class="btn btn-danger btn-xs certmap-remove" data-x5u="{{ row.x5u }}">Remove</button></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</details>
+{% else %}
+<p class="ocnfraud-empty">No cert mappings yet.</p>
+{% endfor %}
