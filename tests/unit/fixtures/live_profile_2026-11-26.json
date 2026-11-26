@@ -1,0 +1,57 @@
+{
+  "_about": "Aggregate shape of live traffic, 24h ending 2026-11-26 15:15 PST. Counts and format classes only; no numbers, call-ids or addresses. The test fixtures in synth.py must cover every class listed here.",
+  "lcr": {
+    "invites": 1361,
+    "calltype": {"outbound": 1361},
+    "callid": {"uuid": 1361},
+    "src_user": {"+1NPANXXXXXX": 1277, "1NPANXXXXXX": 83, "NPANXXXXXX": 1},
+    "dst_ouser": {"+1NPANXXXXXX": 1361},
+    "sip_code": {"200": 1242, "487": 81, "404": 26, "480": 5, "500": 4, "603": 2, "606": 1},
+    "lnp": {"queries": 344, "replies_with_lrn": 344, "failures": 0},
+    "amrwb_below_opus": {"opus-first": 711, "opus-only": 0, "skipped-no-rtpmap": 0},
+    "media_ips_per_call": {"1": 1101, "2": 213, "3": 3, "4": 1, "6": 1},
+    "events": {
+      "failover_branch_delete": 168,
+      "decline_603_passthrough": 1,
+      "decline_603_became_500": 1,
+      "short_call_or_early_disconnect": 646,
+      "excessive_reinvite": 5,
+      "ring_then_503_or_408": 5,
+      "one_way_audio": 1,
+      "sip_msg_apply_changes_error_per_lnp_dip": 344,
+      "double_record_route": 99
+    },
+    "decline_603_became_500_per_day_since_2026-11-19": [1, 13, 10, 12, 13, 20, 9, 1]
+  },
+  "sbc": {
+    "invites": 407,
+    "callid": {"token@host": 403, "uuid": 4},
+    "src_user": {"+1NPANXXXXXX": 394, "anonymous": 9, "other": 3, "1NPANXXXXXX": 1},
+    "sip_code": {"200": 378, "487": 26, "480": 2, "404": 1},
+    "shaken_log": {
+      "attest": {"C": 764, "A": 266, "B": 6},
+      "orig_tn": {"1NPANXXXXXX": 993, "intl-11-digit": 24, "intl-12-digit": 18, "intl-13-digit": 1},
+      "dest_tn": {"1NPANXXXXXX": 400},
+      "x5u": {"https": 1036},
+      "ocn_resolved": {"yes": 1036}
+    },
+    "identity_header": {
+      "segments": {"3": 400},
+      "params": {"alg,info,ppt": 400},
+      "base64_padding": {"none": 400},
+      "payload_len_mod_4": {"3": 398, "2": 2},
+      "length_bucket": {"250-499": 2, "500-749": 398}
+    },
+    "events": {
+      "rule67_onvoy_mismatch_reject": 226,
+      "attest_downgrade_reject": 37,
+      "lrn_ocn_block_reject": 29,
+      "lrn_ipes_reject": 24,
+      "tn_spam": 17,
+      "lrn_live_dip": 51,
+      "ai_triage": 582,
+      "tnbestattest_live_update": 87,
+      "ocncap_lines": 628
+    }
+  }
+}
