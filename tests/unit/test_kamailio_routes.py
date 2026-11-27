@@ -35,6 +35,15 @@ def lnp_url_statements():
     return block[start:end]
 
 
+def decline_block():
+    """The real 603 reply code of failure_route[MANAGE_FAILURE], with
+    $dlg_var swapped for $avp so it runs without a dialog."""
+    block = extract_route(LCR, 'MANAGE_FAILURE')
+    start = block.index('# The Reason header (603+')
+    end = block.index('t_reply("$var(decline_code)", "$var(decline_reason)");') + len('t_reply("$var(decline_code)", "$var(decline_reason)");')
+    return block[start:end].replace('$dlg_var(', '$avp(').replace('dlg_var(decline', 'avp(decline')
+
+
 def harness_cfg(port):
     return f'''#!KAMAILIO
 debug=2
@@ -43,6 +52,7 @@ fork=yes
 children=1
 listen=udp:127.0.0.1:{port}
 mpath="{MPATH}"
+loadmodule "kex.so"
 loadmodule "sl.so"
 loadmodule "tm.so"
 loadmodule "pv.so"
@@ -70,16 +80,18 @@ request_route {{
 {lnp_url_statements()}
 		append_to_reply("X-Url: $var(lnp_url)\\r\\n");
 		break;
-	case "nullcode":
-		# mechanism behind live "603 becomes 500": reply code from an unset PV
+	case "stringcode":
+		# how MANAGE_REPLY stores the carrier's code: a string via pv_printf
+		pv_printf("$avp(decline_rs)", "$hdr(X-RS)");
 		sl_send_reply("$avp(decline_rs)", "Decline");
 		exit;
-	case "guardedcode":
-		if ($avp(decline_rs) =~ "^[0-9]{{3}}$") {{
-			sl_send_reply("$avp(decline_rs)", "Decline");
-		}} else {{
-			sl_send_reply("603", "Decline");
-		}}
+	case "decline":
+		# MANAGE_REPLY's capture, then the real MANAGE_FAILURE 603 block
+		if (is_present_hf("X-RS")) {{ pv_printf("$avp(decline_rs)", "$hdr(X-RS)"); }}
+		if (is_present_hf("X-RR")) {{ pv_printf("$avp(decline_rr)", "$hdr(X-RR)"); }}
+		if (is_present_hf("X-Reason")) {{ pv_printf("$avp(decline_reason_hdr)", "$hdr(X-Reason)"); }}
+		t_newtran();
+{decline_block()}
 		exit;
 	}}
 	sl_send_reply("200", "OK");
@@ -237,14 +249,34 @@ class KamailioRoutes(unittest.TestCase):
                 self.assertEqual(url.count('='), 4, url)
 
     # ------------------------------------------------------------ decline path
-    def test_null_reply_code_becomes_500(self):
-        """Reproduces the live bug: a reply code taken from an unset PV
-        ("Could not convert PV to int") goes out as 500, not 603."""
-        r = self.send('INVITE', {'X-Test': 'nullcode'})
+    def test_string_reply_code_becomes_500(self):
+        """Kamailio 5.8 behaviour behind the live bug: a reply code held as a
+        string ("603") is not converted, so the reply goes out as 500."""
+        r = self.send('INVITE', {'X-Test': 'stringcode', 'X-RS': '603'})
         self.assertTrue(r.startswith('SIP/2.0 500 '), r.split('\r\n')[0])
 
-    def test_guarded_reply_code_keeps_603(self):
-        self.assertTrue(self.send('INVITE', {'X-Test': 'guardedcode'}).startswith('SIP/2.0 603'))
+    def test_live_declines_relayed_as_603(self):
+        # Shapes seen on lcr 2026-11-18..26: plain Decline (no Reason),
+        # Decline with a Q.850 Reason, and 603+ "Network Blocked" whose
+        # Reason carries a location and a redress URL.
+        cases = {
+            'decline': ({'X-RS': '603', 'X-RR': 'Decline'}, '603 Decline', None),
+            'decline-q850': ({'X-RS': '603', 'X-RR': 'Decline',
+                              'X-Reason': 'Q.850;cause=21;text="Call rejected"'},
+                             '603 Decline', 'Q.850;cause=21;text="Call rejected"'),
+            '603plus': ({'X-RS': '603', 'X-RR': 'Network Blocked',
+                         'X-Reason': 'SIP;cause=603;text="Network Blocked";location=TN;'
+                                     'url="https://redress.example.net/case?id=0100"'},
+                        '603 Network Blocked',
+                        'SIP;cause=603;text="Network Blocked";location=TN;'
+                        'url="https://redress.example.net/case?id=0100"'),
+            'code-not-captured': ({}, '603 Decline', None),
+        }
+        for name, (hdrs, status, reason) in cases.items():
+            r = self.send('INVITE', {'X-Test': 'decline', **hdrs})
+            with self.subTest(name):
+                self.assertEqual(r.split('\r\n')[0], 'SIP/2.0 ' + status)
+                self.assertEqual(self.header(r, 'Reason'), reason)
 
 
 if __name__ == '__main__':

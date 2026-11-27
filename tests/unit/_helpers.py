@@ -78,9 +78,10 @@ def preprocess_roles(text, role):
 
 
 def extract_route(text, name):
-    """Return the full `route[NAME] { ... }` block (brace-balanced, ignoring
-    braces inside strings and comments)."""
-    m = re.search(r'^route\[' + re.escape(name) + r'\]\s*\{', text, re.M)
+    """Return the full `route[NAME] { ... }` block, or failure_route/
+    onreply_route/branch_route[NAME] (brace-balanced, ignoring braces inside
+    strings and comments)."""
+    m = re.search(r'^(?:[a-z]+_)?route\[' + re.escape(name) + r'\]\s*\{', text, re.M)
     if not m:
         raise LookupError(name)
     i, depth, in_str = m.end() - 1, 0, False
