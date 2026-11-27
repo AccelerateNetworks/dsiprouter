@@ -56,17 +56,26 @@ class RoleStructure(unittest.TestCase):
 
 
 class DeclinePath(unittest.TestCase):
-    """Live: 603 Declines from carriers turn into 500 for the caller,
-    ~10-20 calls/day since 2026-11-19 ("Could not convert PV to int" in
-    MANAGE_FAILURE), because t_reply() gets $dlg_var(decline_rs) when it is
-    unset or not numeric."""
+    """Live until this fix: every carrier 603 reached the caller as 500
+    (1-20/day since 2026-11-19). MANAGE_REPLY stores the code with
+    pv_printf (a string) and Kamailio 5.8's t_reply() only takes an integer
+    PV ("Could not convert PV to int")."""
 
-    @unittest.expectedFailure
-    def test_603_reply_code_guarded(self):
-        block = extract_route(preprocess_roles(CFG, 'LCR'), 'MANAGE_FAILURE')
-        i = block.index('t_reply("$dlg_var(decline_rs)"')
-        guard = block[max(0, i - 600):i]
-        self.assertRegex(guard, r'\$dlg_var\(decline_rs\)\s*=~\s*"\^\[0-9\]\{3\}\$"')
+    def block(self):
+        b = extract_route(preprocess_roles(CFG, 'LCR'), 'MANAGE_FAILURE')
+        return b[b.index('if (t_check_status("603"))'):]
+
+    def test_603_reply_code_is_integer(self):
+        b = self.block()
+        self.assertIn('$(dlg_var(decline_rs){s.int})', b)
+        self.assertIn('t_reply("$var(decline_code)", "$var(decline_reason)")', b)
+
+    def test_reason_header_goes_on_the_reply(self):
+        self.assertIn('append_to_reply("Reason: $dlg_var(decline_reason_hdr)', self.block())
+
+    def test_no_reply_takes_its_code_from_a_raw_pv(self):
+        raw = re.findall(r'(?:t_reply|sl_send_reply|send_reply|sl_reply)\("\$(?!var\()[^"]*"', CFG)
+        self.assertEqual(raw, [])
 
 
 class NoRealNumbers(unittest.TestCase):
