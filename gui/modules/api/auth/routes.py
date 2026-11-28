@@ -4,7 +4,7 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-import datetime, uuid
+import datetime, hmac, uuid
 from functools import wraps
 from flask import Blueprint, jsonify, session
 from util.security import AES_CTR
@@ -63,11 +63,11 @@ def login():
         existing_user = db.query(dSIPUser).filter(dSIPUser.username == (request_data['username'])).first()
 
         if existing_user:
-            print("Saved Password: ", existing_user.password)
-            print("Decrypted: ", AES_CTR.decrypt(existing_user.password))
-            print("Provided: ", request_data['password'])
-
-            if str(request_data['password']) == AES_CTR.decrypt(existing_user.password):
+            # Never log the stored, decrypted or provided password: stdout goes
+            # to the dsiprouter journal. Compare in constant time.
+            provided = str(request_data['password']).encode('utf-8')
+            stored = str(AES_CTR.decrypt(existing_user.password)).encode('utf-8')
+            if hmac.compare_digest(provided, stored):
                 if (not existing_user.token) or (datetime.datetime.now() > existing_user.token_expiration):
                     existing_user.token = uuid.uuid4()
                     existing_user.token_expiration = datetime.datetime.now() + datetime.timedelta(days=1)
