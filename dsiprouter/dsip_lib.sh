@@ -1238,8 +1238,14 @@ function grantKamDBRoutinePrivs() {
     GRANTS=$(withRootDBConn mysql -sN \
         -e "SELECT CONCAT('GRANT SELECT ON mysql.proc TO ', QUOTE(user), '@', QUOTE(host), ';') FROM mysql.user WHERE user='${KAM_DB_USER}';" \
         </dev/null 2>/dev/null) &&
-    [[ -n "$GRANTS" ]] &&
-    withRootDBConn mysql -e "$GRANTS" </dev/null 2>/dev/null
+    [[ -n "$GRANTS" ]] || return 1
+    # the rows come back from whatever server ROOT_DB_HOST/PORT (from a
+    # dsiprouter-owned file) point at: run them only if each is exactly the
+    # expected GRANT, and in sandbox mode so client commands (\!) can't run
+    while IFS= read -r LINE; do
+        [[ "$LINE" =~ ^GRANT\ SELECT\ ON\ mysql\.proc\ TO\ \'[A-Za-z0-9_.-]+\'@\'[A-Za-z0-9_.:%-]+\'\;$ ]] || return 1
+    done <<<"$GRANTS"
+    withRootDBConn mysql --sandbox -e "$GRANTS" </dev/null 2>/dev/null
     return $?
 }
 export -f grantKamDBRoutinePrivs

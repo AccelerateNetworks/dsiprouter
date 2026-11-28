@@ -62,6 +62,11 @@ class NoRoot(unittest.TestCase):
         lib = open(os.path.join(REPO, 'dsiprouter', 'dsip_lib.sh')).read()
         self.assertNotIn("PK_FILE=$(getConfigAttrib 'DSIP_PRIV_KEY'", lib)
         self.assertIn('[[ "$KAM_DB_USER" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1', lib)
+        # rows returned by the DB server are checked before root's client runs them
+        grant = lib[lib.index('function grantKamDBRoutinePrivs'):]
+        grant = grant[:grant.index('export -f grantKamDBRoutinePrivs')]
+        self.assertIn('mysql --sandbox -e "$GRANTS"', grant)
+        self.assertIn('^GRANT\\ SELECT\\ ON\\ mysql\\.proc', grant)
 
 
 if __name__ == '__main__':
