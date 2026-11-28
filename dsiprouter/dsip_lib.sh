@@ -258,7 +258,8 @@ function encryptConfigAttrib() {
     local VALUE="$2"
     local CONFIG_FILE="$3"
     local CT_CREDS
-    local PK_FILE=$(getConfigAttrib 'DSIP_PRIV_KEY' "$CONFIG_FILE")
+    # fixed path, not read from the (dsiprouter-owned) config: see decryptConfigAttrib
+    local PK_FILE="${DSIP_PRIV_KEY:-${DSIP_SYSTEM_CONFIG_DIR:-/etc/dsiprouter}/privkey}"
 
     # openssl version - depends on openssl, xxd, and sed
     CT_CREDS=$(encryptCreds -kf "$PK_FILE" "$VALUE")
@@ -354,7 +355,9 @@ function decryptConfigAttrib() {
     local NAME="$1"
     local CONFIG_FILE="$2"
     # this is the file not the raw key
-    local PK_FILE=$(getConfigAttrib 'DSIP_PRIV_KEY' "$CONFIG_FILE")
+    # the path is fixed: taken from the config, a root caller would hex-dump the
+    # start of any file named there onto the openssl command line
+    local PK_FILE="${DSIP_PRIV_KEY:-${DSIP_SYSTEM_CONFIG_DIR:-/etc/dsiprouter}/privkey}"
     local NONCE NONCE_OFFSET
 
     local VALUE=$(grep -oP '^(?!#)(?:'${NAME}')[ \t]*=[ \t]*\K(?:\w+\(.*\)[ \t\v]*$|[\w\d\.]+[ \t]*$|\{.*\}|\[.*\][ \t]*$|\(.*\)[ \t]*$|b?""".*"""[ \t]*$|'"b?'''.*'''"'[ \v]*$|b?".*"[ \t]*$|'"b?'.*'"')' ${CONFIG_FILE})
@@ -1230,6 +1233,8 @@ export -f dumpDB
 function grantKamDBRoutinePrivs() {
     local GRANTS
 
+    # read from a file the dsiprouter user owns, used in SQL run as DB root
+    [[ "$KAM_DB_USER" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
     GRANTS=$(withRootDBConn mysql -sN \
         -e "SELECT CONCAT('GRANT SELECT ON mysql.proc TO ', QUOTE(user), '@', QUOTE(host), ';') FROM mysql.user WHERE user='${KAM_DB_USER}';" \
         </dev/null 2>/dev/null) &&

@@ -15,7 +15,8 @@ from util.security import AES_CTR
 
 # same options and clean up as dumpDB() in dsip_lib.sh
 DUMP_OPTS = ('--single-transaction', '--opt', '--routines', '--triggers', '--hex-blob')
-DEFINER_REGEX = re.compile(rb'''DEFINER=[`"'][a-zA-Z0-9_%]*[`"']@[`"'][a-zA-Z0-9_%]*[`"']''')
+# any quoted user@host (hosts like 127.0.0.1, ::1, db-1.example.net)
+DEFINER_REGEX = re.compile(rb'''DEFINER=[`"'][^`"'\s]*[`"']@[`"'][^`"'\s]*[`"']''')
 # client commands that run a program or open a file: \\! \\. \\P \\T \\e and their long forms
 BACKSLASHES_REGEX = re.compile(rb'\\+')
 CLIENT_ESCAPE_CHARS = (b'!', b'.', b'P', b'T', b'e')
@@ -166,7 +167,8 @@ def restoreKamDB(dump_path):
     with clientConfig() as config_path, open(dump_path, 'rb') as dump_file:
         try:
             proc = subprocess.run(
-                [client, '--defaults-extra-file={}'.format(config_path), *restore_opts],
+                # the database is named: a dump made without --databases has no USE
+                [client, '--defaults-extra-file={}'.format(config_path), *restore_opts, settings.KAM_DB_NAME],
                 stdin=dump_file,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,

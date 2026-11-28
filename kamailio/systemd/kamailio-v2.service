@@ -23,7 +23,9 @@ Restart=on-failure
 RuntimeDirectory=kamailio
 RuntimeDirectoryMode=0770
 # necessary for chown of control files e.g. for jsonrpcs and ctl modules
-AmbientCapabilities=CAP_CHOWN
+# no AmbientCapabilities=CAP_CHOWN: kamailio.cfg is writable by the dsiprouter
+# user, and anything the config starts (exec module) would inherit the
+# capability and could take over root-owned files
 
 [Install]
 WantedBy=multi-user.target

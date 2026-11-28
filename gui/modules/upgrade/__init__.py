@@ -44,8 +44,13 @@ class UpdateUtils():
         params = {
             "per_page": 100
         }
-        r = requests.get(loadUpgradeSettings()['GIT_RELEASE_URL'], params=params, headers=headers)
-        return r.json()
+        # timeout: the GUI is one bjoern process, a hung request blocks it
+        r = requests.get(loadUpgradeSettings()['GIT_RELEASE_URL'], params=params, headers=headers, timeout=15)
+        if not r.ok:
+            return []
+        data = r.json()
+        # an error ({"message": "Not Found"}, rate limits) is an object, not a list
+        return data if isinstance(data, list) else []
 
     @staticmethod
     def get_latest_version():
@@ -54,8 +59,13 @@ class UpdateUtils():
             'ver_num': 0
         }
         for rel in UpdateUtils.get_repo_version_list():
+            if not isinstance(rel, dict) or not isinstance(rel.get('tag_name'), str):
+                continue
             tag_name = rel['tag_name']
-            ver_num = float(re.sub(r'^v([0-9]+\.[0-9]+).*?$', r'\1', tag_name, flags=re.MULTILINE))
+            try:
+                ver_num = float(re.sub(r'^v([0-9]+\.[0-9]+).*?$', r'\1', tag_name, flags=re.MULTILINE))
+            except ValueError:
+                continue
             if ver_num > latest['ver_num']:
                 latest = {
                     'tag_name': tag_name,

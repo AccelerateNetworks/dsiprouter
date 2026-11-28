@@ -7,7 +7,7 @@ if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
 # all of our standard and project file imports
-import os, json, urllib.parse, glob, datetime, csv, logging, signal, bjoern, secrets, subprocess, time, requests, socket
+import os, json, urllib.parse, glob, datetime, csv, logging, signal, bjoern, secrets, time, socket
 import importlib.util
 import hashlib
 import threading

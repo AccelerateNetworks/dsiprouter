@@ -4,7 +4,7 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-import os, time, random, subprocess, requests, csv, base64, codecs, re, socket, json, tempfile
+import os, time, random, requests, csv, base64, codecs, re, socket, json, tempfile
 from contextlib import closing
 from datetime import datetime
 from flask import Blueprint, jsonify, request, send_file, g, session
@@ -18,7 +18,6 @@ from database import startSession, DummySession, Address, dSIPNotification, dSIP
 from shared import sessionHasRole, ADMIN_ROLES
 from shared import allowed_file, dictToStrFields, isCertValid, rowToDict, debugEndpoint, StatusCodes, \
     strFieldsToDict, getRequestData, IO
-from util.pyasync import daemonize
 from util.sysrequests import fileRequest, isRequestOngoing
 from util.kamdb_backup import dumpKamDB, restoreKamDB
 from util.ipc import STATE_SHMEM_NAME, getSharedMemoryDict
@@ -108,6 +107,10 @@ def handleReloadDsiprouter():
             )
         # try the reload
         elif request.method == 'POST':
+            # the flag is cleared when the GUI restarts; if the restart handler
+            # is no longer running and we are still here, the restart failed
+            if getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing'] and not isRequestOngoing('restart'):
+                getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing'] = False
             if getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing']:
                 return createApiResponse(
                     msg='dSIPRouter reload in progress',

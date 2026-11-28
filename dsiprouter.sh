@@ -204,6 +204,12 @@ function preProcessNetworkMode() {
     # network settings determined by mode
     NETWORK_MODE=${NETWORK_MODE:-$(getConfigAttrib 'NETWORK_MODE' ${DSIP_CONFIG_FILE})}
     NETWORK_MODE=${NETWORK_MODE:-0}
+    # the value comes from a file the dsiprouter user owns and is used in
+    # arithmetic as root, where $(...) in it would run: digits 0-2 only
+    if [[ ! "$NETWORK_MODE" =~ ^[012]$ ]]; then
+        printerr "NETWORK_MODE must be 0, 1 or 2"
+        exit 1
+    fi
 
     if [[ "$ARG" == "install" && ! -f "$DSIP_INIT_FILE" ]]; then
         # special use case
@@ -646,6 +652,7 @@ function generateDsiprouterConfig() {
 
 function updateDsiprouterConfig() {
     local NETWORK_MODE=${NETWORK_MODE:-$(getConfigAttrib 'NETWORK_MODE' ${DSIP_CONFIG_FILE})}
+    [[ "$NETWORK_MODE" =~ ^[012]$ ]] || NETWORK_MODE=0
     local LOAD_SETTINGS_FROM=${LOAD_SETTINGS_FROM:-$(getConfigAttrib 'LOAD_SETTINGS_FROM' ${DSIP_CONFIG_FILE})}
 
     # the following variables are always updated
@@ -800,11 +807,11 @@ function updateDsiprouterConfig() {
 
 # TODO: these variables should be ephemeral, set as environment variables when running the service, no need to store them
 function updateDsiprouterConfigRuntimeSettings() {
-    if (( ${DEBUG} == 1 )); then
-        setConfigAttrib 'DEBUG' 'True' ${DSIP_CONFIG_FILE}
-    else
-        setConfigAttrib 'DEBUG' 'False' ${DSIP_CONFIG_FILE}
-    fi
+    local VALUE='False'
+    (( ${DEBUG} == 1 )) && VALUE='True'
+    # as the config owner: root running sed -i in the dsiprouter user's
+    # directory would follow a settings.py symlink to any root-readable file
+    withConfigOwner bash -c 'setConfigAttrib DEBUG "$1" "$2"' _ "$VALUE" "${DSIP_CONFIG_FILE}"
 }
 
 function updateDsiprouterStartup {
@@ -829,7 +836,8 @@ function renewSSLCert() {
     DEFAULT_CERT_UPLOADED=$(
         withKamDB mysql -sN -e "select count(*) from dsip_certificates where domain='default'" 2>/dev/null
     )
-    if (( ${DEFAULT_CERT_UPLOADED:-0} == 1 )); then
+    # compared as a string: the value comes from the DB, and (( )) would run $(...) in it
+    if [[ "${DEFAULT_CERT_UPLOADED}" == "1" ]]; then
         printwarn "Current X509 certificate for dSIPRouter can not be automatically renewed"
         return 1
     fi
@@ -1855,7 +1863,10 @@ function installDsiprouterCli() {
     printdbg "Installing dSIPRouter CLI"
 
     # add dsiprouter CLI command to the path
-    install -o root -g root -m 755 ${DSIP_PROJECT_DIR}/dsiprouter.sh /usr/bin/dsiprouter
+    # a symlink, not a copy: DSIP_PROJECT_DIR is found with readlink -f "$0", and
+    # the request handlers and service hooks run /usr/bin/dsiprouter without it
+    # (the project dir is root-owned, so the link target is too)
+    ln -sfn ${DSIP_PROJECT_DIR}/dsiprouter.sh /usr/bin/dsiprouter
 
     printdbg "Installing 'dsiprouter' tab completion"
     if cmdExists 'apt-get'; then
@@ -2139,17 +2150,18 @@ function handleRequest() {
                 printerr 'failed locking the request handlers'
                 return 1
             }
-            rm -f "${DSIP_UPGRADE_LOG}.exitcode"
             # the release is the only value taken from the request
             # the upgrade checks it against the supported releases of the repo set in the upgrade settings
             if ! [[ "$REQUEST" =~ $RELEASE_REGEX ]]; then
                 printerr 'invalid release in the upgrade request'
                 return 1
             fi
+            rm -f "${DSIP_UPGRADE_LOG}.exitcode"
             # the log and the result are written where only root can create files
             # the log shows the credentials reset by the upgrade, of the service users only the dsiprouter user can read it
             mkdir -p "$(dirname "$DSIP_UPGRADE_LOG")" &&
-            install -o dsiprouter -g root -m 600 /dev/null "$DSIP_UPGRADE_LOG" || {
+            # owned by root so the dsiprouter user can read but not rewrite it
+            install -o root -g dsiprouter -m 640 /dev/null "$DSIP_UPGRADE_LOG" || {
                 printerr 'failed creating the upgrade log'
                 return 1
             }
@@ -4071,11 +4083,19 @@ function updatePermissions() {
         # the backups are restored by root (system files, package sources, the state before an upgrade)
         # only root can add to or change them, the dsiprouter user has its own directory for the backups made in the GUI
         secureBackupsDir "$BACKUPS_DIR" || printerr "Could not secure the backups directory: ${BACKUPS_DIR}"
-        if [[ -L "$DSIP_GUI_BACKUPS_DIR" || ! -d "$DSIP_GUI_BACKUPS_DIR" ]]; then
-            rm -f "$DSIP_GUI_BACKUPS_DIR"
-        fi
-        install -d -o dsiprouter -g dsiprouter -m 700 "$DSIP_GUI_BACKUPS_DIR"
-        chown -R dsiprouter:dsiprouter "$DSIP_GUI_BACKUPS_DIR"
+        # created and fixed up as the dsiprouter user: its parent can be
+        # writable by that user, so root could be raced into following a link
+        local GUI_BACKUPS_PARENT="$(dirname "$DSIP_GUI_BACKUPS_DIR")"
+        [[ -d "$GUI_BACKUPS_PARENT" ]] || install -d -o root -g root -m 755 "$GUI_BACKUPS_PARENT"
+        if [[ -n "$(find -H "$GUI_BACKUPS_PARENT" -maxdepth 0 -type d -user root ! -perm /022 -print)" ]]; then
+            # only root can change the parent: no race, root can fix the directory up
+            [[ -L "$DSIP_GUI_BACKUPS_DIR" || ( -e "$DSIP_GUI_BACKUPS_DIR" && ! -d "$DSIP_GUI_BACKUPS_DIR" ) ]] &&
+                rm -f "$DSIP_GUI_BACKUPS_DIR"
+            install -d -o dsiprouter -g dsiprouter -m 700 "$DSIP_GUI_BACKUPS_DIR"
+        else
+            runuser -u dsiprouter -- mkdir -p -m 700 "$DSIP_GUI_BACKUPS_DIR" &&
+            runuser -u dsiprouter -- chmod 700 "$DSIP_GUI_BACKUPS_DIR"
+        fi || printerr "Could not create the GUI backups directory: ${DSIP_GUI_BACKUPS_DIR}"
         # dsiprouter private key only readable by dsiprouter
         chown dsiprouter:root ${DSIP_PRIV_KEY}
         chmod 400 ${DSIP_PRIV_KEY}
