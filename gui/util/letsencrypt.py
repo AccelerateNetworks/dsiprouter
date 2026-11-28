@@ -18,11 +18,38 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 import os, shutil, OpenSSL
 import josepy as jose
 from util.file_handling import change_owner
+from util.networking import isValidHostname
 from contextlib import contextmanager
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.asymmetric import rsa
 from acme import challenges, client, crypto_util, messages, standalone
 import settings
+
+
+# Subdirectories of the certs dir that hold other material (CA list, the
+# FusionPBX cert, the STIR/SHAKEN signing key) and must never be treated as a
+# domain's cert dir: a request for one of these names would overwrite or
+# rmtree it.
+RESERVED_CERT_DIRS = frozenset({'ca', 'fusionpbx', 'stirshaken', 'default'})
+
+
+def domainCertDir(domain, cert_dir=None):
+    """
+    Return the directory that holds a domain's cert and key.
+
+    Raises ValueError unless domain is a valid hostname, is not a reserved
+    name, and resolves to a direct child of the certs directory.
+    """
+    if cert_dir is None:
+        cert_dir = settings.DSIP_CERTS_DIR
+    if not isValidHostname(domain) or domain.lower() in RESERVED_CERT_DIRS:
+        raise ValueError('invalid certificate domain')
+    base = os.path.realpath(cert_dir)
+    path = os.path.realpath(os.path.join(base, domain))
+    if os.path.dirname(path) != base:
+        raise ValueError('invalid certificate domain')
+    return path
+
 
 # This is the ACME Directory URL for `step-ca`
 DIRECTORY_URL_STAGING = 'https://acme-staging-v02.api.letsencrypt.org/directory'
@@ -134,7 +161,7 @@ def generateCertificate(domain, notification_email, directory_url=DIRECTORY_URL_
     if default == True:
         cert_domain_dir = settings.DSIP_CERTS_DIR
     else:
-        cert_domain_dir = "{}/{}".format(cert_dir, domain)
+        cert_domain_dir = domainCertDir(domain, cert_dir)
 
     if not os.path.exists(cert_domain_dir):
         os.makedirs(cert_domain_dir)
@@ -160,8 +187,8 @@ def deleteCertificate(domain, directory_url=DIRECTORY_URL_PROD, cert_dir=None):
     if cert_dir is None:
         cert_dir = settings.DSIP_CERTS_DIR
 
-    # Location of the certificates
-    cert_domain_dir = "{}/{}".format(cert_dir, domain)
+    # Location of the certificates (raises ValueError for unsafe names)
+    cert_domain_dir = domainCertDir(domain, cert_dir)
 
     # Remove directory that contains the cert and key for the domain
     try:

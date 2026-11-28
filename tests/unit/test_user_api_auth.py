@@ -60,6 +60,27 @@ class UserApiAuth(unittest.TestCase):
         calls = [ast.unparse(n.func) for n in ast.walk(login) if isinstance(n, ast.Call)]
         self.assertIn('hmac.compare_digest', calls)
 
+    def test_login_does_not_dump_the_request(self):
+        login = next(fn for fn, _ in _route_functions() if fn.name == 'login')
+        calls = [ast.unparse(n.func) for n in ast.walk(login) if isinstance(n, ast.Call)]
+        self.assertNotIn('debugEndpoint', calls)
+
+    def test_no_response_echoes_the_raw_request(self):
+        """login and createUser used to return request_data, password included."""
+        for fn, _ in _route_functions():
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Dict):
+                    for v in node.values:
+                        self.assertNotEqual(ast.unparse(v), 'request_data', fn.name)
+                if isinstance(node, ast.Assign) and ast.unparse(node.value) == 'request_data':
+                    for tgt in node.targets:
+                        self.assertNotIn('payload', ast.unparse(tgt), fn.name)
+
+    def test_login_compares_digests_not_raw_passwords(self):
+        login = next(fn for fn, _ in _route_functions() if fn.name == 'login')
+        calls = [ast.unparse(n.func) for n in ast.walk(login) if isinstance(n, ast.Call)]
+        self.assertIn('hashlib.sha256', calls)
+
 
 if __name__ == '__main__':
     unittest.main()
