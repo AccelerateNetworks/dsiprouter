@@ -57,8 +57,8 @@
 
 {% block custom_js %}
   <script>
-    Object.defineProperty(window, "HOMER_HEP_HOST", {
-      value: {{ settings.HOMER_HEP_HOST|tojson }},
+    Object.defineProperty(window, "HOMER_UI_URL", {
+      value: {{ (settings.HOMER_UI_URL|default('', true))|tojson }},
       writable: false
     });
   </script>

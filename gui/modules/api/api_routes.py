@@ -2573,6 +2573,7 @@ def generateCDRS(
     nonCompletedCalls=None,
     run_standalone=False,
     filter_params=None,
+    window='call_start_time',
 ):
     """
     Generate CDRs Report for a gwgroup
@@ -2589,8 +2590,13 @@ def generateCDRS(
     :type dt_to:            datetime
     :param cdrfilter:       comma separated cdr id's to include
     :type cdrfilter:        str
-    :return:                returns a json response or file
-    :rtype:                 flask.Response
+    :param window:          'call_start_time' (dt_to inclusive), or 'created': when the
+                            CDR row was written, half-open [dt_from, dt_to), for reports
+                            that must not miss calls folded into cdrs after they ended
+    :type window:           str
+    :return:                returns a json response or file; with run_standalone, True
+                            when the report was emailed, False otherwise (errors raise)
+    :rtype:                 flask.Response|bool
     """
 
     # if run in standalone mode we need to setup logging
@@ -2621,7 +2627,10 @@ def generateCDRS(
         if cdrfilter is None:
             cdrfilter = tuple()
         else:
-            cdrfilter = tuple(cdrfilter.split(','))
+            # ids only; an empty ?filter= used to become ('',) and match nothing
+            cdrfilter = tuple(int(i) for i in (t.strip() for t in str(cdrfilter).split(',')) if i)
+        if window not in ('call_start_time', 'created'):
+            raise ValueError('window must be call_start_time or created')
         if nonCompletedCalls is None:
             nonCompletedCalls = True
         if filter_params is None:
@@ -2635,7 +2644,7 @@ def generateCDRS(
             response_payload['message'] = "Endpont group doesn't exist"
             if run_standalone:
                 IO.logerr(f'Endpont group {gwgroupid} does not exist')
-                return None
+                return False
             return jsonify(response_payload)
 
         if len(cdrfilter) > 0:
@@ -2652,7 +2661,7 @@ def generateCDRS(
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
-                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND t1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to AND t1.cdr_id IN :cdrfilter"""
+                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND {t1_window} AND t1.cdr_id IN :cdrfilter"""
             )
         else:
             sql_params = {"gwgroupid": gwgroupid, "dt_from": dt_from, "dt_to": dt_to}
@@ -2668,10 +2677,19 @@ def generateCDRS(
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
-                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND t1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to"""
+                WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND {t1_window}"""
             )
 
-        if nonCompletedCalls:
+        if window == 'created':
+            t1_window = 't1.created >= :dt_from AND t1.created < :dt_to'
+        else:
+            t1_window = 't1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to'
+        query1 = query1.replace('{t1_window}', t1_window)
+
+        # acc rows (calls not folded into a CDR yet) only for a call-time window
+        # without an id filter: the id filter names CDRs, and a 'created' window
+        # is about CDR rows that exist
+        if nonCompletedCalls and len(cdrfilter) == 0 and window == 'call_start_time':
             query2 = (
                 """SELECT acc.id AS cdr_id, acc.time, 0,
                 CASE WHEN acc.calltype != '' AND acc.calltype IS NOT NULL THEN acc.calltype
@@ -2825,6 +2843,10 @@ def generateCDRS(
             billed_min = _math.ceil(duration_secs / 6.0) * 6.0 / 60.0 if duration_secs > 0 else 0.0
             data['cost_per_minute'] = round(rate, 6)
             data['total_cost'] = round(rate * billed_min, 6) if duration_secs > 0 else 0.0
+            # call_start_time is the server's local time with no zone; the GUI
+            # needs an absolute time (e.g. for the Homer link), DST included
+            if report_type != 'csv' and isinstance(row[1], datetime):
+                data['call_start_epoch'] = int(row[1].timestamp())
             cdrs.append(data)
 
         response_payload['status'] = "200"
@@ -2864,22 +2886,26 @@ def generateCDRS(
                     response_payload['type'] = 'email'
                     if run_standalone:
                         IO.loginfo(f'Sent CDR report for endpoint group {gwgroupid}')
-                        return None
+                        return True
                     return jsonify(response_payload)
 
             if run_standalone:
                 IO.logerr(f'Nowhere to send CDR report for endpoint group {gwgroupid} run in standalone mode')
-                return None
+                return False
             return send_file(csv_file, as_attachment=True), StatusCodes.HTTP_OK
 
         if run_standalone:
             IO.logerr(f'Nowhere to send CDR report for endpoint group {gwgroupid} run in standalone mode')
-            return None
+            return False
         return jsonify(response_payload), StatusCodes.HTTP_OK
 
     except Exception as ex:
         db.rollback()
         db.flush()
+        # the cron has no request context: let it see the error (and not
+        # advance last_sent) instead of building an API response
+        if run_standalone:
+            raise
         return showApiError(ex)
     finally:
         db.close()
@@ -2899,60 +2925,100 @@ def getGatewayGroupCDRS(gwgroupid=None):
     if (settings.DEBUG):
         debugEndpoint()
 
-    report_type = request.args.get('type', 'json')
-    if 'email' in request.args:
-        send_email = json.loads(request.args['email'])
-    else:
-        send_email = False
-    cdrfilter = request.args.get('filter', None)
+    try:
+        args = parseCdrRequestArgs(request.args)
+    except (ValueError, TypeError, KeyError) as ex:
+        return showApiError(http_exceptions.BadRequest(str(ex)))
 
-    def _parse_dt(value):
-        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-            try:
-                return datetime.strptime(value, fmt)
-            except ValueError:
-                continue
-        raise ValueError(f"Unrecognized datetime format: {value!r}")
+    return generateCDRS(gwgroupid, args['report_type'], args['send_email'], args['dt_from'], args['dt_to'],
+                        args['cdrfilter'], args['nonCompletedCalls'], filter_params=args['filter_params'])
 
-    dt_from = _parse_dt(request.args['dt_from']) if 'dt_from' in request.args else None
-    # dtfilter is a legacy alias for dt_from; ignored when dt_from is explicitly provided
-    if dt_from is None and 'dtfilter' in request.args:
-        dt_from = _parse_dt(request.args['dtfilter'])
-    dt_to = _parse_dt(request.args['dt_to']) if 'dt_to' in request.args else None
-    if 'nonCompletedCalls' in request.args:
-        nonCompletedCalls = json.loads(request.args['nonCompletedCalls'])
-    else:
-        nonCompletedCalls = True
 
-    if 'start' in request.args or 'length' in request.args:
-        page_start = int(request.args.get('start', 0))
-        page_len = int(request.args.get('length', 100))
-        filter_params = {
-            'paging': True,
-            'page_start': page_start,
-            'page_len': page_len,
-        }
-    else:
-        filter_params = {
-            'paging': False,
-        }
-    if 'search[value]' in request.args and len(request.args['search[value]']) > 0:
+# the most rows one page of the CDR table may ask for
+CDR_PAGE_MAX = 1000
+
+
+def _parseCdrDatetime(value, end_of_day=False):
+    """
+    Parse a CDR date/time argument ('YYYY-MM-DD', 'YYYY-MM-DD HH:MM:SS' or with a 'T').
+    A date-only end of a range covers that whole day.
+    """
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        if fmt == "%Y-%m-%d" and end_of_day:
+            dt = dt.replace(hour=23, minute=59, second=59)
+        return dt
+    raise ValueError(f"Unrecognized datetime format: {value!r}")
+
+
+def _jsonFlag(value, name):
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        raise ValueError(f'{name} must be true or false')
+    if not isinstance(parsed, bool):
+        raise ValueError(f'{name} must be true or false')
+    return parsed
+
+
+def parseCdrRequestArgs(req_args):
+    """
+    Turn the query string of the CDR API into generateCDRS() arguments.
+
+    :raises ValueError: on a value that can not be used, answered with 400
+    """
+    report_type = req_args.get('type', 'json')
+    if report_type.lower() not in ('json', 'csv'):
+        raise ValueError('type must be json or csv')
+    send_email = _jsonFlag(req_args['email'], 'email') if req_args.get('email') else False
+    # empty means no filter (the GUI sends ?filter= when no rows are selected)
+    cdrfilter = req_args.get('filter') or None
+    if cdrfilter is not None:
+        ids = [t.strip() for t in cdrfilter.split(',') if t.strip()]
+        if not all(t.isdigit() for t in ids):
+            raise ValueError('filter must be comma separated CDR ids')
+        cdrfilter = ','.join(ids) or None
+
+    # empty values count as not given; dtfilter is the legacy name of dt_from
+    dt_from = req_args.get('dt_from') or req_args.get('dtfilter') or None
+    dt_from = _parseCdrDatetime(dt_from) if dt_from else None
+    dt_to = req_args.get('dt_to') or None
+    dt_to = _parseCdrDatetime(dt_to, end_of_day=True) if dt_to else None
+    nonCompletedCalls = _jsonFlag(req_args['nonCompletedCalls'], 'nonCompletedCalls') \
+        if req_args.get('nonCompletedCalls') else True
+
+    filter_params = {'paging': False}
+    if 'start' in req_args or 'length' in req_args:
+        page_start = int(req_args.get('start', 0))
+        page_len = int(req_args.get('length', 100))
+        if page_start < 0:
+            raise ValueError('start must not be negative')
+        # DataTables sends length=-1 for "All": cap it like any other page
+        if page_len <= 0 or page_len > CDR_PAGE_MAX:
+            page_len = CDR_PAGE_MAX
+        filter_params = {'paging': True, 'page_start': page_start, 'page_len': page_len}
+
+    search_val = req_args.get('search[value]', '')
+    if len(search_val) > 0:
         filter_params['searching'] = True
-        filter_params['search_val'] = request.args['search[value]']
-        if 'search[regex]' in request.args:
-            filter_params['search_regex'] = json.loads(request.args['search[regex]'])
-        else:
-            filter_params['search_regex'] = False
+        filter_params['search_val'] = search_val
+        filter_params['search_regex'] = _jsonFlag(req_args['search[regex]'], 'search[regex]') \
+            if req_args.get('search[regex]') else False
     else:
         filter_params['searching'] = False
-    if 'order[0][column]' in request.args:
+
+    if req_args.get('order[0][column]', '') != '':
         filter_params['ordering'] = True
-        filter_params['order_col'] = int(request.args['order[0][column]']) + 1
-        filter_params['order_dir'] = request.args['order[0][dir]']
+        filter_params['order_col'] = int(req_args['order[0][column]']) + 1
+        filter_params['order_dir'] = 'asc' if req_args.get('order[0][dir]', 'desc') == 'asc' else 'desc'
     else:
         filter_params['ordering'] = False
 
-    return generateCDRS(gwgroupid, report_type, send_email, dt_from, dt_to, cdrfilter, nonCompletedCalls, filter_params=filter_params)
+    return {'report_type': report_type, 'send_email': send_email, 'cdrfilter': cdrfilter, 'dt_from': dt_from,
+            'dt_to': dt_to, 'nonCompletedCalls': nonCompletedCalls, 'filter_params': filter_params}
 
 
 # TODO: standardize response payload (use createApiResponse())
