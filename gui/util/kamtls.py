@@ -234,6 +234,8 @@ def normalizeDomainProfile(domain, ip, port, server_name_mode):
     # TLS config does not accept hostnames, resolve IP if needed
     if ip is None or len(ip) == 0:
         ip = hostToIP(domain)
+    if not isinstance(ip, str):
+        raise ValueError('ip is not a valid address')
     ip = ip.strip('[]')
     # an IPv6 zone id can hold any character
     if IP_ADDRESS_REGEX.fullmatch(ip) is None:
@@ -242,11 +244,17 @@ def normalizeDomainProfile(domain, ip, port, server_name_mode):
     # IPv6 addresses require square brackets
     ip = '[{}]'.format(address) if address.version == 6 else str(address)
 
-    port = int(port)
+    # bool is an int subclass: True would become port 1 / mode 1
+    if isinstance(port, bool) or isinstance(server_name_mode, bool):
+        raise ValueError('port and server name matching mode must not be booleans')
+    try:
+        port = int(port)
+        server_name_mode = int(server_name_mode)
+    except (TypeError, ValueError):
+        raise ValueError('port and server name matching mode must be integers')
     if not 0 < port <= 65535:
         raise ValueError('port is out of range')
 
-    server_name_mode = int(server_name_mode)
     if server_name_mode not in KAM_TLS_SNI_MODES:
         raise ValueError('server name matching mode is not supported')
 
@@ -355,17 +363,40 @@ def updateCustomTLSConfig(domain, ip=None, port=None, server_name_mode=None):
     """
 
     try:
-        domain_configs = getCustomTLSConfigs(domain)
-        if domain_configs is None or domain not in domain_configs:
-            return False
-        domain_data = domain_configs[domain]
+        # Read, merge and write under one exclusive lock: reading through
+        # getCustomTLSConfigs() and writing through addCustomTLSConfig() took
+        # two separate locks, so a delete in between was undone and two
+        # concurrent partial updates lost one of them.
+        with open(settings.KAM_TLSCFG_PATH, 'r+b') as kamtlscfg_file:
+            fcntl.flock(kamtlscfg_file, fcntl.LOCK_EX)
+            lines = readTLSConfigLines(kamtlscfg_file)
+            if lines is None:
+                return False
 
-        ip = ip if ip is not None else domain_data['ip']
-        port = port if port is not None else domain_data['port']
-        server_name_mode = server_name_mode if server_name_mode is not None \
-            else domain_data['server']['server_name_mode']
+            current = None
+            for block_domain, start, end in findDomainBlocks(lines):
+                if block_domain == domain:
+                    sections = parseDomainBlock(lines[start + 1:end])
+                    if 'server' in sections and 'client' in sections:
+                        current = sections['server']
+            if current is None:
+                return False
 
-        return addCustomTLSConfig(domain, ip, port, server_name_mode)
+            ip = ip if ip is not None else current['ip']
+            port = port if port is not None else current['port']
+            server_name_mode = server_name_mode if server_name_mode is not None \
+                else current['params']['server_name_mode']
+
+            ip, port, server_name_mode = normalizeDomainProfile(domain, ip, port, server_name_mode)
+            domain_config = createCustomTLSConfig(domain, ip, port, server_name_mode)
+
+            lines = removeDomainBlocks(lines, domain)
+            if len(lines) != 0 and not lines[-1].endswith('\n'):
+                lines.append('\n')
+            lines.append(domain_config)
+            writeTLSConfigLines(kamtlscfg_file, lines)
+
+        return True
     except Exception:
         return False
 

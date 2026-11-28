@@ -3281,6 +3281,16 @@ def createCertificate():
         key = request_payload['key'] if 'key' in request_payload else None
         replace_default_cert = request_payload[
             'replace_default_cert'] if 'replace_default_cert' in request_payload else None
+
+        # Validate everything before Let's Encrypt runs or a row is committed:
+        # a bad ip/port/server_name_mode used to fail only in kamtls, after the
+        # DB commit, leaving a row with no TLS profile behind.
+        try:
+            kamtls.normalizeDomainProfile(domain, ip, port, server_name_mode)
+            if replace_default_cert != True:
+                letsencrypt.domainCertDir(domain)
+        except ValueError:
+            raise http_exceptions.BadRequest("Request Arguments for the certificate are Not Valid")
         cert = request_payload['cert'] if 'cert' in request_payload else None
         email = request_payload['email'] if 'email' in request_payload else "admin@" + settings.DEFAULT_AUTH_DOMAIN
 
@@ -3357,12 +3367,17 @@ def deleteCertificates(domain=None):
         # domain_configs = getCustomTLSConfigs()
 
         Certificates = db.query(dSIPCertificates).filter(dSIPCertificates.domain == domain)
-        Certificates.delete(synchronize_session=False)
+        deleted = Certificates.delete(synchronize_session=False)
 
-        # Remove the certificate from the file system
-        # invalid domains are still purged from the DB and TLS config, but never resolved to a path
-        if isValidHostname(domain):
-            letsencrypt.deleteCertificate(domain)
+        # Remove the certificate from the file system, but only for a domain
+        # that had a certificate row: otherwise DELETE .../stirshaken (or ca,
+        # fusionpbx) would rmtree that directory. Invalid or reserved domains
+        # are still purged from the DB and TLS config, never resolved to a path.
+        if deleted:
+            try:
+                letsencrypt.deleteCertificate(domain)
+            except ValueError:
+                pass
 
         # Remove from Kamailio TLS
         kamtls.deleteCustomTLSConfig(domain)
@@ -3401,14 +3416,14 @@ def uploadCertificates(domain=None):
         else:
             domain = "default"
 
-        # the domain is used to build filesystem paths and TLS config entries
-        if not isValidHostname(domain):
-            raise http_exceptions.BadRequest("Value for Request Argument 'domain' is Not Valid")
-
         if 'replace_default_cert' in data.keys():
             replace_default_cert = data['replace_default_cert'][0]
         else:
             replace_default_cert = None
+
+        # the domain is used to build filesystem paths and TLS config entries
+        if not isValidHostname(domain):
+            raise http_exceptions.BadRequest("Value for Request Argument 'domain' is Not Valid")
 
         ip = settings.EXTERNAL_IP_ADDR
         port = 5061
@@ -3418,8 +3433,12 @@ def uploadCertificates(domain=None):
             # Replacing the default cert
             cert_domain_dir = settings.DSIP_CERTS_DIR
         else:
-            # Adding a another domain cert
-            cert_domain_dir = os.path.join(settings.DSIP_CERTS_DIR, domain)
+            # Adding a another domain cert (refuses reserved dirs such as
+            # ca, fusionpbx and stirshaken, and anything outside the certs dir)
+            try:
+                cert_domain_dir = letsencrypt.domainCertDir(domain)
+            except ValueError:
+                raise http_exceptions.BadRequest("Value for Request Argument 'domain' is Not Valid")
 
         # Create a directory for the domain
         if not os.path.exists(cert_domain_dir):

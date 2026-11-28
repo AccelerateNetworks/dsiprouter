@@ -4,7 +4,7 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-import datetime, hmac, uuid
+import datetime, hashlib, hmac, uuid
 from functools import wraps
 from flask import Blueprint, jsonify, session
 from util.security import AES_CTR
@@ -18,10 +18,23 @@ import settings
 user = Blueprint('user', __name__)
 
 
+def _without_password(data):
+    """Request data safe to echo back: never return the password."""
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if k != 'password'}
+
+
+
 def users_admin_required(func):
     """
     Only admins may manage users through a GUI session, the Users page is admin only too.
     API token callers are already checked by api_security and keep full access like the rest of the API.
+
+    Fork note: our GUI login does not set session['user_groups'] yet (that
+    comes with upstream's roles, step 2 of docs/site-ops/UPSTREAM_0794_PLAN.md),
+    so every GUI session is refused here until then. Nothing in our GUI calls
+    the user API.
     """
     @wraps(func)
     def wrapper(*args, **kwargs):
@@ -48,53 +61,55 @@ def login():
     # defaults.. keep data returned separate from returned metadata
     response_payload = {'error': '', 'msg': '', 'kamreload': getSharedMemoryDict(STATE_SHMEM_NAME)['kam_reload_required'], 'data': []}
 
+    # One body for every failed login, so unknown users and wrong passwords
+    # look the same, and never echo the request (it holds the password).
+    invalid = ({'message': 'Invalid credentials'}, StatusCodes.HTTP_UNAUTHORIZED)
+
     db = DummySession()
 
     try:
-        if (settings.DEBUG):
-            debugEndpoint()
+        # no debugEndpoint() here: it logs the form/json body, i.e. the password
 
         # get request data
         request_data = getRequestData()
+        if not isinstance(request_data, dict) \
+                or not isinstance(request_data.get('username'), str) \
+                or not isinstance(request_data.get('password'), str):
+            return jsonify(invalid[0]), invalid[1]
 
         db = startSession()
 
         # Check for existing user
-        existing_user = db.query(dSIPUser).filter(dSIPUser.username == (request_data['username'])).first()
+        existing_user = db.query(dSIPUser).filter(dSIPUser.username == request_data['username']).first()
+        if not existing_user or not existing_user.password:
+            return jsonify(invalid[0]), invalid[1]
 
-        if existing_user:
-            # Never log the stored, decrypted or provided password: stdout goes
-            # to the dsiprouter journal. Compare in constant time.
-            provided = str(request_data['password']).encode('utf-8')
-            stored = str(AES_CTR.decrypt(existing_user.password)).encode('utf-8')
-            if hmac.compare_digest(provided, stored):
-                if (not existing_user.token) or (datetime.datetime.now() > existing_user.token_expiration):
-                    existing_user.token = uuid.uuid4()
-                    existing_user.token_expiration = datetime.datetime.now() + datetime.timedelta(days=1)
-                    db.commit()
+        # Never log the stored, decrypted or provided password: stdout goes
+        # to the dsiprouter journal. A corrupt or foreign-key ciphertext must
+        # not reach showApiError()/debugException(), whose exception dump can
+        # include the decrypted bytes. Compare fixed-length digests in
+        # constant time so the password length doesn't leak either.
+        try:
+            stored = AES_CTR.decrypt(existing_user.password, decode=False)
+        except Exception:
+            return jsonify(invalid[0]), invalid[1]
+        provided_hash = hashlib.sha256(request_data['password'].encode('utf-8')).digest()
+        stored_hash = hashlib.sha256(stored).digest()
+        if not hmac.compare_digest(provided_hash, stored_hash):
+            return jsonify(invalid[0]), invalid[1]
 
-                response_payload = {
-                    'message': 'Login successful',
-                    'token': existing_user.token,
-                    'expiration_date': existing_user.token_expiration
-                }
+        if (not existing_user.token) or (datetime.datetime.now() > existing_user.token_expiration):
+            existing_user.token = uuid.uuid4()
+            existing_user.token_expiration = datetime.datetime.now() + datetime.timedelta(days=1)
+            db.commit()
 
-                return jsonify(response_payload), StatusCodes.HTTP_OK
-            else:
-                response_payload = {
-                    "message": 'Invalid credentials',
-                    'payload': request_data
-                }
+        response_payload = {
+            'message': 'Login successful',
+            'token': existing_user.token,
+            'expiration_date': existing_user.token_expiration
+        }
 
-                return jsonify(response_payload), StatusCodes.HTTP_UNAUTHORIZED
-        else:
-            # If user does not exist  return an invalid credentials message
-            response_payload['data'] = {
-                "message": 'Invalid credentials',
-                'payload': request_data
-            }
-
-            return jsonify(response_payload), StatusCodes.HTTP_UNAUTHORIZED
+        return jsonify(response_payload), StatusCodes.HTTP_OK
 
     except Exception as ex:
         return showApiError(ex)
@@ -128,9 +143,9 @@ def createUser():
         db = startSession()
 
         # Check for existing user
-        existing_user = db.query(dSIPUser).filter(dSIPUser.username.like(request_data['username'])).all()
+        existing_user = db.query(dSIPUser).filter(dSIPUser.username == request_data['username']).all()
         if (existing_user):
-            response_payload = {'error': 'User Already Exists', 'data': request_data}
+            response_payload = {'error': 'User Already Exists', 'data': _without_password(request_data)}
             return jsonify(response_payload), StatusCodes.HTTP_CONFLICT
 
         # If user does not exist proceed to creat the new user
@@ -139,7 +154,7 @@ def createUser():
         # sanity checks
         response_payload['data'] = {
             "message": 'User Created Successfully',
-            'payload': request_data
+            'payload': _without_password(request_data)
         }
 
         return jsonify(response_payload), StatusCodes.HTTP_OK
