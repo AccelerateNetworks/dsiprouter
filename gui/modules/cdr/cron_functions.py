@@ -11,7 +11,12 @@ def sendCdrReport(gwgroupid):
 
         now = datetime.now()
         cdr_info = db.query(dSIPCDRInfo).filter(dSIPCDRInfo.gwgroupid == gwgroupid).first()
-        generateCDRS(gwgroupid=gwgroupid, report_type='csv', send_email=True, dtfilter=cdr_info.last_sent, run_standalone=True)
+        # generateCDRS() takes dt_from/dt_to since upstream bb337d4a; the old
+        # dtfilter= keyword raised TypeError and the report email never went out.
+        # The window ends at `now`, which becomes last_sent, so calls are neither
+        # skipped nor sent twice between runs.
+        generateCDRS(gwgroupid=gwgroupid, report_type='csv', send_email=True,
+                     dt_from=cdr_info.last_sent, dt_to=now, run_standalone=True)
         cdr_info.last_sent = now
         db.commit()
 
