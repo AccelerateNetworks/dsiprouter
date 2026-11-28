@@ -205,8 +205,12 @@
               <i class="glyphicon glyphicon-chevron-down"></i>
             </div>
             <ul class="submenu">
+              {% if 'dsip_admin' in user_groups %}
               <li><a class="navlink" href="/backupandrestore">Backup and Restore</a></li>
+              {% endif %}
+              {% if 'dsip_admin' in user_groups or 'dsip_engineer' in user_groups %}
               <li><a href="/certificates">Certificates</a></li>
+              {% endif %}
               <li><a href="/teleblock">Teleblock</a></li>
               <li><a href="/transnexus">TransNexus</a></li>
               <li><a href="/stirshaken">STIR/SHAKEN</a></li>
@@ -215,7 +219,9 @@
               <li><a href="/ocnfraud/did-lookup">DID Reputation Lookup</a></li>
               <li><a href="/ai-screening/outcomes">AI Screening Outcomes</a></li>
               <li><a href="/licensing">License Manager</a></li>
+              {% if 'dsip_admin' in user_groups %}
               <li><a href="/upgrade">Upgrade</a></li>
+              {% endif %}
             </ul>
           </li>
 

@@ -9,8 +9,10 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 # all of our standard and project file imports
 import os, json, urllib.parse, glob, datetime, csv, logging, signal, bjoern, secrets, subprocess, time
 import importlib.util
+import hashlib
 from ansi2html import Ansi2HTMLConverter
 from copy import copy
+from functools import wraps
 from importlib import reload
 from flask import Flask, render_template, request, redirect, flash, session, url_for, send_from_directory, Blueprint, Response
 from flask_wtf.csrf import CSRFProtect
@@ -31,7 +33,7 @@ from database import DummySession, createSessionObjects, startSession, settingsT
     DB_ENGINE_NAME, SESSION_LOADER_NAME, settingsToTableFormat, getDsipSettingsTableAsDict, \
     Gateways, Address, InboundMapping, OutboundRoutes, Subscribers, dSIPLCR, UAC, GatewayGroups, \
     Domain, DomainAttrs, dSIPMultiDomainMapping, dSIPHardFwd, dSIPFailFwd, updateDsipSettingsTable, \
-    Dispatcher, DsipGwgroup2LB
+    Dispatcher, DsipGwgroup2LB, dSIPUser
 from modules import flowroute
 from modules.domain.domain_routes import domains
 from modules.api.api_routes import api
@@ -47,6 +49,7 @@ from modules.api.auth.routes import user
 from modules.enhanced_cdr.routes import enhanced_cdr
 from modules.lcr.routes import lcr
 from modules.complaint_portal.routes import complaint_portal
+from modules.api.auth.functions import getUserRoles
 from util.security import Credentials, urandomChars, AES_CTR
 from util.ipc import SETTINGS_SHMEM_NAME, STATE_SHMEM_NAME, createSharedMemoryDict, getSharedMemoryDict
 from util.parse_json import CreateEncoder
@@ -167,6 +170,7 @@ def displayError():
 
 
 @app.route('/backupandrestore')
+@require_permissions(['dsip_admin'])
 def backupandrestore():
     try:
         if (settings.DEBUG):
@@ -187,7 +191,41 @@ def backupandrestore():
         return showError(type=error)
 
 
+def has_permissions(required_groups):
+    """
+    Check whether the session user has one of the given roles.
+
+    :param required_groups:     list of role names to check for
+    :type required_groups:      list
+    :return:                    whether the session user has one of the roles
+    :rtype:                     bool
+    """
+    return bool(set(session.get('user_groups', []) or []).intersection(required_groups))
+
+
+def require_permissions(required_groups):
+    """
+    Deny access to a route unless the session user has one of the given roles.
+
+    :param required_groups:     list of role names that may access the route
+    :type required_groups:      list
+    :return:                    decorated route handler
+    """
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            if not session.get('logged_in'):
+                return render_template('index.html', version=settings.VERSION)
+            if not has_permissions(required_groups):
+                flash('You do not have permission to access this page')
+                return redirect(url_for('index'))
+            return func(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
 @app.route('/certificates')
+@require_permissions(['dsip_admin', 'dsip_engineer'])
 def certificates():
     try:
         if (settings.DEBUG):
@@ -247,6 +285,7 @@ def login():
             if secrets.compare_digest(pwcheck, settings.DSIP_PASSWORD):
                 session['logged_in'] = True
                 session['username'] = form['username']
+                session['user_groups'] = ['dsip_admin']
                 return redirect(url_for('index'))
        
         # Check for user in other auth modules
@@ -254,7 +293,30 @@ def login():
             if auth_mod.authenticate(form['username'], form['password']):
                 session['logged_in'] = True
                 session['username'] = form['username']
+                session['user_groups'] = getUserRoles(form['username'])
                 return redirect(url_for('index'))
+
+        # Authenticate against the dsip_user table (multi-user support)
+        # Passwords are AES-CTR encrypted (same scheme as /api/v1/auth/login)
+        db = startSession()
+        try:
+            db_user = db.query(dSIPUser).filter(dSIPUser.username == form['username']).first()
+            if db_user is not None and db_user.password:
+                # Compare SHA-256 digests of the bytes: secrets.compare_digest
+                # raises TypeError on non-ASCII str, and a corrupt ciphertext
+                # must fail the login, not reach the error handler.
+                try:
+                    stored = hashlib.sha256(AES_CTR.decrypt(db_user.password, decode=False)).digest()
+                    provided = hashlib.sha256(str(form['password']).encode('utf-8')).digest()
+                except Exception:
+                    stored, provided = None, b''
+                if stored is not None and secrets.compare_digest(stored, provided):
+                    session['logged_in'] = True
+                    session['username'] = form['username']
+                    session['user_groups'] = getUserRoles(form['username'])
+                    return redirect(url_for('index'))
+        finally:
+            db.close()
 
         # if we got here auth failed
         flash('Wrong Username or Password')
@@ -277,6 +339,7 @@ def logout():
 
         session.pop('logged_in', None)
         session.pop('username', None)
+        session.pop('user_groups', None)
         return redirect(url_for('index'))
 
     except http_exceptions.HTTPException as ex:
@@ -2976,6 +3039,7 @@ def unblockCallerRoute():
 
 
 @app.route('/upgrade')
+@require_permissions(['dsip_admin'])
 def displayUpgrade(msg=None):
     """
     Display Upgrade settings in view
@@ -3048,6 +3112,8 @@ def startUpgrade():
     try:
         if not session.get('logged_in'):
             return redirect(url_for('index'))
+        if not has_permissions(['dsip_admin']):
+            raise http_exceptions.Forbidden('You do not have permission to upgrade dSIPRouter')
 
         if (settings.DEBUG):
             debugEndpoint()
@@ -3126,6 +3192,8 @@ def getUpgradeStatus():
     try:
         if not session.get('logged_in'):
             return 'Unauthorized', 401
+        if not has_permissions(['dsip_admin']):
+            return 'Forbidden', StatusCodes.HTTP_FORBIDDEN
 
         if (settings.DEBUG):
             debugEndpoint()
@@ -3149,6 +3217,8 @@ def getUpgradeLog():
     try:
         if not session.get('logged_in'):
             return 'Unauthorized', 401
+        if not has_permissions(['dsip_admin']):
+            return 'Forbidden', StatusCodes.HTTP_FORBIDDEN
 
         if (settings.DEBUG):
             debugEndpoint()
@@ -3243,7 +3313,8 @@ def injectGlobals():
     return {
         'settings': settings,
         'state': state,
-        'licenseValid': lambda tag: getLicenseStatusFromStateDict(state['dsip_license_store'], tag)
+        'licenseValid': lambda tag: getLicenseStatusFromStateDict(state['dsip_license_store'], tag),
+        'user_groups': session.get('user_groups', [])
     }
 
 
