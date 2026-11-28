@@ -112,6 +112,9 @@ CALLERAPI_API_URL = 'https://api.callerapi.com'
 HOMER_ID = None
 HOMER_HEP_HOST = ''
 HOMER_HEP_PORT = 9060
+# web UI of Homer for the call-ID links in the CDR table, e.g. https://homer.example.net:9080
+# (HOMER_HEP_HOST is where HEP is sent, not necessarily where the UI is served); empty: no links
+HOMER_UI_URL = ''
 
 # Network Settings
 # possible network modes:

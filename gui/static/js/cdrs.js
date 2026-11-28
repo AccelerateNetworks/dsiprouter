@@ -40,38 +40,51 @@
   }
 
   /**
-   * Parse a CDR call_start_time ("YYYY-MM-DD HH:MM:SS", UTC) into epoch ms
-   * @param dt {string}
-   * @returns {number} epoch ms or NaN
+   * Homer web UI base URL from settings.HOMER_UI_URL, or null when unset or not http(s)
+   * @returns {URL|null}
    */
-  function parseCallStart(dt) {
-    if (typeof dt !== "string") {
-      return NaN;
+  function homerBaseUrl() {
+    if (!window.HOMER_UI_URL) {
+      return null;
     }
-    var ms = Date.parse(dt.replace(" ", "T") + "Z");
-    return isNaN(ms) ? Date.parse(dt) : ms;
+    try {
+      var base = new URL(window.HOMER_UI_URL);
+      return (base.protocol === "https:" || base.protocol === "http:") ? base : null;
+    } catch (e) {
+      return null;
+    }
   }
 
   /**
    * Render the Call ID as a link to the call in Homer (opens in a new tab)
-   * Format: https://HOMER_HEP_HOST/?call_id=<call_id>&from=<start>&to=<start + duration>
+   * The window runs from 60 s before the call start (call_start_epoch, sent by
+   * the API because call_start_time has no time zone) to 60 s after its end;
+   * failed calls get 5 minutes. The link is built with the DOM, never by
+   * concatenating HTML, so no setting or call ID can add markup.
    */
   function renderCallId(data, type, row) {
     if (type !== "display" || !data) {
       return data;
     }
-    var escaped = $("<div>").text(data).html();
-    var from = parseCallStart(row.call_start_time);
-    if (!window.HOMER_HEP_HOST || isNaN(from)) {
-      return escaped;
+    var text = $("<div>").text(data).html();
+    var base = homerBaseUrl();
+    var start = parseInt(row.call_start_epoch, 10);
+    if (base === null || isNaN(start)) {
+      return text;
     }
+    var from = start * 1000;
     var duration = parseInt(row.call_duration, 10);
-    // zero-length (failed) calls: give Homer a 5 minute window
-    var to = from + (isNaN(duration) || duration <= 0 ? 5 * 60 * 1000 : duration * 1000);
-    // start the Homer window 60 seconds before the call start
-    var url = "https://" + window.HOMER_HEP_HOST + "/?call_id=" + encodeURIComponent(data) +
-      "&from=" + (from - 60 * 1000) + "&to=" + to;
-    return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + escaped + '</a>';
+    var to = from + (isNaN(duration) || duration <= 0 ? 5 * 60 * 1000 : duration * 1000 + 60 * 1000);
+    var url = new URL(base.toString());
+    url.searchParams.set("call_id", data);
+    url.searchParams.set("from", String(from - 60 * 1000));
+    url.searchParams.set("to", String(to));
+    var a = document.createElement("a");
+    a.href = url.toString();
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = data;
+    return a.outerHTML;
   }
 
   function loadCDRDataTable(gwgroupid) {

@@ -93,7 +93,18 @@ class CdrFilters(unittest.TestCase):
 
     def test_cdr_rows_in_the_window(self):
         for q in _queries('query1'):
-            self.assertIn('t1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to', q)
+            self.assertIn('{t1_window}', q)
+        # call time: dt_to inclusive; 'created' (the cron): half-open, so
+        # consecutive runs neither overlap nor leave a gap
+        self.assertIn("t1_window = 't1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to'", GEN)
+        self.assertIn("t1_window = 't1.created >= :dt_from AND t1.created < :dt_to'", GEN)
+
+    def test_acc_rows_only_for_an_unfiltered_call_time_window(self):
+        self.assertIn("if nonCompletedCalls and len(cdrfilter) == 0 and window == 'call_start_time':", GEN)
+
+    def test_standalone_errors_raise(self):
+        self.assertRegex(GEN, r'if run_standalone:\n\s+raise\n\s+return showApiError\(ex\)')
+        self.assertNotRegex(GEN, r'run_standalone[^\n]*\n[^\n]*\n\s+return None')
 
 
 class CdrCron(unittest.TestCase):
@@ -105,10 +116,70 @@ class CdrCron(unittest.TestCase):
         kws = {k.arg for k in calls[0].keywords}
         self.assertNotIn('dtfilter', kws)
         self.assertTrue({'dt_from', 'dt_to'} <= kws)
+        kw = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+        # completed CDRs by when their row was written, not acc rows by call time
+        self.assertEqual(kw['window'], "'created'")
+        self.assertEqual(kw['nonCompletedCalls'], 'False')
+        src = open(CDR_CRON).read()
+        self.assertIn('if sent is True:', src)            # last_sent only after an email went out
+        self.assertIn('.replace(microsecond=0)', src)     # whole seconds, like last_sent
         params = ast.parse(GEN.split('\n')[0] + '\n' + '\n'.join(
             GEN.split('\n')[1:GEN.split('\n').index('):') + 1]) + '\n    pass')
         accepted = {a.arg for a in params.body[0].args.args}
         self.assertTrue(kws <= accepted, kws - accepted)
+
+
+
+class CdrRequestArgs(unittest.TestCase):
+    """parseCdrRequestArgs(): bad input is a ValueError (400), not a 500."""
+
+    @classmethod
+    def setUpClass(cls):
+        import json
+        from datetime import datetime
+        from _helpers import load_functions
+        cls.ns = load_functions(API_ROUTES, ['CDR_PAGE_MAX', '_parseCdrDatetime', '_jsonFlag', 'parseCdrRequestArgs'],
+                                {'json': json, 'datetime': datetime})
+
+    def parse(self, **args):
+        return self.ns.parseCdrRequestArgs(args)
+
+    def test_date_only_end_covers_the_whole_day(self):
+        from datetime import datetime
+        a = self.parse(dt_from='2026-11-28', dt_to='2026-11-28')
+        self.assertEqual(a['dt_from'], datetime(2026, 11, 28, 0, 0, 0))
+        self.assertEqual(a['dt_to'], datetime(2026, 11, 28, 23, 59, 59))
+        self.assertEqual(self.parse(dt_to='2026-11-28 10:00:00')['dt_to'], datetime(2026, 11, 28, 10, 0, 0))
+
+    def test_empty_values_are_not_given(self):
+        from datetime import datetime
+        a = self.parse(dt_from='', dtfilter='2026-11-01', filter='', email='', nonCompletedCalls='')
+        self.assertEqual(a['dt_from'], datetime(2026, 11, 1))
+        self.assertIsNone(a['cdrfilter'])
+        self.assertFalse(a['send_email'])
+        self.assertTrue(a['nonCompletedCalls'])
+
+    def test_bad_values_raise_value_error(self):
+        for bad in ({'dt_from': 'yesterday'}, {'dt_to': '2026-13-01'}, {'filter': '1,x'},
+                    {'email': 'yes'}, {'email': '1'}, {'start': '-5'}, {'start': 'a'},
+                    {'order[0][column]': 'x'}, {'type': 'xml'}):
+            with self.assertRaises(ValueError, msg=bad):
+                self.parse(**bad)
+
+    def test_paging_is_bounded(self):
+        self.assertEqual(self.parse(start='0', length='-1')['filter_params']['page_len'], self.ns.CDR_PAGE_MAX)
+        self.assertEqual(self.parse(start='0', length='999999')['filter_params']['page_len'], self.ns.CDR_PAGE_MAX)
+        self.assertEqual(self.parse(start='10', length='25')['filter_params'],
+                         {'paging': True, 'page_start': 10, 'page_len': 25, 'searching': False, 'ordering': False})
+
+    def test_order_direction_defaults_and_is_limited(self):
+        fp = self.parse(**{'order[0][column]': '2'})['filter_params']
+        self.assertEqual((fp['order_col'], fp['order_dir']), (3, 'desc'))
+        fp = self.parse(**{'order[0][column]': '2', 'order[0][dir]': 'asc; DROP'})['filter_params']
+        self.assertEqual(fp['order_dir'], 'desc')
+
+    def test_filter_ids_are_cleaned(self):
+        self.assertEqual(self.parse(filter=' 5, 6,,7 ')['cdrfilter'], '5,6,7')
 
 
 if __name__ == '__main__':
