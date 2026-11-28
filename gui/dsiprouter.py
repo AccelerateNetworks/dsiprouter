@@ -26,7 +26,7 @@ from werkzeug import exceptions as http_exceptions
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 from sysloginit import initSyslogLogger
-from shared import updateConfig, getCustomRoutes, debugException, debugEndpoint, \
+from shared import updateConfig, getCustomRoutes, debugException, debugEndpoint, forkRoleCheck, \
     stripDictVals, strFieldsToDict, dictToStrFields, allowed_file, showError, IO, objToDict, StatusCodes
 from util.networking import safeUriToHost, safeFormatSipUri, safeStripPort
 from database import DummySession, createSessionObjects, startSession, settingsTableToDict, \
@@ -129,6 +129,11 @@ def before_request():
     else:
         app.permanent_session_lifetime = datetime.timedelta(minutes=settings.GUI_INACTIVE_TIMEOUT)
     session.modified = True
+
+    # fork pages in this file: OCN fraud blocks, escalations, registry and
+    # cert maps, call flags; writes need dsip_admin or dsip_engineer
+    if request.path.startswith(('/ocnfraud', '/ai-screening')):
+        return forkRoleCheck()
 
 
 # DEPRECATED: overridden by csrf.exempt(api), need to revist this, marked for review in v0.80

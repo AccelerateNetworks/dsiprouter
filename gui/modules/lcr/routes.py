@@ -7,7 +7,7 @@ from flask import Blueprint, render_template, request, session, jsonify, redirec
 from werkzeug import exceptions as http_exceptions
 from sqlalchemy.sql import text
 from sqlalchemy import exc as sql_exceptions
-from shared import debugException, debugEndpoint, showError
+from shared import debugException, debugEndpoint, showError, forkRoleCheck
 from database import startSession, DummySession, GatewayGroups, createSessionObjects
 from modules.api.kamailio.functions import sendJsonRpcCmd
 import settings
@@ -28,6 +28,8 @@ def _require_login():
         if request.path.startswith('/lcr/') and request.path != '/lcr':
             return jsonify({'success': False, 'error': 'Authentication required'}), 401
         return redirect(url_for('index'))
+    # routing, rate decks, LCR settings and the sync to Kamailio: writers only
+    return forkRoleCheck()
 
 # ── table DDL ────────────────────────────────────────────────────────────────
 

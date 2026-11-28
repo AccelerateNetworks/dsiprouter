@@ -6,10 +6,48 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 import os, re, json, socket, logging, traceback, inspect, ssl
 from calendar import monthrange
 from importlib import reload
-from flask import request, render_template, make_response
+from flask import request, render_template, make_response, session, jsonify
 from werkzeug.utils import escape
 from werkzeug.urls import iri_to_uri
 import settings
+
+
+# ── roles for the fork's GUI modules ─────────────────────────────────────────
+# Upstream's model: dsip_admin manages everything, dsip_engineer operates,
+# dsip_guest (or a dsip_user account with no role) only reads. The fork's
+# modules (LCR, enhanced CDRs, complaint portal, OCN fraud, AI screening)
+# checked only session['logged_in'], so any login could change routing,
+# blocks and portal accounts.
+WRITE_ROLES = ('dsip_admin', 'dsip_engineer')
+ADMIN_ROLES = ('dsip_admin',)
+READ_METHODS = ('GET', 'HEAD', 'OPTIONS')
+
+
+def sessionHasRole(roles):
+    """Whether the GUI session user has one of the given roles."""
+    return bool(set(session.get('user_groups') or []).intersection(roles))
+
+
+def forkRoleCheck(admin_prefixes=(), exempt_paths=()):
+    """
+    Role check for a fork module's before_request hook, GUI sessions only.
+
+    Returns None when the request may go on, else a 403 JSON response:
+    paths under admin_prefixes need dsip_admin for any method; any other
+    request that is not a read needs dsip_admin or dsip_engineer.
+    Requests without a GUI session are left to the route's own checks.
+    """
+    if not session.get('logged_in') or request.path in exempt_paths:
+        return None
+    if any(request.path == p or request.path.startswith(p + '/') for p in admin_prefixes):
+        allowed = sessionHasRole(ADMIN_ROLES)
+    elif request.method in READ_METHODS:
+        allowed = True
+    else:
+        allowed = sessionHasRole(WRITE_ROLES)
+    if allowed:
+        return None
+    return jsonify({'success': False, 'error': 'Forbidden - your role can not make this change'}), 403
 
 
 def isCertValid(hostname, externalip, port=5061):

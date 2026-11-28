@@ -8,12 +8,22 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 from flask import Blueprint, render_template, redirect, url_for, session, request, jsonify, Response
 from werkzeug import exceptions as http_exceptions
 from sqlalchemy.sql import text
-from shared import debugException, debugEndpoint, showError, strFieldsToDict
+from shared import debugException, debugEndpoint, showError, strFieldsToDict, forkRoleCheck
 from database import startSession, DummySession
 from modules.api.licensemanager.functions import getLicenseStatus
 import settings
 
 enhanced_cdr = Blueprint('enhanced_cdr', __name__)
+
+
+@enhanced_cdr.before_request
+def _require_role():
+    """Reads for any login; label, override, decline-log and FAS changes need a write role.
+    Some reads are POST (CDR and filter-value queries, recording batch)."""
+    if request.path.startswith(('/enhanced-cdrs/api/cdrs/', '/enhanced-cdrs/api/filter-values/')) \
+            or request.path == '/enhanced-cdrs/api/recordings/batch':
+        return None
+    return forkRoleCheck()
 
 _lrn_carrier_cache = {}   # npanxx (6-digit str) → dict or None (None = lookup failed)
 
