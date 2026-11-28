@@ -35,6 +35,20 @@ def lnp_url_statements():
     return block[start:end]
 
 
+def antiflood_block():
+    """route[REQINIT]'s WITH_ANTIFLOOD block, verbatim."""
+    block = extract_route(LCR, 'REQINIT')
+    start = block.index('#!ifdef WITH_ANTIFLOOD')
+    end = block.index('#!endif', start) + len('#!endif')
+    return block[start:end]
+
+
+def pike_ban_statements():
+    """The statements REQINIT bans a flooding source with."""
+    return '\n'.join(l for l in antiflood_block().splitlines()
+                     if l.strip().startswith(('$sht(ipban=>', '$shtex(ipban=>')))
+
+
 def decline_block():
     """The real 603 reply code of failure_route[MANAGE_FAILURE], with
     $dlg_var swapped for $avp so it runs without a dialog."""
@@ -61,9 +75,11 @@ loadmodule "textops.so"
 loadmodule "sdpops.so"
 loadmodule "htable.so"
 modparam("htable", "htable", "codecpolicy=>size=4;autoexpire=0;")
+modparam("htable", "htable", "ipban=>size=4;autoexpire=300;")
 
 lcr.lnp_api_url = "http://lrn.example.net/" desc "test"
 lcr.lnp_api_key = "K3y&x=1" desc "test"
+rate_limiting.ipban_period = 120 desc "test"
 
 request_route {{
 	if (is_method("OPTIONS")) {{ sl_send_reply("200", "ready"); exit; }}
@@ -79,6 +95,10 @@ request_route {{
 	case "lnpurl":
 {lnp_url_statements()}
 		append_to_reply("X-Url: $var(lnp_url)\\r\\n");
+		break;
+	case "ipban":
+{pike_ban_statements()}
+		append_to_reply("X-Ban: [$sht(ipban=>$si)] [$shtex(ipban=>$si)]\\r\\n");
 		break;
 	case "stringcode":
 		# how MANAGE_REPLY stores the carrier's code: a string via pv_printf
@@ -184,6 +204,15 @@ class KamailioRoutes(unittest.TestCase):
         m = re.search(r'^' + re.escape(name) + r':\s?(.*)$', reply, re.M | re.I)
         return m.group(1).rstrip('\r') if m else None
 
+    # ------------------------------------------------------------ pike ban
+    def test_pike_ban_uses_ipban_period(self):
+        # the ban lasts rate_limiting.ipban_period (120 here), not the
+        # htable's autoexpire (300)
+        ban = self.header(self.send('INVITE', {'X-Test': 'ipban'}), 'X-Ban')
+        m = re.fullmatch(r'\[1\] \[(\d+)\]', ban or '')
+        self.assertIsNotNone(m, ban)
+        self.assertTrue(115 <= int(m.group(1)) <= 120, ban)
+
     # ------------------------------------------------------------ AMR-WB
     def test_amrwb_offers(self):
         expect = {
@@ -281,3 +310,14 @@ class KamailioRoutes(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AntifloodExemption(unittest.TestCase):
+    """Sources in the address table (carriers, PBXes) are not pike-counted."""
+
+    def test_antiflood_skips_allowed_sources(self):
+        block = antiflood_block()
+        self.assertIn('if (!isflagset(FLT_SRC_ALLOWED)) {', block)
+        self.assertLess(block.index('if (!isflagset(FLT_SRC_ALLOWED)) {'), block.index('pike_check_req()'))
+        # sht_setxi() ends the script on 5.8.3 (returns 0)
+        self.assertNotIn('sht_setxi("', block)
