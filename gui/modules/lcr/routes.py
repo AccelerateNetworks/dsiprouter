@@ -2587,7 +2587,11 @@ def save_lcr_settings():
         for key in ('lrn_api_url', 'lrn_api_key', 'lrn_enabled', 'lrn_cache_ttl'):
             # non-admins never see the key, so an empty value keeps the stored
             # one; only dsip_admin may change it
-            if key == 'lrn_api_key' and (not data.get(key) or not sessionHasRole(ADMIN_ROLES)):
+            # the key and the URL it is sent to are dsip_admin only: an
+            # engineer who could repoint the URL would receive the key
+            if key in ('lrn_api_key', 'lrn_api_url') and not sessionHasRole(ADMIN_ROLES):
+                continue
+            if key == 'lrn_api_key' and not data.get(key) and not data.get('clear_lrn_api_key'):
                 continue
             if key in data:
                 db.execute(text(

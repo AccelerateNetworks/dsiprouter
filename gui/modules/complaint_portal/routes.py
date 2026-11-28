@@ -405,6 +405,7 @@ def portal_login():
         # a portal login replaces any GUI session in this cookie: the two
         # must not mix (_portal_auth trusts a GUI session first)
         session.clear()
+        session.permanent = True
         session['complaint_user_gwgroupid'] = row.gwgroupid
         session['complaint_username']       = username
         return jsonify({'success': True})
@@ -586,7 +587,8 @@ def update_decline(decline_id):
         scope = ''
         if restriction:
             # a portal user may only touch declines of calls from its own group
-            scope = (' AND call_id IN (SELECT sip_call_id FROM cdrs WHERE src_gwgroupid = :gwg)')
+            scope = (' AND EXISTS (SELECT 1 FROM cdrs c WHERE c.sip_call_id = dsip_decline_log.call_id'
+                     ' AND c.src_gwgroupid = :gwg)')
             params['gwg'] = str(restriction)
         res = db.execute(text(f"UPDATE dsip_decline_log SET {', '.join(fields)} WHERE id = :id{scope}"), params)
         if restriction and getattr(res, 'rowcount', 1) == 0:
@@ -626,7 +628,8 @@ def bulk_handled():
         params = {f'id_{i}': v for i, v in enumerate(ids)}
         scope = ''
         if restriction:
-            scope = ' AND call_id IN (SELECT sip_call_id FROM cdrs WHERE src_gwgroupid = :gwg)'
+            scope = (' AND EXISTS (SELECT 1 FROM cdrs c WHERE c.sip_call_id = dsip_decline_log.call_id'
+                     ' AND c.src_gwgroupid = :gwg)')
             params['gwg'] = str(restriction)
         res = db.execute(text(f"UPDATE dsip_decline_log SET handled = 1 WHERE id IN ({placeholders}){scope}"), params)
         db.commit()

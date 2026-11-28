@@ -1541,6 +1541,12 @@ def updateEndpointGroups(gwgroupid=None):
                                     "db_password": fusionpbxdbpass}
                 if not fusionpbxdbpass:
                     del fusionpbx_fields["db_password"]  # keep the stored one
+                    # Without the password, a new host/user would send the
+                    # stored (hidden) password to wherever the caller points
+                    # it: only callers who may see the secret may change them.
+                    if not _maySeeSecrets():
+                        del fusionpbx_fields["db_host"]
+                        del fusionpbx_fields["db_username"]
                 if db.query(dSIPMultiDomainMapping).filter(dSIPMultiDomainMapping.pbx_id == gwgroupid).update(
                     fusionpbx_fields, synchronize_session=False):
                     pass

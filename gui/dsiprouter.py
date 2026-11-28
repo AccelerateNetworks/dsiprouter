@@ -183,7 +183,15 @@ def _refreshSessionRoles():
         if session.get('username') != settings.DSIP_USERNAME:
             session.clear()
         return
-    roles = lookupUserRoles(session.get('username'))
+    # static files and logout don't need fresh roles (and shouldn't cost a
+    # DB query each); a DB error fails closed to no roles
+    if request.endpoint in ('static', 'favicon', 'logout'):
+        return
+    try:
+        roles = lookupUserRoles(session.get('username'))
+    except Exception:
+        session['user_groups'] = []
+        return
     if roles is None and source == 'dsip_user':
         session.clear()  # account deleted
         return
@@ -314,22 +322,37 @@ def favicon():
 
 
 # ── GUI login helpers ────────────────────────────────────────────────────────
-# Failed GUI logins per username and per client IP, kept in memory (the GUI
-# runs as one bjoern process): 5 per user or 20 per IP in 15 minutes.
+# Failed GUI logins kept in memory (the GUI runs as one bjoern process):
+# 5 per (client IP, username) or 20 per client IP in 15 minutes. Keyed by
+# IP so a scanner can't lock the settings admin out from everywhere.
 _LOGIN_FAIL_WINDOW = 15 * 60
 _LOGIN_FAIL_MAX_USER = 5
 _LOGIN_FAIL_MAX_IP = 20
+_LOGIN_FAIL_MAX_KEYS = 10000
 _login_fails = {}
 _login_fails_lock = threading.Lock()
 
 
 def _loginKeys(username):
-    return ('user:' + str(username).lower(), 'ip:' + str(request.remote_addr))
+    ip = str(request.remote_addr)
+    return ('user:' + ip + ':' + str(username).lower(), 'ip:' + ip)
+
+
+def _pruneLoginFails(now):
+    """Drop expired entries so a username/IP spray can't grow memory forever."""
+    for key in list(_login_fails):
+        recent = [t for t in _login_fails[key] if now - t < _LOGIN_FAIL_WINDOW]
+        if recent:
+            _login_fails[key] = recent
+        else:
+            del _login_fails[key]
 
 
 def _loginThrottled(username):
-    now = time.time()
+    now = time.monotonic()
     with _login_fails_lock:
+        if len(_login_fails) > _LOGIN_FAIL_MAX_KEYS:
+            _pruneLoginFails(now)
         user_key, ip_key = _loginKeys(username)
         counts = []
         for key in (user_key, ip_key):
@@ -343,7 +366,7 @@ def _loginThrottled(username):
 
 
 def _loginFailed(username):
-    now = time.time()
+    now = time.monotonic()
     with _login_fails_lock:
         for key in _loginKeys(username):
             _login_fails.setdefault(key, []).append(now)
@@ -353,6 +376,7 @@ def _startGuiSession(username, groups, source):
     """Start a GUI session from a clean cookie (no fixation, no leftover
     complaint-portal keys). source: settings | module | dsip_user."""
     session.clear()
+    session.permanent = True  # clear() drops the flag set in before_request
     session['logged_in'] = True
     session['username'] = username
     session['user_groups'] = list(groups)

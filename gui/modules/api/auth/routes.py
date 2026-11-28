@@ -30,13 +30,17 @@ def _userDataError(data, updating=False):
     if 'username' in data or not updating:
         if not isinstance(data.get('username'), str) or not data.get('username').strip():
             return 'username is required'
-        if data['username'] == settings.DSIP_USERNAME:
+        if data['username'] != data['username'].strip():
+            return 'username must not start or end with spaces'
+        if data['username'].lower() == str(settings.DSIP_USERNAME).strip().lower():
             return 'username is reserved'
-    if 'roles' in data:
-        try:
+    try:
+        if 'roles' in data:
             formatRoleString(data.get('roles'))
-        except ValueError as ex:
-            return str(ex)
+        if 'domains' in data:
+            formatDomainString(data.get('domains'))
+    except ValueError as ex:
+        return str(ex)
     return None
 
 
