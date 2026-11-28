@@ -63,8 +63,12 @@ def _load_kamtls(tlscfg_path, certs_dir):
     stub_module('settings', KAM_TLSCFG_PATH=tlscfg_path, DSIP_CERTS_DIR=certs_dir)
     util = stub_module('util')
     util.__path__ = []
-    stub_module('util.networking', isValidHostname=isValidHostname,
-                hostToIP=lambda host: '192.0.2.10' if host.endswith('example.net') else None)
+    def hostToIP(host):
+        # the real helper raises a bare Exception when a name doesn't resolve
+        if host.endswith('example.net'):
+            return '192.0.2.10'
+        raise Exception('could not resolve ' + host)
+    stub_module('util.networking', isValidHostname=isValidHostname, hostToIP=hostToIP)
     spec = importlib.util.spec_from_file_location('kamtls_under_test', KAMTLS)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -99,6 +103,8 @@ class KamTls(unittest.TestCase):
             ('example.net', '192.0.2.1', 5061, 9),
             ('example.net', '192.0.2.1', None, 1),
             ('bad domain', '192.0.2.1', 5061, 1),
+            ('example.net', 12345, 5061, 1),
+            ('example.net', True, 5061, 1),
         ]
         for args in bad:
             with self.assertRaises(ValueError, msg=repr(args)):

@@ -91,9 +91,10 @@ def login():
         # constant time so the password length doesn't leak either.
         try:
             stored = AES_CTR.decrypt(existing_user.password, decode=False)
+            # inside the try too: a lone surrogate ("\ud800") fails to encode
+            provided_hash = hashlib.sha256(request_data['password'].encode('utf-8')).digest()
         except Exception:
             return jsonify(invalid[0]), invalid[1]
-        provided_hash = hashlib.sha256(request_data['password'].encode('utf-8')).digest()
         stored_hash = hashlib.sha256(stored).digest()
         if not hmac.compare_digest(provided_hash, stored_hash):
             return jsonify(invalid[0]), invalid[1]
