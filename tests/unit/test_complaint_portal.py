@@ -117,8 +117,11 @@ class FakeDB:
 
 def portal_app(db):
     stub_module('settings', COMPLAINT_NTFY_TOPIC_URL='')
+    roles = load_functions(os.path.join(GUI, 'shared.py'),
+                           ['WRITE_ROLES', 'ADMIN_ROLES', 'READ_METHODS', 'sessionHasRole', 'forkRoleCheck'],
+                           {'session': flask.session, 'request': flask.request, 'jsonify': flask.jsonify})
     stub_module('shared', IO=type('IO', (), {'printwarn': staticmethod(lambda m: None)}),
-                debugException=lambda e: None)
+                debugException=lambda e: None, forkRoleCheck=roles.forkRoleCheck)
     stub_module('database', DummySession=lambda: db, startSession=lambda: db)
     spec = importlib.util.spec_from_file_location('portal_routes', PORTAL)
     mod = importlib.util.module_from_spec(spec)
@@ -169,7 +172,27 @@ class EndpointAuth(unittest.TestCase):
         c, _ = self.client()
         with c.session_transaction() as s:
             s['logged_in'] = True
+            s['user_groups'] = ['dsip_admin']
         self.assertEqual(c.post('/complaints/lookup', json={'phone_number': '2065550199'}).status_code, 200)
+
+    def test_guest_gui_session_can_not_change_or_manage(self):
+        c, db = self.client()
+        with c.session_transaction() as s:
+            s['logged_in'] = True
+            s['user_groups'] = ['dsip_guest']
+        self.assertEqual(c.post('/complaints/report', json={'phone_number': '2065550199',
+                                                            'reason': 'never_rang'}).status_code, 403)
+        self.assertEqual(c.get('/complaints/users').status_code, 403)
+        self.assertEqual(c.post('/complaints/links', json={'gwgroupid': 28}).status_code, 403)
+        self.assertEqual(db.sql, [])
+
+    def test_engineer_can_not_manage_portal_accounts(self):
+        c, _ = self.client()
+        with c.session_transaction() as s:
+            s['logged_in'] = True
+            s['user_groups'] = ['dsip_engineer']
+        self.assertEqual(c.get('/complaints/users').status_code, 403)
+        self.assertEqual(c.delete('/complaints/links/1').status_code, 403)
 
     def test_report_scopes_callid_lookup(self):
         other_tenant = FakeRow(lrn='+12065550188', lcr_carrier='CarrierX', src_gwgroupid=99)

@@ -19,9 +19,18 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import settings
 from database import DummySession, startSession
-from shared import IO, debugException
+from shared import IO, debugException, forkRoleCheck
 
 complaint_portal = Blueprint('complaint_portal', __name__)
+
+
+@complaint_portal.before_request
+def _require_role():
+    """GUI sessions: portal users and magic links are admin-only; other
+    changes need a write role. Portal-user sessions are checked by
+    _portal_auth() in each route."""
+    return forkRoleCheck(admin_prefixes=('/complaints/users', '/complaints/links'),
+                         exempt_paths=('/complaints/login', '/complaints/logout'))
 
 _REASON_LABELS = {
     'rang_endlessly':   'Phone number rang endlessly',
@@ -337,7 +346,8 @@ def _login_succeeded(username):
 def _portal_auth():
     """Return (is_authed, gwgroupid_restriction).
 
-    Full admin login → (True, None) — unrestricted.
+    GUI login → (True, None) — unrestricted (writes are limited by role in
+    the blueprint's before_request hook).
     Complaint-portal user → (True, gwgroupid) — scoped to that group.
     Not logged in → (False, None).
     """
