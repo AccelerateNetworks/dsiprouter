@@ -855,7 +855,7 @@ function getIP() {
     fi
 
     if (( ${IPV6_ENABLED} == 1 )) && [[ -z "$IP" ]]; then
-		IP=$(ip -4 address show $INTERFACE | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
+		IP=$(ip -6 address show $INTERFACE scope global | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
     fi
 
     echo "$IP"
@@ -1002,7 +1002,8 @@ function getInternalCIDR() {
             INT_IP=$(cut -s -d'/' -f1 <<<"$CIDR")
             # some administrators will manage network routes external to the system and assign a /32 address to the interface
             # in this case we default to the corresponding RFC 1918 subnet for that address (the whole subnet)
-            if ipv4TestRFC1918 "$INT_IP"; then
+            # (only for a /32: upstream widened every RFC 1918 subnet, e.g. a /24 to all of 10.0.0.0/8)
+            if [[ "$CIDR" == */32 ]] && ipv4TestRFC1918 "$INT_IP"; then
                 for RFC1918_CIDR in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
                     if ipv4AddrInSubnet "$INT_IP" "$RFC1918_CIDR"; then
                         CIDR="$RFC1918_CIDR"
@@ -1020,7 +1021,7 @@ function getInternalCIDR() {
         fi
         # TODO: check for /128 addresses (similar to above for ipv4 addresses)
         if [[ -n "$INTERFACE" ]]; then
-            CIDR=$(ip -4 address show "$INTERFACE" | grep 'inet ' | awk '{print $2}' | head -1)
+            CIDR=$(ip -6 address show "$INTERFACE" scope global | grep 'inet6 ' | awk '{print $2}' | head -1)
         fi
     fi
 
