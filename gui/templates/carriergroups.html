@@ -48,9 +48,8 @@
         <td class='gwlist'>{{ row.gwlist|noneFilter() }}</td>
         <td class='authtype hide'>{{ row.r_username|noneFilter() }}</td>
         <td class='r_username hide'>{{ row.r_username|noneFilter() }}</td>
-        {% if 'dsip_admin' in user_groups %}
-        <td class='auth_password hide'>{{ row.auth_password|noneFilter() }}</td>
-        {% endif %}
+        {# carriergroups.js reads these cells by position: keep the cell, empty it for non-admins #}
+        <td class='auth_password hide'>{% if 'dsip_admin' in user_groups %}{{ row.auth_password|noneFilter() }}{% endif %}</td>
         <td class='auth_domain hide'>{{ row.r_domain|noneFilter() }}</td>
         <td class='auth_username hide'>{{ row.auth_username|noneFilter() }}</td>
         <td class='auth_proxy hide'>{{ row.auth_proxy|noneFilter() }}</td>

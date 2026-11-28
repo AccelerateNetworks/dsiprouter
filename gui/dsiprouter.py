@@ -10,6 +10,7 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 import os, json, urllib.parse, glob, datetime, csv, logging, signal, bjoern, secrets, subprocess, time
 import importlib.util
 import hashlib
+import threading
 from ansi2html import Ansi2HTMLConverter
 from copy import copy
 from functools import wraps
@@ -49,7 +50,7 @@ from modules.api.auth.routes import user
 from modules.enhanced_cdr.routes import enhanced_cdr
 from modules.lcr.routes import lcr
 from modules.complaint_portal.routes import complaint_portal
-from modules.api.auth.functions import getUserRoles
+from modules.api.auth.functions import getUserRoles, parseRoleString, lookupUserRoles
 from util.security import Credentials, urandomChars, AES_CTR
 from util.ipc import SETTINGS_SHMEM_NAME, STATE_SHMEM_NAME, createSharedMemoryDict, getSharedMemoryDict
 from util.parse_json import CreateEncoder
@@ -130,10 +131,63 @@ def before_request():
         app.permanent_session_lifetime = datetime.timedelta(minutes=settings.GUI_INACTIVE_TIMEOUT)
     session.modified = True
 
-    # fork pages in this file: OCN fraud blocks, escalations, registry and
-    # cert maps, call flags; writes need dsip_admin or dsip_engineer
-    if request.path.startswith(('/ocnfraud', '/ai-screening')):
-        return forkRoleCheck()
+    # Roles for every GUI session, then a default-deny write gate for the
+    # whole app: once dsip_user accounts can log in, a dsip_guest or a user
+    # with no role must not change routing, carriers, settings or services.
+    _refreshSessionRoles()
+    return forkRoleCheck(admin_prefixes=GUI_ADMIN_PREFIXES, exempt_endpoints=GUI_EXEMPT_ENDPOINTS,
+                         read_endpoints=GUI_READ_POST_ENDPOINTS, write_prefixes=GUI_WRITE_PREFIXES)
+
+
+# dsip_admin only, any method: backups, upgrades, service restarts, licenses,
+# settings.py rewrites (teleblock/transnexus/stirshaken pages), user and
+# complaint-portal account management
+GUI_ADMIN_PREFIXES = (
+    '/backupandrestore', '/upgrade', '/api/v1/backupandrestore',
+    '/api/v1/reload/dsiprouter', '/licensing', '/api/v1/licensing',
+    '/teleblock', '/transnexus', '/stirshaken',
+    '/api/v1/auth/user', '/complaints/users', '/complaints/links',
+)
+# need a write role even for GET: lease minting (a GET that creates an
+# endpoint and SIP credentials), call recordings (presigned URLs), paid LRN
+# dips, outbound ipinfo lookups
+GUI_WRITE_PREFIXES = (
+    '/api/v1/lease', '/enhanced-cdrs/api/recording', '/enhanced-cdrs/api/recordings',
+    '/lcr/lrn_lookup', '/lcr/cost', '/complaints/media-ips',
+)
+# POST routes that only read
+GUI_READ_POST_ENDPOINTS = (
+    'enhanced_cdr.getEnhancedCDRS', 'enhanced_cdr.getCdrFilterValues',
+)
+GUI_EXEMPT_ENDPOINTS = (
+    'login', 'logout', 'complaint_portal.portal_login', 'complaint_portal.portal_logout',
+)
+
+
+def _refreshSessionRoles():
+    """Keep session['user_groups'] current: roles live in a signed client
+    cookie, so a demoted or deleted dsip_user would otherwise keep them
+    until the session expires."""
+    if not session.get('logged_in'):
+        return
+    source = session.get('auth_source')
+    if source is None:
+        # cookie from before roles existed: only the settings admin had one
+        if session.get('username') == settings.DSIP_USERNAME:
+            session['user_groups'] = ['dsip_admin']
+            session['auth_source'] = 'settings'
+        else:
+            session.clear()
+        return
+    if source == 'settings':
+        if session.get('username') != settings.DSIP_USERNAME:
+            session.clear()
+        return
+    roles = lookupUserRoles(session.get('username'))
+    if roles is None and source == 'dsip_user':
+        session.clear()  # account deleted
+        return
+    session['user_groups'] = roles or []
 
 
 # DEPRECATED: overridden by csrf.exempt(api), need to revist this, marked for review in v0.80
@@ -174,28 +228,6 @@ def displayError():
     return showError(type, code, msg)
 
 
-@app.route('/backupandrestore')
-@require_permissions(['dsip_admin'])
-def backupandrestore():
-    try:
-        if (settings.DEBUG):
-            debugEndpoint()
-
-        if not session.get('logged_in'):
-            return render_template('index.html', version=settings.VERSION)
-        else:
-            action = request.args.get('action')
-            return render_template('backupandrestore.html', show_add_onload=action, version=settings.VERSION)
-
-    except http_exceptions.HTTPException as ex:
-        debugException(ex)
-        return showError(type='http', code=ex.code, msg=ex.description)
-    except Exception as ex:
-        debugException(ex, log_ex=False, print_ex=True, showstack=False)
-        error = "server"
-        return showError(type=error)
-
-
 def has_permissions(required_groups):
     """
     Check whether the session user has one of the given roles.
@@ -229,6 +261,28 @@ def require_permissions(required_groups):
     return decorator
 
 
+@app.route('/backupandrestore')
+@require_permissions(['dsip_admin'])
+def backupandrestore():
+    try:
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        if not session.get('logged_in'):
+            return render_template('index.html', version=settings.VERSION)
+        else:
+            action = request.args.get('action')
+            return render_template('backupandrestore.html', show_add_onload=action, version=settings.VERSION)
+
+    except http_exceptions.HTTPException as ex:
+        debugException(ex)
+        return showError(type='http', code=ex.code, msg=ex.description)
+    except Exception as ex:
+        debugException(ex, log_ex=False, print_ex=True, showstack=False)
+        error = "server"
+        return showError(type=error)
+
+
 @app.route('/certificates')
 @require_permissions(['dsip_admin', 'dsip_engineer'])
 def certificates():
@@ -258,6 +312,59 @@ def favicon():
         'favicon.ico', mimetype='image/vnd.microsoft.icon')
 
 
+
+# ── GUI login helpers ────────────────────────────────────────────────────────
+# Failed GUI logins per username and per client IP, kept in memory (the GUI
+# runs as one bjoern process): 5 per user or 20 per IP in 15 minutes.
+_LOGIN_FAIL_WINDOW = 15 * 60
+_LOGIN_FAIL_MAX_USER = 5
+_LOGIN_FAIL_MAX_IP = 20
+_login_fails = {}
+_login_fails_lock = threading.Lock()
+
+
+def _loginKeys(username):
+    return ('user:' + str(username).lower(), 'ip:' + str(request.remote_addr))
+
+
+def _loginThrottled(username):
+    now = time.time()
+    with _login_fails_lock:
+        user_key, ip_key = _loginKeys(username)
+        counts = []
+        for key in (user_key, ip_key):
+            recent = [t for t in _login_fails.get(key, []) if now - t < _LOGIN_FAIL_WINDOW]
+            if recent:
+                _login_fails[key] = recent
+            else:
+                _login_fails.pop(key, None)
+            counts.append(len(recent))
+    return counts[0] >= _LOGIN_FAIL_MAX_USER or counts[1] >= _LOGIN_FAIL_MAX_IP
+
+
+def _loginFailed(username):
+    now = time.time()
+    with _login_fails_lock:
+        for key in _loginKeys(username):
+            _login_fails.setdefault(key, []).append(now)
+
+
+def _startGuiSession(username, groups, source):
+    """Start a GUI session from a clean cookie (no fixation, no leftover
+    complaint-portal keys). source: settings | module | dsip_user."""
+    session.clear()
+    session['logged_in'] = True
+    session['username'] = username
+    session['user_groups'] = list(groups)
+    session['auth_source'] = source
+    _login_fails_clear(username)
+
+
+def _login_fails_clear(username):
+    with _login_fails_lock:
+        _login_fails.pop(_loginKeys(username)[0], None)
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     try:
@@ -280,6 +387,10 @@ def login():
             settings.DSIP_USERNAME = os.getenv('DSIP_USERNAME', settings.DSIP_USERNAME)
             settings.DSIP_PASSWORD = os.getenv('DSIP_PASSWORD', settings.DSIP_PASSWORD)
 
+        if _loginThrottled(form['username']):
+            flash('Too many failed logins, try again later')
+            return redirect(url_for('index'))
+
         # if username valid, hash password and compare with stored password
         if form['username'] == settings.DSIP_USERNAME:
             if isinstance(settings.DSIP_PASSWORD, bytes):
@@ -288,17 +399,17 @@ def login():
                 pwcheck = form['password']
 
             if secrets.compare_digest(pwcheck, settings.DSIP_PASSWORD):
-                session['logged_in'] = True
-                session['username'] = form['username']
-                session['user_groups'] = ['dsip_admin']
+                _startGuiSession(form['username'], ['dsip_admin'], 'settings')
                 return redirect(url_for('index'))
-       
+            # the settings admin's name never falls through to other logins
+            _loginFailed(form['username'])
+            flash('Wrong Username or Password')
+            return redirect(url_for('index'))
+
         # Check for user in other auth modules
         for auth_mod in auth_modules:
             if auth_mod.authenticate(form['username'], form['password']):
-                session['logged_in'] = True
-                session['username'] = form['username']
-                session['user_groups'] = getUserRoles(form['username'])
+                _startGuiSession(form['username'], getUserRoles(form['username']), 'module')
                 return redirect(url_for('index'))
 
         # Authenticate against the dsip_user table (multi-user support)
@@ -316,14 +427,13 @@ def login():
                 except Exception:
                     stored, provided = None, b''
                 if stored is not None and secrets.compare_digest(stored, provided):
-                    session['logged_in'] = True
-                    session['username'] = form['username']
-                    session['user_groups'] = getUserRoles(form['username'])
+                    _startGuiSession(form['username'], parseRoleString(db_user.roles), 'dsip_user')
                     return redirect(url_for('index'))
         finally:
             db.close()
 
         # if we got here auth failed
+        _loginFailed(form['username'])
         flash('Wrong Username or Password')
         return redirect(url_for('index'))
 
@@ -342,9 +452,8 @@ def logout():
         if (settings.DEBUG):
             debugEndpoint()
 
-        session.pop('logged_in', None)
-        session.pop('username', None)
-        session.pop('user_groups', None)
+        # also drops any complaint-portal session in the same cookie
+        session.clear()
         return redirect(url_for('index'))
 
     except http_exceptions.HTTPException as ex:
@@ -3319,7 +3428,7 @@ def injectGlobals():
         'settings': settings,
         'state': state,
         'licenseValid': lambda tag: getLicenseStatusFromStateDict(state['dsip_license_store'], tag),
-        'user_groups': session.get('user_groups', [])
+        'user_groups': session.get('user_groups') or []
     }
 
 

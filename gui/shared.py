@@ -28,20 +28,38 @@ def sessionHasRole(roles):
     return bool(set(session.get('user_groups') or []).intersection(roles))
 
 
-def forkRoleCheck(admin_prefixes=(), exempt_paths=()):
-    """
-    Role check for a fork module's before_request hook, GUI sessions only.
+def _underPath(path, prefixes):
+    """Whether path is one of prefixes or below one, on segment boundaries."""
+    path = path.rstrip('/') or '/'
+    for p in prefixes:
+        p = p.rstrip('/') or '/'
+        if path == p or path.startswith(p + '/'):
+            return True
+    return False
 
-    Returns None when the request may go on, else a 403 JSON response:
-    paths under admin_prefixes need dsip_admin for any method; any other
-    request that is not a read needs dsip_admin or dsip_engineer.
-    Requests without a GUI session are left to the route's own checks.
+
+def forkRoleCheck(admin_prefixes=(), exempt_endpoints=(), read_endpoints=(), write_prefixes=()):
     """
-    if not session.get('logged_in') or request.path in exempt_paths:
+    Role check for a before_request hook, GUI sessions only.
+
+    Returns None when the request may go on, else a 403 JSON response.
+    - exempt_endpoints: always allowed (login/logout)
+    - admin_prefixes: dsip_admin only, any method
+    - write_prefixes: need a write role even for GET (state-changing or
+      costly reads: lease minting, recordings, paid LRN dips)
+    - read_endpoints: endpoints that read with POST, open to any login
+    - otherwise reads are open to any login and everything else needs
+      dsip_admin or dsip_engineer
+    Requests without a GUI session are left to the route's own checks
+    (API token callers, complaint-portal users).
+    """
+    if not session.get('logged_in') or request.endpoint in exempt_endpoints:
         return None
-    if any(request.path == p or request.path.startswith(p + '/') for p in admin_prefixes):
+    if _underPath(request.path, admin_prefixes):
         allowed = sessionHasRole(ADMIN_ROLES)
-    elif request.method in READ_METHODS:
+    elif _underPath(request.path, write_prefixes):
+        allowed = sessionHasRole(WRITE_ROLES)
+    elif request.method in READ_METHODS or request.endpoint in read_endpoints:
         allowed = True
     else:
         allowed = sessionHasRole(WRITE_ROLES)

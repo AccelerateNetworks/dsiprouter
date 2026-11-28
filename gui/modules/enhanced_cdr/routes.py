@@ -19,11 +19,10 @@ enhanced_cdr = Blueprint('enhanced_cdr', __name__)
 @enhanced_cdr.before_request
 def _require_role():
     """Reads for any login; label, override, decline-log and FAS changes need a write role.
-    Some reads are POST (CDR and filter-value queries, recording batch)."""
-    if request.path.startswith(('/enhanced-cdrs/api/cdrs/', '/enhanced-cdrs/api/filter-values/')) \
-            or request.path == '/enhanced-cdrs/api/recordings/batch':
-        return None
-    return forkRoleCheck()
+    The CDR and filter-value queries read with POST. Recordings (presigned
+    URLs) need a write role."""
+    return forkRoleCheck(read_endpoints=('enhanced_cdr.getEnhancedCDRS', 'enhanced_cdr.getCdrFilterValues'),
+                         write_prefixes=('/enhanced-cdrs/api/recording', '/enhanced-cdrs/api/recordings'))
 
 _lrn_carrier_cache = {}   # npanxx (6-digit str) → dict or None (None = lookup failed)
 

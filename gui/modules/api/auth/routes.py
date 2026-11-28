@@ -11,11 +11,33 @@ from util.security import AES_CTR
 from shared import debugEndpoint, StatusCodes, getRequestData
 from database import DummySession, startSession, dSIPUser
 from modules.api.api_functions import showApiError, createApiResponse, api_security
-from modules.api.auth.functions import addDSIPUser, formatRoleString, getUserRoles
+from modules.api.auth.functions import addDSIPUser, formatRoleString, formatDomainString, getUserRoles, \
+    parseRoleString
 from util.ipc import STATE_SHMEM_NAME, getSharedMemoryDict
 import settings
 
 user = Blueprint('user', __name__)
+
+
+def _userDataError(data, updating=False):
+    """Why a create/update request can't be stored, or None.
+
+    Refuses a username equal to the settings admin's (that name always
+    logs in as dsip_admin through settings.py, so a dsip_user row with the
+    same name would be a second password for it) and unknown roles."""
+    if not isinstance(data, dict):
+        return 'Request body must be an object'
+    if 'username' in data or not updating:
+        if not isinstance(data.get('username'), str) or not data.get('username').strip():
+            return 'username is required'
+        if data['username'] == settings.DSIP_USERNAME:
+            return 'username is reserved'
+    if 'roles' in data:
+        try:
+            formatRoleString(data.get('roles'))
+        except ValueError as ex:
+            return str(ex)
+    return None
 
 
 def _without_password(data):
@@ -31,10 +53,8 @@ def users_admin_required(func):
     Only admins may manage users through a GUI session, the Users page is admin only too.
     API token callers are already checked by api_security and keep full access like the rest of the API.
 
-    Fork note: our GUI login does not set session['user_groups'] yet (that
-    comes with upstream's roles, step 2 of docs/site-ops/UPSTREAM_0794_PLAN.md),
-    so every GUI session is refused here until then. Nothing in our GUI calls
-    the user API.
+    GUI sessions carry their roles in session['user_groups'] (set at login
+    and refreshed on every request from dsip_user).
     """
     @wraps(func)
     def wrapper(*args, **kwargs):
@@ -140,6 +160,9 @@ def createUser():
 
         # get request data
         request_data = getRequestData()
+        problem = _userDataError(request_data)
+        if problem:
+            return jsonify({'error': 'Invalid Request', 'msg': problem}), StatusCodes.HTTP_BAD_REQUEST
 
         db = startSession()
 
@@ -192,7 +215,7 @@ def listUsers():
                     "username": the_user.username,
                     "firstname": the_user.firstname,
                     "lastname": the_user.lastname,
-                    "roles": getUserRoles(the_user.username),
+                    "roles": parseRoleString(the_user.roles),
                     "domains": []
                 }
             )
@@ -239,7 +262,7 @@ def getUser(id=None):
                 "username": existing_user.username,
                 "firstname": existing_user.firstname,
                 "lastname": existing_user.lastname,
-                "roles": getUserRoles(existing_user.username),
+                "roles": parseRoleString(existing_user.roles),
                 "domains": []
             }
             return jsonify(response_payload), StatusCodes.HTTP_OK
@@ -281,6 +304,9 @@ def updateUser(id=None):
 
         # get request data
         request_data = getRequestData()
+        problem = _userDataError(request_data, updating=True)
+        if problem:
+            return jsonify({'error': 'Invalid Request', 'msg': problem}), StatusCodes.HTTP_BAD_REQUEST
 
         db = startSession()
 
@@ -299,7 +325,7 @@ def updateUser(id=None):
             if 'roles' in request_data:
                 existing_user.roles = formatRoleString(request_data.get('roles'))
             if 'domains' in request_data:
-                existing_user.domains = formatRoleString(request_data.get('domains'))
+                existing_user.domains = formatDomainString(request_data.get('domains'))
             db.commit()
 
             response_payload = {"message": 'User updated successfully', 'data': {
@@ -307,7 +333,7 @@ def updateUser(id=None):
                 "username": existing_user.username,
                 "firstname": existing_user.firstname,
                 "lastname": existing_user.lastname,
-                "roles": getUserRoles(existing_user.username),
+                "roles": parseRoleString(existing_user.roles),
                 "domains": []
             }}
 
