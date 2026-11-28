@@ -811,7 +811,7 @@ function updateDsiprouterConfigRuntimeSettings() {
     (( ${DEBUG} == 1 )) && VALUE='True'
     # as the config owner: root running sed -i in the dsiprouter user's
     # directory would follow a settings.py symlink to any root-readable file
-    withConfigOwner bash -c 'setConfigAttrib DEBUG "$1" "$2"' _ "$VALUE" "${DSIP_CONFIG_FILE}"
+    withConfigOwner sed -i -r -e "s|^DEBUG[ \t]*=[ \t]*.*|DEBUG = ${VALUE}|" "${DSIP_CONFIG_FILE}"
 }
 
 function updateDsiprouterStartup {
@@ -974,6 +974,7 @@ function updateKamailioConfig() {
     local HOMER_HEP_HOST=${HOMER_HEP_HOST:-$(getConfigAttrib 'HOMER_HEP_HOST' ${DSIP_CONFIG_FILE})}
     local HOMER_HEP_PORT=${HOMER_HEP_PORT:-$(getConfigAttrib 'HOMER_HEP_PORT' ${DSIP_CONFIG_FILE})}
     local NETWORK_MODE=${NETWORK_MODE:-$(getConfigAttrib 'NETWORK_MODE' ${DSIP_CONFIG_FILE})}
+    [[ "$NETWORK_MODE" =~ ^[012]$ ]] || NETWORK_MODE=0
     local RTPENGINE_URI=${RTPENGINE_URI:-$(getConfigAttrib 'RTPENGINE_URI' ${DSIP_CONFIG_FILE})}
     local RTPENGINE_HOST=$(cut -s -d ':' -f 2 <<<"$RTPENGINE_URI")
 

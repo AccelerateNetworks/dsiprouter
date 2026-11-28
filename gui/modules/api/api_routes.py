@@ -92,6 +92,11 @@ def handleReloadDsiprouter():
         if (settings.DEBUG):
             debugEndpoint()
 
+        # the flag is cleared when the GUI restarts; if the restart handler is
+        # no longer running and we are still here, the restart failed
+        if getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing'] and not isRequestOngoing('restart'):
+            getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing'] = False
+
         # check on a current reload
         if request.method == 'GET':
             if getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing']:
@@ -107,10 +112,6 @@ def handleReloadDsiprouter():
             )
         # try the reload
         elif request.method == 'POST':
-            # the flag is cleared when the GUI restarts; if the restart handler
-            # is no longer running and we are still here, the restart failed
-            if getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing'] and not isRequestOngoing('restart'):
-                getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing'] = False
             if getSharedMemoryDict(STATE_SHMEM_NAME)['dsip_reload_ongoing']:
                 return createApiResponse(
                     msg='dSIPRouter reload in progress',

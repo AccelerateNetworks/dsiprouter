@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/dsiprouter/venv/bin/python
 """
 Match dsiprouter calls (cdrs) to their FusionPBX (pbx.example.net) call recording
 in DigitalOcean Spaces, writing the result to dsip_call_recordings for Enhanced CDRs
@@ -28,7 +28,7 @@ get a recording link until tomorrow morning at the earliest -- this is expected,
 not a failure to match.
 
 Intended to run every 15 minutes via cron:
-  */15 * * * *  /usr/bin/python3 /opt/dsiprouter/scripts/fusionpbx_recording_match.py
+  */15 * * * *  /opt/dsiprouter/venv/bin/python /opt/dsiprouter/scripts/fusionpbx_recording_match.py  (as the dsiprouter user)
 """
 import fcntl
 import subprocess
