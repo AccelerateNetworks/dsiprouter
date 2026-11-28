@@ -58,9 +58,13 @@ class SessionRoles(unittest.TestCase):
         self.app.secret_key = 'test'
         self.users = {}
         settings = types.SimpleNamespace(DSIP_USERNAME='admin')
+        def lookup(u):
+            if u == 'dberror':
+                raise RuntimeError('db down')
+            return self.users.get(u)
         ns = load_functions(DSIPROUTER, ['_refreshSessionRoles'], {
-            'session': flask.session, 'settings': settings,
-            'lookupUserRoles': lambda u: self.users.get(u)})
+            'session': flask.session, 'settings': settings, 'request': flask.request,
+            'lookupUserRoles': lookup})
         self.refresh = ns._refreshSessionRoles
 
     def run_with(self, **sess):
@@ -89,6 +93,10 @@ class SessionRoles(unittest.TestCase):
         self.assertEqual(self.run_with(logged_in=True, username='old-admin', auth_source='settings',
                                        user_groups=['dsip_admin']), {})
 
+    def test_db_error_fails_closed(self):
+        s = self.run_with(logged_in=True, username='dberror', auth_source='dsip_user', user_groups=['dsip_admin'])
+        self.assertEqual(s['user_groups'], [])
+
     def test_no_session_untouched(self):
         self.assertEqual(self.run_with(complaint_user_gwgroupid=28), {'complaint_user_gwgroupid': 28})
 
@@ -100,20 +108,31 @@ class LoginThrottle(unittest.TestCase):
         import threading
         self.app = flask.Flask(__name__)
         self.ns = load_functions(DSIPROUTER, [
-            '_LOGIN_FAIL_WINDOW', '_LOGIN_FAIL_MAX_USER', '_LOGIN_FAIL_MAX_IP', '_login_fails',
-            '_login_fails_lock', '_loginKeys', '_loginThrottled', '_loginFailed'],
+            '_LOGIN_FAIL_WINDOW', '_LOGIN_FAIL_MAX_USER', '_LOGIN_FAIL_MAX_IP', '_LOGIN_FAIL_MAX_KEYS',
+            '_login_fails', '_login_fails_lock', '_loginKeys', '_pruneLoginFails', '_loginThrottled',
+            '_loginFailed'],
             {'threading': threading, 'time': time, 'request': flask.request})
 
     def call(self, fn, user, ip='192.0.2.1'):
         with self.app.test_request_context('/login', method='POST', environ_base={'REMOTE_ADDR': ip}):
             return fn(user)
 
-    def test_five_failures_lock_the_user(self):
+    def test_five_failures_lock_the_user_from_that_ip_only(self):
+        """A scanner guessing the admin's name must not lock the admin out
+        from everywhere."""
         for _ in range(5):
             self.assertFalse(self.call(self.ns._loginThrottled, 'alice'))
             self.call(self.ns._loginFailed, 'alice')
-        self.assertTrue(self.call(self.ns._loginThrottled, 'alice', ip='192.0.2.99'))
-        self.assertTrue(self.call(self.ns._loginThrottled, 'ALICE', ip='192.0.2.99'))
+        self.assertTrue(self.call(self.ns._loginThrottled, 'alice'))
+        self.assertTrue(self.call(self.ns._loginThrottled, 'ALICE'))
+        self.assertFalse(self.call(self.ns._loginThrottled, 'alice', ip='192.0.2.99'))
+
+    def test_expired_entries_are_pruned(self):
+        self.ns._login_fails['ip:198.51.100.1'] = [time.monotonic() - 10 * 3600]
+        self.ns._login_fails['ip:198.51.100.2'] = [time.monotonic()]
+        self.ns._pruneLoginFails(time.monotonic())
+        self.assertNotIn('ip:198.51.100.1', self.ns._login_fails)
+        self.assertIn('ip:198.51.100.2', self.ns._login_fails)
 
     def test_twenty_failures_lock_the_ip(self):
         for i in range(20):
