@@ -47,6 +47,8 @@ class NoRoot(unittest.TestCase):
         for v in ('v1', 'v2'):
             unit = open(os.path.join(REPO, 'kamailio', 'systemd', f'kamailio-{v}.service')).read()
             self.assertNotRegex(unit, r'(?m)^AmbientCapabilities=.*CAP_CHOWN', v)
+            # installed as a drop-in: must reset the package unit's capability
+            self.assertRegex(unit, r'(?m)^AmbientCapabilities=$', v)
 
     def test_cli_stays_a_symlink(self):
         """DSIP_PROJECT_DIR is found with readlink -f "$0": a copy in
