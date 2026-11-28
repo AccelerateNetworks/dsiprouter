@@ -30,7 +30,7 @@ with open(KAMCFG) as _f:
 def lnp_url_statements():
     """The URL-building statements of route[LCR_LNP_QUERY], verbatim."""
     block = extract_route(LCR, 'LCR_LNP_QUERY')
-    start = block.index('$var(lnp_base) = $sel(cfg_get.lcr.lnp_api_url);')
+    start = block.index('$var(lnp_base) = $ccp(lcr.lnp_api_url);')
     end = block.index('+ "&format=json";') + len('+ "&format=json";')
     return block[start:end]
 
