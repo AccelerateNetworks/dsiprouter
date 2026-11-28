@@ -31,6 +31,9 @@ RuntimeDirectoryMode=0770
 # no AmbientCapabilities=CAP_CHOWN: kamailio.cfg is writable by the dsiprouter
 # user, and anything the config starts (exec module) would inherit the
 # capability and could take over root-owned files
+# This file is installed as a drop-in over the package's kamailio.service,
+# which grants CAP_CHOWN: the empty assignment clears it.
+AmbientCapabilities=
 
 [Install]
 WantedBy=
