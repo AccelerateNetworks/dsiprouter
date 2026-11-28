@@ -232,8 +232,11 @@ def normalizeDomainProfile(domain, ip, port, server_name_mode):
         raise ValueError('domain is not a valid hostname')
 
     # TLS config does not accept hostnames, resolve IP if needed
-    if ip is None or len(ip) == 0:
-        ip = hostToIP(domain)
+    if ip is None or ip == '':
+        try:
+            ip = hostToIP(domain)
+        except Exception as ex:
+            raise ValueError('ip could not be resolved from the domain') from ex
     if not isinstance(ip, str):
         raise ValueError('ip is not a valid address')
     ip = ip.strip('[]')

@@ -3289,7 +3289,7 @@ def createCertificate():
             kamtls.normalizeDomainProfile(domain, ip, port, server_name_mode)
             if replace_default_cert != True:
                 letsencrypt.domainCertDir(domain)
-        except ValueError:
+        except (ValueError, TypeError):
             raise http_exceptions.BadRequest("Request Arguments for the certificate are Not Valid")
         cert = request_payload['cert'] if 'cert' in request_payload else None
         email = request_payload['email'] if 'email' in request_payload else "admin@" + settings.DEFAULT_AUTH_DOMAIN
@@ -3321,19 +3321,21 @@ def createCertificate():
             # Update
             db.query(dSIPCertificates).filter(dSIPCertificates.domain == domain).update(
                 {'email': email, 'type': type, 'cert': cert_base64, 'key': key_base64})
-            db.commit()
-            # Update the Kamailio TLS Configuration
+            # Update the Kamailio TLS Configuration, then commit: a failure
+            # here rolls the row back instead of leaving it without a profile
             if not kamtls.updateCustomTLSConfig(domain, ip, port, server_name_mode):
                 raise Exception('Failed to add Certificate to Kamailio')
+            db.commit()
 
         else:
             # Store a new Certificate in dSIPCertificate Table
             certificate = dSIPCertificates(domain, type, email, cert_base64, key_base64)
             db.add(certificate)
-            db.commit()
-            # Write the Kamailio TLS Configuration
+            db.flush()
+            # Write the Kamailio TLS Configuration, then commit
             if not kamtls.addCustomTLSConfig(domain, ip, port, server_name_mode):
                 raise Exception('Failed to add Certificate to Kamailio')
+            db.commit()
 
         getSharedMemoryDict(STATE_SHMEM_NAME)['kam_reload_required'] = True
         return createApiResponse(

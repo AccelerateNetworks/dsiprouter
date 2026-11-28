@@ -124,6 +124,10 @@ def perform_http01(client_acme, challb, orderr):
 
 def generateCertificate(domain, notification_email, directory_url=DIRECTORY_URL_PROD, cert_dir=None, debug=None,
                         default=None):
+    # Refuse an unsafe domain before any ACME work (raises ValueError)
+    if default != True:
+        domainCertDir(domain, cert_dir)
+
     # Create account key
     acc_key = jose.JWKRSA(
         key=rsa.generate_private_key(public_exponent=65537,
