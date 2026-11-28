@@ -26,3 +26,5 @@ lrn-api-id
 privkey
 *.pem
 *.key
+__pycache__/
+*.pyc
