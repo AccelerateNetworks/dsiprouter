@@ -20,7 +20,9 @@ ExecStartPre=/usr/bin/dsiprouter chown -certs -kamailio
 ExecStart=/usr/sbin/kamailio -P $PIDFILE -f $CFGFILE -m $SHM_MEMORY -M $PKG_MEMORY --atexit=no
 Restart=on-failure
 # necessary for chown of control files e.g. for jsonrpcs and ctl modules
-AmbientCapabilities=CAP_CHOWN
+# no AmbientCapabilities=CAP_CHOWN: kamailio.cfg is writable by the dsiprouter
+# user, and anything the config starts (exec module) would inherit the
+# capability and could take over root-owned files
 
 [Install]
 WantedBy=multi-user.target

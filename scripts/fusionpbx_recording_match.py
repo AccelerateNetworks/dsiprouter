@@ -42,8 +42,12 @@ from datetime import datetime
 sys.path.insert(0, "/opt/dsiprouter/gui")
 sys.path.insert(0, "/etc/dsiprouter/gui")
 import settings  # noqa: E402
+# kamailio DB credentials in a private option file: this job runs as the
+# dsiprouter user, not as root (root's socket login doesn't apply)
+from util.kamdb_backup import clientConfig  # noqa: E402
 
-LOCK_FILE = "/tmp/.fusionpbx_recording_match.lock"
+# not in /tmp: a lock left there by root can't be reopened by another user
+LOCK_FILE = "/run/dsiprouter/.fusionpbx_recording_match.lock"
 SUBPROC_TIMEOUT = 60
 
 # pbx's archive job runs at 3am Pacific; a call from yesterday or earlier is safe
@@ -63,18 +67,21 @@ def _log(msg):
 
 
 def _run_sql(sql, timeout=SUBPROC_TIMEOUT):
-    proc = subprocess.run(
-        ["mysql", "kamailio"], input=sql, capture_output=True, text=True, timeout=timeout
-    )
+    with clientConfig() as cnf:
+        proc = subprocess.run(
+            ["mysql", f"--defaults-extra-file={cnf}", settings.KAM_DB_NAME], input=sql,
+            capture_output=True, text=True, timeout=timeout
+        )
     if proc.returncode != 0:
         raise RuntimeError(f"mysql exited {proc.returncode}: {proc.stderr}")
 
 
 def _query(sql, timeout=SUBPROC_TIMEOUT):
-    proc = subprocess.run(
-        ["mysql", "-N", "-B", "--raw", "kamailio"], input=sql,
-        capture_output=True, text=True, timeout=timeout
-    )
+    with clientConfig() as cnf:
+        proc = subprocess.run(
+            ["mysql", f"--defaults-extra-file={cnf}", "-N", "-B", "--raw", settings.KAM_DB_NAME], input=sql,
+            capture_output=True, text=True, timeout=timeout
+        )
     if proc.returncode != 0:
         raise RuntimeError(f"mysql exited {proc.returncode}: {proc.stderr}")
     rows = []

@@ -43,6 +43,26 @@ class NoRoot(unittest.TestCase):
         self.assertNotRegex(settings, r'(?m)^GIT_REPO_URL\s*=')
         self.assertNotRegex(settings, r'(?m)^GIT_RELEASE_URL\s*=')
 
+    def test_kamailio_units_have_no_chown_capability(self):
+        for v in ('v1', 'v2'):
+            unit = open(os.path.join(REPO, 'kamailio', 'systemd', f'kamailio-{v}.service')).read()
+            self.assertNotRegex(unit, r'(?m)^AmbientCapabilities=.*CAP_CHOWN', v)
+
+    def test_cli_stays_a_symlink(self):
+        """DSIP_PROJECT_DIR is found with readlink -f "$0": a copy in
+        /usr/bin breaks the request handlers and service hooks."""
+        sh = open(os.path.join(REPO, 'dsiprouter.sh')).read()
+        self.assertIn('ln -sfn ${DSIP_PROJECT_DIR}/dsiprouter.sh /usr/bin/dsiprouter', sh)
+        self.assertNotRegex(sh, r'install [^\n]*dsiprouter\.sh /usr/bin/dsiprouter')
+
+    def test_values_from_settings_never_reach_bash_arithmetic_unchecked(self):
+        sh = open(os.path.join(REPO, 'dsiprouter.sh')).read()
+        self.assertIn('if [[ ! "$NETWORK_MODE" =~ ^[012]$ ]]; then', sh)
+        self.assertNotIn('(( ${DEFAULT_CERT_UPLOADED', sh)
+        lib = open(os.path.join(REPO, 'dsiprouter', 'dsip_lib.sh')).read()
+        self.assertNotIn("PK_FILE=$(getConfigAttrib 'DSIP_PRIV_KEY'", lib)
+        self.assertIn('[[ "$KAM_DB_USER" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1', lib)
+
 
 if __name__ == '__main__':
     unittest.main()
