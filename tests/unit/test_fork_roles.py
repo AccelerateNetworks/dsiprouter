@@ -59,18 +59,45 @@ class Wiring(unittest.TestCase):
         self.assertIn("'/complaints/users'", body)
         self.assertIn("'/complaints/links'", body)
 
-    def test_app_hook_covers_every_fork_page_in_dsiprouter(self):
+    def test_app_hook_gates_every_request(self):
+        """The app-level hook runs for every request (no path filter), so
+        every write in the app, upstream core included, needs a write role."""
         hook = ''.join(_before_request_bodies(DSIPROUTER, 'app'))
-        self.assertIn('forkRoleCheck(', hook)
-        for prefix in FORK_PREFIXES:
-            self.assertIn(repr(prefix), hook)
-        # every write route our fork added to dsiprouter.py sits under a covered prefix
-        base = open(DSIPROUTER).read()
-        writes = [p for p, methods, _ in _routes(DSIPROUTER)
-                  if set(methods) - {'GET', 'HEAD', 'OPTIONS'} and re.match(r'/(ocnfraud|ai-screening)', p)]
-        self.assertGreater(len(writes), 10)
-        for p in writes:
-            self.assertTrue(p.startswith(FORK_PREFIXES), p)
+        self.assertIn('_refreshSessionRoles()', hook)
+        self.assertRegex(hook, r'return forkRoleCheck\(admin_prefixes=GUI_ADMIN_PREFIXES')
+        self.assertNotIn('startswith', hook)
+
+    def test_admin_only_areas(self):
+        src = open(DSIPROUTER).read()
+        block = src[src.index('GUI_ADMIN_PREFIXES = ('):]
+        block = block[:block.index(')\n')]
+        for p in ('/backupandrestore', '/upgrade', '/api/v1/reload/dsiprouter', '/api/v1/licensing',
+                  '/teleblock', '/transnexus', '/stirshaken', '/api/v1/auth/user',
+                  '/complaints/users', '/complaints/links'):
+            self.assertIn(repr(p), block, p)
+
+    def test_state_changing_gets_need_a_write_role(self):
+        src = open(DSIPROUTER).read()
+        block = src[src.index('GUI_WRITE_PREFIXES = ('):]
+        block = block[:block.index(')\n')]
+        for p in ('/api/v1/lease', '/enhanced-cdrs/api/recording', '/lcr/lrn_lookup', '/lcr/cost'):
+            self.assertIn(repr(p), block, p)
+
+    def test_decorators_are_defined_before_use(self):
+        """A module-level decorator used before its def raises NameError at
+        import: the GUI would not start (Neon caught this once)."""
+        for path in [DSIPROUTER] + list(BLUEPRINTS.values()):
+            tree = ast.parse(open(path).read())
+            defined = set()
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    for d in node.decorator_list:
+                        target = d.func if isinstance(d, ast.Call) else d
+                        if isinstance(target, ast.Name):
+                            local = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+                            if target.id in local:
+                                self.assertIn(target.id, defined, f'{os.path.basename(path)}:{node.lineno} @{target.id}')
+                    defined.add(node.name)
 
 
 @unittest.skipIf(flask is None, 'Flask not installed')
@@ -80,7 +107,7 @@ class ForkRoleCheck(unittest.TestCase):
         self.app = flask.Flask(__name__)
         self.app.secret_key = 'test'
         ns = load_functions(SHARED, ['WRITE_ROLES', 'ADMIN_ROLES', 'READ_METHODS',
-                                     'sessionHasRole', 'forkRoleCheck'],
+                                     'sessionHasRole', '_underPath', 'forkRoleCheck'],
                             {'session': flask.session, 'request': flask.request, 'jsonify': flask.jsonify})
         self.check = ns.forkRoleCheck
 
@@ -111,13 +138,32 @@ class ForkRoleCheck(unittest.TestCase):
         self.assertEqual(self.status('GET', '/complaints/users', ['dsip_admin'], **kw), 200)
         # a prefix match is on path segments, not on string prefixes
         self.assertEqual(self.status('GET', '/complaints/usersX', ['dsip_guest'], **kw), 200)
+        # trailing slashes on either side don't open a gap
+        self.assertEqual(self.status('GET', '/complaints/users/', ['dsip_engineer'], **kw), 403)
+        self.assertEqual(self.status('GET', '/complaints/users', ['dsip_engineer'],
+                                     admin_prefixes=('/complaints/users/',)), 403)
+
+    def test_write_prefixes_need_a_write_role_even_to_read(self):
+        kw = {'write_prefixes': ('/api/v1/lease',)}
+        self.assertEqual(self.status('GET', '/api/v1/lease/endpoint', ['dsip_guest'], **kw), 403)
+        self.assertEqual(self.status('GET', '/api/v1/lease/endpoint', ['dsip_engineer'], **kw), 200)
 
     def test_requests_without_a_gui_session_are_left_to_the_route(self):
         self.assertEqual(self.status('POST', '/complaints/report', None, logged_in=False), 200)
 
-    def test_exempt_paths(self):
-        self.assertEqual(self.status('POST', '/complaints/logout', ['dsip_guest'],
-                                     exempt_paths=('/complaints/logout',)), 200)
+    def test_exempt_and_read_endpoints(self):
+        app = self.app
+        app.add_url_rule('/login', 'login', lambda: '', methods=['POST'])
+        app.add_url_rule('/q', 'q', lambda: '', methods=['POST'])
+        with app.test_request_context('/login', method='POST'):
+            flask.session['logged_in'] = True
+            flask.session['user_groups'] = []
+            self.assertIsNone(self.check(exempt_endpoints=('login',)))
+        with app.test_request_context('/q', method='POST'):
+            flask.session['logged_in'] = True
+            flask.session['user_groups'] = ['dsip_guest']
+            self.assertIsNone(self.check(read_endpoints=('q',)))
+            self.assertEqual(self.check()[1], 403)
 
 
 if __name__ == '__main__':

@@ -7,7 +7,7 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 import os, time, random, subprocess, requests, csv, base64, codecs, re, socket, json
 from contextlib import closing
 from datetime import datetime
-from flask import Blueprint, jsonify, request, send_file, g
+from flask import Blueprint, jsonify, request, send_file, g, session
 from sqlalchemy import exc as sql_exceptions, and_, or_
 from sqlalchemy.sql import text
 from werkzeug import exceptions as http_exceptions
@@ -15,6 +15,7 @@ from werkzeug.utils import secure_filename
 from database import startSession, DummySession, Address, dSIPNotification, dSIPMultiDomainMapping, Gateways, \
     GatewayGroups, Subscribers, dSIPLeases, dSIPMaintModes, dSIPCallSettings, InboundMapping, dSIPCDRInfo, \
     dSIPCertificates, Dispatcher, dSIPDNIDEnrichment
+from shared import sessionHasRole, ADMIN_ROLES
 from shared import allowed_file, dictToStrFields, isCertValid, rowToDict, debugEndpoint, StatusCodes, \
     strFieldsToDict, getRequestData, IO
 from util.pyasync import daemonize
@@ -29,6 +30,11 @@ from util import kamtls, letsencrypt
 from util.cron import addTaggedCronjob, updateTaggedCronjob, deleteTaggedCronjob
 from sysloginit import initSyslogLogger
 import settings
+
+def _maySeeSecrets():
+    """Stored passwords go to API token callers and dsip_admin GUI sessions only."""
+    return not session.get('logged_in') or sessionHasRole(ADMIN_ROLES)
+
 
 api = Blueprint('api', __name__)
 
@@ -786,7 +792,9 @@ def getEndpointGroup(gwgroupid):
         if subscriber is not None:
             auth['type'] = "userpwd"
             auth['user'] = subscriber.username
-            auth['pass'] = subscriber.password
+            # GUI sessions below dsip_admin don't see stored passwords
+            # (API token callers and admins do)
+            auth['pass'] = subscriber.password if _maySeeSecrets() else ''
             auth['domain'] = subscriber.domain
         else:
             auth['type'] = "ip"
@@ -849,7 +857,7 @@ def getEndpointGroup(gwgroupid):
             gwgroup_data['fusionpbx']['enabled'] = "1"
             gwgroup_data['fusionpbx']['dbhost'] = domainmapping.db_host
             gwgroup_data['fusionpbx']['dbuser'] = domainmapping.db_username
-            gwgroup_data['fusionpbx']['dbpass'] = domainmapping.db_password
+            gwgroup_data['fusionpbx']['dbpass'] = domainmapping.db_password if _maySeeSecrets() else ''
 
         # CDR info
         gwgroup_data['cdr'] = {}
@@ -1093,13 +1101,17 @@ def updateEndpointGroups(gwgroupid=None):
                 request_payload['auth']['domain']) > 0 else settings.DEFAULT_AUTH_DOMAIN
             authdomain = safeUriToHost(authdomain)
 
-            if authuser is None or authpass is None:
-                raise http_exceptions.BadRequest("Auth username or password invalid")
             if authdomain is None:
                 raise http_exceptions.BadRequest("Auth domain is malformed")
 
             # Get the existing username and domain_name if it exists
             currentSubscriberInfo = db.query(Subscribers).filter(Subscribers.rpid == gwgroupid).first()
+            # an empty password on an update keeps the stored one (non-admins
+            # don't get the password field or see the stored value)
+            if authpass is None and currentSubscriberInfo is not None:
+                authpass = currentSubscriberInfo.password
+            if authuser is None or authpass is None:
+                raise http_exceptions.BadRequest("Auth username or password invalid")
             if currentSubscriberInfo is not None:
                 # Check if the new username and domain is unique
                 if db.query(Subscribers).filter(
@@ -1525,9 +1537,12 @@ def updateEndpointGroups(gwgroupid=None):
             # Update
             if fusionpbxenabled == 1:
                 # Update
+                fusionpbx_fields = {"pbx_id": gwgroupid, "db_host": fusionpbxdbhost, "db_username": fusionpbxdbuser,
+                                    "db_password": fusionpbxdbpass}
+                if not fusionpbxdbpass:
+                    del fusionpbx_fields["db_password"]  # keep the stored one
                 if db.query(dSIPMultiDomainMapping).filter(dSIPMultiDomainMapping.pbx_id == gwgroupid).update(
-                    {"pbx_id": gwgroupid, "db_host": fusionpbxdbhost, "db_username": fusionpbxdbuser,
-                     "db_password": fusionpbxdbpass}, synchronize_session=False):
+                    fusionpbx_fields, synchronize_session=False):
                     pass
                 else:
                     # Create new record

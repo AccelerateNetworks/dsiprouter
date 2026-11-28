@@ -172,12 +172,17 @@ def addUpdateCarrierGroups(data=None):
             # auth form
             if authtype == "userpwd" and (plugin_name is None or plugin_name == ''):
                 # update uacreg if exists, otherwise create
+                uac_fields = {
+                    'l_username': username, 'r_username': username, 'auth_username': auth_username,
+                    'auth_password': auth_password, 'r_domain': auth_domain, 'realm': auth_realm,
+                    'auth_proxy': auth_proxy, 'flags': UAC.FLAGS.REG_ENABLED.value
+                }
+                # An empty password on an update keeps the stored one: non-admins
+                # don't get the password field, and their saves wiped it.
+                if not auth_password:
+                    del uac_fields['auth_password']
                 if not db.query(UAC).filter(UAC.l_uuid == gwgroup).update(
-                    {
-                        'l_username': username, 'r_username': username, 'auth_username': auth_username,
-                        'auth_password': auth_password, 'r_domain': auth_domain, 'realm': auth_realm,
-                        'auth_proxy': auth_proxy, 'flags': UAC.FLAGS.REG_ENABLED.value
-                    },
+                    uac_fields,
                     synchronize_session=False
                 ):
                     Uacreg = UAC(gwgroup, username, auth_password, realm=auth_domain, auth_username=auth_username,

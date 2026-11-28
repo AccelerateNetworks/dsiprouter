@@ -8,33 +8,66 @@ import datetime
 from util.security import AES_CTR
 
 
+# The roles upstream's GUI knows. Anything else is refused on write and
+# ignored on read, so a typo can't silently grant or drop access.
+KNOWN_ROLES = ('dsip_admin', 'dsip_engineer', 'dsip_guest')
+
+
+def _roleNames(roles):
+    """Role names from a request value: list/tuple/set, comma string, or a
+    dict of {role: enabled} (only truthy values count)."""
+    if roles is None:
+        return []
+    if isinstance(roles, str):
+        return [r.strip() for r in roles.split(',') if r.strip()]
+    if isinstance(roles, (list, tuple, set)):
+        return [str(r).strip() for r in roles if r is not None and str(r).strip()]
+    if isinstance(roles, dict):
+        return [str(k).strip() for k, v in roles.items() if v is True or v in (1, 'true', 'True')]
+    raise ValueError('roles must be a list, a comma-separated string or a dict')
+
+
 def formatRoleString(roles):
     """
-    Normalize a roles/domains request value (list, tuple, set, dict or str)
-    into a comma-separated string for storage in the dsip_user table.
+    Normalize a roles request value into the comma-separated string stored
+    in dsip_user.roles.
 
-    :param roles:      raw roles/domains value from request data
+    :param roles:      list/tuple/set, comma string, or {role: bool} dict
     :type roles:       object
     :return:           comma-separated role string
     :rtype:            str
+    :raises ValueError: on a role name that is not in KNOWN_ROLES
     """
-    if roles is None:
-        return ''
-    if isinstance(roles, str):
-        return roles.strip()
-    if isinstance(roles, (list, tuple, set)):
-        return ','.join(str(r) for r in roles if r)
-    if isinstance(roles, dict):
-        names = []
-        for key, val in roles.items():
-            if isinstance(val, (list, tuple, set)):
-                names.extend(str(r) for r in val if r)
-            elif isinstance(val, dict):
-                names.append(str(val.get('name') or val.get('role') or key))
-            else:
-                names.append(str(val or key))
-        return ','.join(names)
-    return str(roles)
+    names = []
+    for name in _roleNames(roles):
+        if name not in KNOWN_ROLES:
+            raise ValueError('unknown role: {}'.format(name))
+        if name not in names:
+            names.append(name)
+    return ','.join(names)
+
+
+def formatDomainString(domains):
+    """Comma-separated domains string for dsip_user.domains (not validated)."""
+    return ','.join(_roleNames(domains))
+
+
+def parseRoleString(raw):
+    """Known role names from a stored dsip_user.roles value."""
+    if not raw:
+        return []
+    return [r for r in (part.strip() for part in str(raw).split(',')) if r in KNOWN_ROLES]
+
+
+def lookupUserRoles(username):
+    """Roles of a dsip_user, or None when there is no such user."""
+    db = DummySession()
+    try:
+        db = startSession()
+        user = db.query(dSIPUser).filter(dSIPUser.username == username).first()
+        return None if user is None else parseRoleString(user.roles)
+    finally:
+        db.close()
 
 
 def getUserRoles(username):
@@ -51,9 +84,9 @@ def getUserRoles(username):
     try:
         db = startSession()
         user = db.query(dSIPUser).filter(dSIPUser.username == username).first()
-        if user is None or not user.roles:
+        if user is None:
             return []
-        return [r for r in str(user.roles).split(',') if r]
+        return parseRoleString(user.roles)
     finally:
         db.close()
 
@@ -82,7 +115,7 @@ def addDSIPUser(data=None):
         firstname = form['firstname']
         lastname = form['lastname']
         roles = formatRoleString(form.get('roles'))
-        domains = formatRoleString(form.get('domains'))
+        domains = formatDomainString(form.get('domains'))
         token = ''
         token_expiration = datetime.datetime.now()
 

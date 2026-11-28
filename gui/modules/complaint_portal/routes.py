@@ -19,7 +19,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import settings
 from database import DummySession, startSession
-from shared import IO, debugException, forkRoleCheck
+from shared import IO, debugException, forkRoleCheck, sessionHasRole, ADMIN_ROLES
 
 complaint_portal = Blueprint('complaint_portal', __name__)
 
@@ -30,7 +30,8 @@ def _require_role():
     changes need a write role. Portal-user sessions are checked by
     _portal_auth() in each route."""
     return forkRoleCheck(admin_prefixes=('/complaints/users', '/complaints/links'),
-                         exempt_paths=('/complaints/login', '/complaints/logout'))
+                         exempt_endpoints=('complaint_portal.portal_login', 'complaint_portal.portal_logout'),
+                         write_prefixes=('/complaints/media-ips',))
 
 _REASON_LABELS = {
     'rang_endlessly':   'Phone number rang endlessly',
@@ -401,6 +402,9 @@ def portal_login():
             db.execute(text("UPDATE dsip_complaint_users SET password = :p WHERE id = :i"),
                        {'p': _pw_hash(password), 'i': row.id})
             db.commit()
+        # a portal login replaces any GUI session in this cookie: the two
+        # must not mix (_portal_auth trusts a GUI session first)
+        session.clear()
         session['complaint_user_gwgroupid'] = row.gwgroupid
         session['complaint_username']       = username
         return jsonify({'success': True})
@@ -410,8 +414,7 @@ def portal_login():
 
 @complaint_portal.route('/complaints/logout', methods=['POST'])
 def portal_logout():
-    session.pop('complaint_user_gwgroupid', None)
-    session.pop('complaint_username', None)
+    session.clear()
     return jsonify({'success': True})
 
 
@@ -564,7 +567,7 @@ def declines():
 
 @complaint_portal.route('/complaints/declines/<int:decline_id>', methods=['PUT'])
 def update_decline(decline_id):
-    authed, _ = _portal_auth()
+    authed, restriction = _portal_auth()
     if not authed:
         return jsonify({'success': False, 'error': 'Authentication required'}), 401
     data = request.get_json(force=True)
@@ -580,7 +583,15 @@ def update_decline(decline_id):
             params['notes'] = (data['notes'] or '').strip()
         if not fields:
             return jsonify({'success': False, 'error': 'Nothing to update'}), 400
-        db.execute(text(f"UPDATE dsip_decline_log SET {', '.join(fields)} WHERE id = :id"), params)
+        scope = ''
+        if restriction:
+            # a portal user may only touch declines of calls from its own group
+            scope = (' AND call_id IN (SELECT sip_call_id FROM cdrs WHERE src_gwgroupid = :gwg)')
+            params['gwg'] = str(restriction)
+        res = db.execute(text(f"UPDATE dsip_decline_log SET {', '.join(fields)} WHERE id = :id{scope}"), params)
+        if restriction and getattr(res, 'rowcount', 1) == 0:
+            db.rollback()
+            return jsonify({'success': False, 'error': 'Not found'}), 404
         db.commit()
         return jsonify({'success': True})
     except Exception as ex:
@@ -596,7 +607,7 @@ def update_decline(decline_id):
 
 @complaint_portal.route('/complaints/declines/bulk-handled', methods=['POST'])
 def bulk_handled():
-    authed, _ = _portal_auth()
+    authed, restriction = _portal_auth()
     if not authed:
         return jsonify({'success': False, 'error': 'Authentication required'}), 401
     data = request.get_json(force=True)
@@ -613,9 +624,14 @@ def bulk_handled():
         db = startSession()
         placeholders = ', '.join(f':id_{i}' for i in range(len(ids)))
         params = {f'id_{i}': v for i, v in enumerate(ids)}
-        db.execute(text(f"UPDATE dsip_decline_log SET handled = 1 WHERE id IN ({placeholders})"), params)
+        scope = ''
+        if restriction:
+            scope = ' AND call_id IN (SELECT sip_call_id FROM cdrs WHERE src_gwgroupid = :gwg)'
+            params['gwg'] = str(restriction)
+        res = db.execute(text(f"UPDATE dsip_decline_log SET handled = 1 WHERE id IN ({placeholders}){scope}"), params)
         db.commit()
-        return jsonify({'success': True, 'updated': len(ids)})
+        updated = getattr(res, 'rowcount', len(ids))
+        return jsonify({'success': True, 'updated': updated if isinstance(updated, int) and updated >= 0 else len(ids)})
     except Exception as ex:
         debugException(ex)
         try:
@@ -634,6 +650,7 @@ def unlabeled_media_ips():
     """Return unique media IPs from recent declines that have no label, with ISP suggestions."""
     if not session.get('logged_in'):
         return jsonify({'success': False, 'error': 'Admin required'}), 403
+    # role: the blueprint hook requires dsip_admin/dsip_engineer (write_prefixes)
     hours = int(request.args.get('hours', 72))
     db = DummySession()
     try:
@@ -715,7 +732,8 @@ def index():
     try:
         db = startSession()
         _ensure_tables(db)
-        is_admin  = session.get('logged_in', False)
+        # the admin UI (all groups, link and user management) needs dsip_admin
+        is_admin  = bool(session.get('logged_in')) and sessionHasRole(ADMIN_ROLES)
         groups    = _get_endpoint_groups(db) if is_admin else []
         return render_template('complaint_portal.html',
                                magic_link_token=None,

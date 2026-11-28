@@ -118,10 +118,12 @@ class FakeDB:
 def portal_app(db):
     stub_module('settings', COMPLAINT_NTFY_TOPIC_URL='')
     roles = load_functions(os.path.join(GUI, 'shared.py'),
-                           ['WRITE_ROLES', 'ADMIN_ROLES', 'READ_METHODS', 'sessionHasRole', 'forkRoleCheck'],
+                           ['WRITE_ROLES', 'ADMIN_ROLES', 'READ_METHODS', 'sessionHasRole', '_underPath',
+                            'forkRoleCheck'],
                            {'session': flask.session, 'request': flask.request, 'jsonify': flask.jsonify})
     stub_module('shared', IO=type('IO', (), {'printwarn': staticmethod(lambda m: None)}),
-                debugException=lambda e: None, forkRoleCheck=roles.forkRoleCheck)
+                debugException=lambda e: None, forkRoleCheck=roles.forkRoleCheck,
+                sessionHasRole=roles.sessionHasRole, ADMIN_ROLES=roles.ADMIN_ROLES)
     stub_module('database', DummySession=lambda: db, startSession=lambda: db)
     spec = importlib.util.spec_from_file_location('portal_routes', PORTAL)
     mod = importlib.util.module_from_spec(spec)
@@ -185,6 +187,28 @@ class EndpointAuth(unittest.TestCase):
         self.assertEqual(c.get('/complaints/users').status_code, 403)
         self.assertEqual(c.post('/complaints/links', json={'gwgroupid': 28}).status_code, 403)
         self.assertEqual(db.sql, [])
+
+    def test_portal_user_decline_changes_scoped_to_its_group(self):
+        """A portal user could mark any tenant's declines handled by id."""
+        c, db = self.client()
+        with c.session_transaction() as s:
+            s['complaint_user_gwgroupid'] = 28
+        c.put('/complaints/declines/5', json={'handled': True})
+        c.post('/complaints/declines/bulk-handled', json={'ids': [5, 6]})
+        updates = [(q, p) for q, p in db.sql if 'UPDATE dsip_decline_log' in q]
+        self.assertEqual(len(updates), 2)
+        for q, p in updates:
+            self.assertIn('src_gwgroupid = :gwg', q)
+            self.assertEqual(p['gwg'], '28')
+
+    def test_admin_decline_changes_not_scoped(self):
+        c, db = self.client()
+        with c.session_transaction() as s:
+            s['logged_in'] = True
+            s['user_groups'] = ['dsip_admin']
+        c.put('/complaints/declines/5', json={'handled': True})
+        q, _ = next((q, p) for q, p in db.sql if 'UPDATE dsip_decline_log' in q)
+        self.assertNotIn('src_gwgroupid', q)
 
     def test_engineer_can_not_manage_portal_accounts(self):
         c, _ = self.client()

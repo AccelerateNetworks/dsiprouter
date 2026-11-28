@@ -7,7 +7,7 @@ from flask import Blueprint, render_template, request, session, jsonify, redirec
 from werkzeug import exceptions as http_exceptions
 from sqlalchemy.sql import text
 from sqlalchemy import exc as sql_exceptions
-from shared import debugException, debugEndpoint, showError, forkRoleCheck
+from shared import debugException, debugEndpoint, showError, forkRoleCheck, sessionHasRole, ADMIN_ROLES
 from database import startSession, DummySession, GatewayGroups, createSessionObjects
 from modules.api.kamailio.functions import sendJsonRpcCmd
 import settings
@@ -2559,7 +2559,12 @@ def get_lcr_settings():
     try:
         db = startSession()
         _ensure_tables(db)
-        return jsonify({'success': True, 'data': _get_settings(db)})
+        data = _get_settings(db)
+        # the LRN API key is a billable credential: dsip_admin only
+        if not sessionHasRole(ADMIN_ROLES) and data.get('lrn_api_key'):
+            data['lrn_api_key'] = ''
+            data['lrn_api_key_set'] = True
+        return jsonify({'success': True, 'data': data})
     except Exception as ex:
         debugException(ex)
         return jsonify({'success': False, 'error': str(ex)}), 500
@@ -2580,6 +2585,10 @@ def save_lcr_settings():
             except ValueError as ex:
                 return jsonify({'success': False, 'error': str(ex)}), 400
         for key in ('lrn_api_url', 'lrn_api_key', 'lrn_enabled', 'lrn_cache_ttl'):
+            # non-admins never see the key, so an empty value keeps the stored
+            # one; only dsip_admin may change it
+            if key == 'lrn_api_key' and (not data.get(key) or not sessionHasRole(ADMIN_ROLES)):
+                continue
             if key in data:
                 db.execute(text(
                     "INSERT INTO dsip_lcr_settings (setting_key, setting_value) "
