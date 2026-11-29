@@ -52,6 +52,24 @@ hits=$(printf '%s\n' "$ADDED" | grep -iE "(api_?key|api_?id|token|secret|passw(o
 [[ -n "$hits" ]] && report "literal credential assignment" "$hits"
 
 
+# 4. Our notes and out-of-tree patches
+#    Our .md notes (plans, site docs) stay local and are never committed.
+#    Patches kept out of tree (CHECK_SENSITIVE_PATCH_DIR, default
+#    ~/dsiprouter-local/patches/*.patch) must never reach the repo either:
+#    any added line equal to one their patches add is blocked. Their lines
+#    are read at check time, so this script never contains them.
+md=$(printf '%s\n' "$NAMES" | grep -E '\.md$')
+[[ -n "$md" ]] && report "our .md notes stay untracked (upstream .md in a merge: review, then --no-verify)" "$md"
+PATCHES=${CHECK_SENSITIVE_PATCH_DIR:-$HOME/dsiprouter-local/patches}
+if compgen -G "$PATCHES/*.patch" >/dev/null; then
+    trim() { sed -E 's/^\+[[:space:]]*//; s/[[:space:]]*$//'; }
+    patch_lines=$(cat "$PATCHES"/*.patch | grep -E '^\+[^+]' | trim | awk 'length($0) >= 12' | sort -u)
+    if [[ -n "$patch_lines" ]]; then
+        n=$(printf '%s\n' "$ADDED" | trim | grep -cFxf <(printf '%s\n' "$patch_lines"))
+        (( n > 0 )) && report "lines from an out-of-tree patch ($PATCHES), not shown" "$n line(s)"
+    fi
+fi
+
 # 5. Phone numbers outside the fictional 555-0100..0199 range
 #    (6467687570/6467687572 are upstream MS Teams examples)
 hits=$(printf '%s\n' "$ADDED" | grep -oP '(?<![\w.$/-])(\+?1)?[2-9]\d{2}[2-9]\d{6}(?!\w)(?!\.\d)' \
