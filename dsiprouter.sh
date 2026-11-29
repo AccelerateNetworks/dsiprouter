@@ -3559,6 +3559,11 @@ print(getLicenseStatusFromStateDict(licenseDictToStateDict(settings.DSIP_LICENSE
 # notes:    creates the fork's missing tables, columns, indexes, views and
 #           functions and the per-host dsip_node column (resources/schema)
 function updateForkSchema() {
+    # a dry run only prints the SQL; applying it reads the root DB credentials
+    if [[ " ${FORK_SCHEMA_ARGS[*]} " != *" -dryrun "* ]] && (( $(id -u) != 0 )); then
+        printerr 'dsiprouter schema must be run as root (or with -dryrun)'
+        return 1
+    fi
     "${DSIP_PROJECT_DIR}/resources/schema/apply.sh" "${FORK_SCHEMA_ARGS[@]}"
 }
 
@@ -4298,7 +4303,7 @@ function usageOptions() {
     printf "%-30s %s\n" \
         "configurertp" "[-debug]"
     printf "%-30s %s\n" \
-        "schema" "[-debug|-node <name>|--node=<name>|-dryrun|--dry-run]"
+        "schema" "[-debug|-node <name>|--node <name>|--node=<name>|-dryrun|--dry-run]"
     printf "%-30s %s\n" \
         "renewsslcert" "[-debug]"
     printf "%-30s %s\n" \
@@ -4408,7 +4413,7 @@ function preprocessCMD() {
     # Do not run the extra prep on these commands
     # we only need a portion of the script settings
     case "$1" in
-        chown|exec|handlerequest|clusterinstall|licensemanager|version|-v|--version|help|-h|--help)
+        chown|exec|handlerequest|clusterinstall|licensemanager|schema|version|-v|--version|help|-h|--help)
             setStaticScriptSettings
             ;;
         *)
@@ -5149,14 +5154,23 @@ function processCMD() {
                         # already processed by setDebugMode()
                         shift
                         ;;
-                    -node|--node=*)
+                    -node|--node|--node=*)
                         if [[ "$1" == *=* ]]; then
-                            FORK_SCHEMA_ARGS+=(-node "${1#*=}")
+                            TMP="${1#*=}"
                             shift
-                        else
-                            FORK_SCHEMA_ARGS+=(-node "$2")
+                        elif (( $# >= 2 )); then
+                            TMP="$2"
                             shift 2
+                        else
+                            TMP=''
+                            shift
                         fi
+                        if [[ -z "$TMP" ]]; then
+                            printerr "Option [$OPT] for command [$ARG] needs a node name"
+                            usageOptions
+                            exit 1
+                        fi
+                        FORK_SCHEMA_ARGS+=(-node "$TMP")
                         ;;
                     -dryrun|--dry-run)
                         FORK_SCHEMA_ARGS+=(-dryrun)
@@ -5715,8 +5729,9 @@ function processCMD() {
     # 2. rtpengine
     for RUN_COMMAND in "${RUN_COMMANDS[@]}"; do
         $RUN_COMMAND || {
-            printerr "[$0:$RUN_CMMAND()] an unhandled fatal error occurred.. halting execution."
-            exit $?
+            RET=$?
+            printerr "[$0:$RUN_COMMAND()] an unhandled fatal error occurred.. halting execution."
+            exit $RET
         }
     done
     exit 0
