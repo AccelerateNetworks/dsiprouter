@@ -3542,8 +3542,24 @@ print(getLicenseStatusFromStateDict(licenseDictToStateDict(settings.DSIP_LICENSE
     fi
 
     printdbg "starting migration from $CURRENT_VERSION to $UPGRADE_VER"
-    "${NEW_PROJECT_DIR}/resources/upgrade/${UPGRADE_RELEASE}/scripts/migrate.sh"
-    return $?
+    "${NEW_PROJECT_DIR}/resources/upgrade/${UPGRADE_RELEASE}/scripts/migrate.sh" || return $?
+
+    # the fork's tables, columns and dsip_node on top of the stock migration
+    # (idempotent; also: dsiprouter schema)
+    if [[ -x "${NEW_PROJECT_DIR}/resources/schema/apply.sh" ]]; then
+        "${NEW_PROJECT_DIR}/resources/schema/apply.sh" || {
+            printerr 'upgrade done, but the fork schema was not fully applied: run dsiprouter schema'
+            return 1
+        }
+    fi
+    return 0
+}
+
+# usage:    updateForkSchema
+# notes:    creates the fork's missing tables, columns, indexes, views and
+#           functions and the per-host dsip_node column (resources/schema)
+function updateForkSchema() {
+    "${DSIP_PROJECT_DIR}/resources/schema/apply.sh" "${FORK_SCHEMA_ARGS[@]}"
 }
 
 # TODO: deprecated code requiring review, marked for review in v0.80
@@ -4109,6 +4125,7 @@ function updatePermissions() {
         # files that should be executable
         chmod +x ${DSIP_PROJECT_DIR}/dsiprouter.sh
         chmod +x ${DSIP_PROJECT_DIR}/resources/upgrade/*/scripts/migrate.sh
+        chmod +x ${DSIP_PROJECT_DIR}/resources/schema/apply.sh ${DSIP_PROJECT_DIR}/resources/schema/generate.py
     }
     # set permissions for files/dirs used by rtpengine
     setRtpenginePerms() {
@@ -4280,6 +4297,8 @@ function usageOptions() {
         "configuredsip" "[-debug]"
     printf "%-30s %s\n" \
         "configurertp" "[-debug]"
+    printf "%-30s %s\n" \
+        "schema" "[-debug|-node <name>|--node=<name>|-dryrun|--dry-run]"
     printf "%-30s %s\n" \
         "renewsslcert" "[-debug]"
     printf "%-30s %s\n" \
@@ -5113,6 +5132,40 @@ function processCMD() {
                         usageOptions
                         exit 1
                         shift
+                        ;;
+                esac
+            done
+            ;;
+        schema)
+            # create the fork's missing tables, columns and indexes on this host
+            RUN_COMMANDS+=(updateForkSchema)
+            FORK_SCHEMA_ARGS=()
+            shift
+
+            while (( $# > 0 )); do
+                OPT="$1"
+                case $OPT in
+                    -debug)
+                        # already processed by setDebugMode()
+                        shift
+                        ;;
+                    -node|--node=*)
+                        if [[ "$1" == *=* ]]; then
+                            FORK_SCHEMA_ARGS+=(-node "${1#*=}")
+                            shift
+                        else
+                            FORK_SCHEMA_ARGS+=(-node "$2")
+                            shift 2
+                        fi
+                        ;;
+                    -dryrun|--dry-run)
+                        FORK_SCHEMA_ARGS+=(-dryrun)
+                        shift
+                        ;;
+                    *)  # fail on unknown option
+                        printerr "Invalid option [$OPT] for command [$ARG]"
+                        usageOptions
+                        exit 1
                         ;;
                 esac
             done
