@@ -248,6 +248,7 @@ $(function() {
     grouped = false;
     $('#dl-group-caller').prop('checked', false);
     dt.destroy();
+    $('#decline-table tbody').empty();
     initTable();
     dt.search(caller).draw();
   });
@@ -273,7 +274,10 @@ $(function() {
   /* group by caller toggle */
   $('#dl-group-caller').on('change', function() {
     grouped = $(this).is(':checked');
+    /* DataTables 2's destroy() puts the last drawn rows back; with the other
+       view's column count they make the new init fail */
     dt.destroy();
+    $('#decline-table tbody').empty();
     initTable();
   });
 });

@@ -97,6 +97,9 @@
   }
 
   function renderCarriers() {
+    /* destroy before refilling: destroy() puts the rows DataTables held back
+       into the tbody, which duplicated stale rows after a reload */
+    if (carrierDT) { try { carrierDT.destroy(); } catch(e){} carrierDT = null; }
     var tbody = $('#tbl-carriers tbody').empty();
     carriers.forEach(function (c) {
       tbody.append(
@@ -115,7 +118,6 @@
       );
     });
     try {
-      if (carrierDT) { try { carrierDT.destroy(); } catch(e){} }
       carrierDT = $('#tbl-carriers').DataTable({
         order: [[0, 'asc']],
         columnDefs: [{ orderable: false, targets: [5] }]
@@ -478,6 +480,8 @@
   }
 
   function renderOverrides() {
+    /* destroy before refilling (see renderCarriers) */
+    if (overrideDT) { try { overrideDT.destroy(); } catch(e){} overrideDT = null; }
     var tbody = $('#tbl-overrides tbody').empty();
     overrides.forEach(function (o) {
       tbody.append(
@@ -501,7 +505,6 @@
         + '</td></tr>'
       );
     });
-    if (overrideDT) { try { overrideDT.destroy(); } catch(e){} }
     overrideDT = $('#tbl-overrides').DataTable({
       order: [[1, 'asc'], [4, 'desc']],
       columnDefs: [{ orderable: false, targets: [7] }]
