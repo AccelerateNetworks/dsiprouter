@@ -17,7 +17,7 @@
        ILEC/CLEC's numbers routinely show up signed by several different upstream tandems, and comparing their
        attestation side by side is what tells apart the expected pattern from an anomaly.</p>
 
-    <form action="/ocnfraud/carrier-search" method="GET" class="form-inline">
+    <form action="/ocnfraud/carrier-search" method="GET" class="d-flex flex-wrap align-items-center gap-2">
       <input class="form-control" type="text" name="carrier" placeholder="Carrier name, e.g. Qwest" value="{{ carrier }}" style="width: 320px;">
       <button type="submit" class="btn btn-primary btn-sm">Search</button>
     </form>
@@ -44,21 +44,21 @@
     <table class="table table-striped table-centered" id="ocnfraud-calls">
       <thead>
         <tr>
-          <th class="ocnfraud-select"><input type="checkbox" id="select-all" title="Select every selectable row"></th>
+          <th class="ocnfraud-select"><input type="checkbox" class="form-check-input" id="select-all" title="Select every selectable row"></th>
           <th>Call Time</th><th>Caller #</th><th>Carrier of Record</th><th>Signed By</th><th>Attest</th>
           <th>Callee # (attested)</th><th>Routed To</th><th>Duration</th><th>Identity Header (JWT)</th><th>Evidence</th>
         </tr>
       </thead>
       <tbody>
         {% for row in calls %}
-        <tr data-callid="{{ row.callid }}" {% if not row.is_rule67 %}style="background-color: rgba(92, 184, 92, 0.15);"{% endif %}>
-          <td class="ocnfraud-select">{% if row.ocn_code and (not row.is_rule67 or row.flag_reason) %}<input type="checkbox" class="row-select" data-flagged="{{ 1 if row.flag_reason else 0 }}">{% endif %}</td>
+        <tr data-callid="{{ row.callid }}" {% if not row.is_rule67 %}style="--bs-table-bg: rgba(92, 184, 92, 0.15);"{% endif %}>
+          <td class="ocnfraud-select">{% if row.ocn_code and (not row.is_rule67 or row.flag_reason) %}<input type="checkbox" class="form-check-input row-select" data-flagged="{{ 1 if row.flag_reason else 0 }}">{% endif %}</td>
           <td>{{ row.call_start_time }}</td>
           <td><a href="/ocnfraud/signer-calls?{% if row.ocn_code %}ocn_code={{ row.ocn_code }}{% else %}x5u={{ row.x5u | urlencode }}{% endif %}&orig_tn={{ row.orig_tn }}">{{ row.orig_tn }}</a></td>
           <td>
             {{ row.lrn_carrier or '(unnamed)' }}
             <small>{% if row.lrn_rate_center %}{{ row.lrn_rate_center }}, {{ row.lrn_state }}{% endif %}</small>
-            {% if row.lrn_lec_type == 'IPES' %}<span class="label label-warning">IPES</span>{% elif row.lrn_lec_type %}<span class="label label-default">{{ row.lrn_lec_type }}</span>{% endif %}
+            {% if row.lrn_lec_type == 'IPES' %}<span class="badge text-bg-warning">IPES</span>{% elif row.lrn_lec_type %}<span class="badge text-bg-secondary">{{ row.lrn_lec_type }}</span>{% endif %}
           </td>
           <td>
             <a href="/ocnfraud/signer-calls?{% if row.ocn_code %}ocn_code={{ row.ocn_code }}{% else %}x5u={{ row.x5u | urlencode }}{% endif %}&carrier={{ carrier | urlencode }}">{{ row.ocn_code or row.x5u }}</a>
@@ -66,7 +66,7 @@
           </td>
           <td><strong>{{ row.attest or '(none)' }}</strong></td>
           <td>{{ row.dest_tn }}</td>
-          <td>{{ row.dst_username }}{% if not row.is_rule67 %} <span class="label label-success">Real Route</span>{% else %} <span class="label label-default">Rule 67 Fwd</span>{% endif %}</td>
+          <td>{{ row.dst_username }}{% if not row.is_rule67 %} <span class="badge text-bg-success">Real Route</span>{% else %} <span class="badge text-bg-secondary">Rule 67 Fwd</span>{% endif %}</td>
           <td>{{ row.duration }}s</td>
           {% include 'ocnfraud_jwt_cell.html' %}
           {% set return_to = 'carrier-search' %}{% set carrier_filter = carrier %}{% set orig_tn = '' %}{% include 'ocnfraud_evidence_cell.html' %}

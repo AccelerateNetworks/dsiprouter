@@ -3724,6 +3724,16 @@ def initApp(flask_app):
     flask_app.jinja_env.globals.update(zip=zip)
     flask_app.jinja_env.globals.update(jsonLoads=json.loads)
 
+    # cache-busting query string for static assets (upstream's helper):
+    # the file's mtime, so a changed asset gets a new URL without a VERSION bump
+    _static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
+    def staticAssetVersion(relpath):
+        try:
+            return str(int(os.path.getmtime(os.path.join(_static_dir, relpath))))
+        except OSError:
+            return settings.VERSION
+    flask_app.jinja_env.globals.update(staticAssetVersion=staticAssetVersion)
+
     # Dynamically update settings
     intializeGlobalSettings()
 

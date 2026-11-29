@@ -7,14 +7,13 @@
   .dl-toolbar { display: flex; align-items: center; gap: 0.6em; margin-bottom: 1em; flex-wrap: wrap; }
   .dl-toolbar label { margin: 0; font-weight: normal; }
   .dl-handled-badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 0.82em; cursor: pointer; }
-  .dl-handled-badge.yes { background: #5cb85c; color: #fff; }
-  .dl-handled-badge.no  { background: #d9534f; color: #fff; }
+  .dl-handled-badge.yes { background: var(--bs-success); color: #fff; }
+  .dl-handled-badge.no  { background: var(--bs-danger); color: #fff; }
   .dl-notes-cell { max-width: 220px; }
   .dl-notes-cell textarea { width: 100%; resize: vertical; font-size: 0.85em; min-height: 40px; }
   .dl-notes-save { font-size: 0.78em; padding: 1px 6px; margin-top: 3px; }
   .dl-reason { font-size: 0.82em; word-break: break-all; max-width: 260px; }
-  .dl-callid { font-size: 0.75em; color: #888; word-break: break-all; }
-  #decline-table_wrapper .dataTables_filter { float: right; }
+  .dl-callid { font-size: 0.75em; color: var(--bs-secondary-color); word-break: break-all; }
 </style>
 {% endblock %}
 
@@ -26,21 +25,22 @@
 
     <div class="dl-toolbar">
       <label>Filter:&nbsp;
-        <select id="dl-handled-filter" class="form-control input-sm" style="width:auto;display:inline-block;">
+        <select id="dl-handled-filter" class="form-select form-select-sm" style="width:auto;display:inline-block;">
           <option value="">All</option>
           <option value="0">Unhandled</option>
           <option value="1">Handled</option>
         </select>
       </label>
-      <label style="margin-left:0.8em;">
-        <input type="checkbox" id="dl-group-caller"> Group by Caller
-      </label>
-      <button id="dl-export-btn" class="btn btn-default btn-sm">
-        <span class="glyphicon glyphicon-download-alt"></span> Export CSV
+      <div class="form-check mb-0" style="margin-left:0.8em;">
+        <input class="form-check-input" type="checkbox" id="dl-group-caller">
+        <label class="form-check-label" for="dl-group-caller">Group by Caller</label>
+      </div>
+      <button id="dl-export-btn" class="btn btn-secondary btn-sm">
+        <i class="ti ti-download"></i> Export CSV
       </button>
     </div>
 
-    <table id="decline-table" class="table table-bordered table-hover table-condensed" style="width:100%">
+    <table id="decline-table" class="table table-bordered table-hover table-sm" style="width:100%">
       <thead id="decline-table-head">
         <tr>
           <th>Date / Time</th>
@@ -118,7 +118,7 @@ $(function() {
         if (type !== 'display') return val;
         var escaped = $('<span>').text(val || '').html();
         return '<textarea class="form-control dl-notes-ta" data-id="' + row.id + '">' + escaped + '</textarea>'
-             + '<button class="btn btn-xs btn-default dl-notes-save" data-id="' + row.id + '">Save</button>';
+             + '<button class="btn btn-sm btn-secondary dl-notes-save" data-id="' + row.id + '">Save</button>';
       }
     }
   ];

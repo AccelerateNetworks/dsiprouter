@@ -16,7 +16,7 @@
          <strong>"Copy Formatted Email"</strong> and paste (Ctrl+V) over that placeholder line to drop in the real table.</p>
       <p>
         <a class="btn btn-primary" href="{{ mailto_href }}">Open in Mail Client</a>
-        <button type="button" class="btn btn-default" onclick="ocnfraudCopyRichBody(this)">Copy Formatted Email</button>
+        <button type="button" class="btn btn-outline-secondary" onclick="ocnfraudCopyRichBody(this)">Copy Formatted Email</button>
       </p>
 
       <div class="ocnfraud-draft-card">
@@ -26,7 +26,7 @@
           <tr><td>Subject</td><td>{{ draft.subject }}</td></tr>
         </table>
 
-        <div class="ocnfraud-draft-body" id="ocnfraudDraftBody-{{ draft.ocn_code }}">
+        <div class="ocnfraud-draft-body" id="ocnfraudDraftBody-{{ draft.ocn_code }}" data-bs-theme="light">
           <p>Hello {{ draft.contact_first_name }},</p>
           {% if draft.kind == 'mismatch' %}
           <p>We have identified calls attested by {{ draft.carrier_name }} ({{ draft.ocn_code }}) where the calling number
@@ -91,6 +91,6 @@ Subject: {{ draft.subject }}
 
     {% if draft_error %}
     <div class="ocnfraud-section">
-      <p style="color: #a94442;">{{ draft_error }}</p>
+      <p class="text-danger">{{ draft_error }}</p>
     </div>
     {% endif %}

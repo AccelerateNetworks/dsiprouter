@@ -12,12 +12,13 @@
       height: 4rem;
     }
 
-    #licensing > tbody > tr:hover {
-      background-color: #acbad4;
+    /* BS5 paints table cells over the row background, so set the cell state colour */
+    #licensing > tbody > tr:hover > td {
+      --bs-table-bg-state: #acbad4;
     }
 
-    [data-theme="dark"] #licensing > tbody > tr:hover {
-      background-color: #35476b;
+    [data-theme="dark"] #licensing > tbody > tr:hover > td {
+      --bs-table-bg-state: #35476b;
     }
 
     #licensing > tbody > tr > td:has(.dt-resize-height) {
@@ -89,9 +90,9 @@
   </div>
 
   <div class="tableAddButton">
-    <div class="btn-group mr-2">
-      <button id='open-LicenseAdd' class='btn btn-success btn-md' data-title="Activate" data-toggle="modal"
-              data-target="#add">
+    <div class="btn-group me-2">
+      <button id='open-LicenseAdd' class='btn btn-success btn-md' data-title="Activate" data-bs-toggle="modal"
+              data-bs-target="#add">
         Add
       </button>
     </div>
@@ -108,7 +109,7 @@
       <th data-field="active">Active</th>
       <th data-field="active">Valid</th>
       <th data-field="expires">Expiration Date</th>
-      <th class="hidden"></th>
+      <th class="d-none"></th>
     </tr>
     </thead>
   </table>
@@ -123,9 +124,8 @@
 {% block add_modal %}
 
   <div class="modal-header">
-    <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-        class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
     <h4 class="modal-title custom_align" id="Heading">Activate License</h4>
+    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
   </div>
 
   <div class="modal-body">
@@ -135,12 +135,12 @@
       <div class="form-group wrapper-fieldicon-right">
         <input id="add-key" class="form-control key" type="password" name="key"
                placeholder="License Key" autofocus="autofocus">
-        <span class="field-icon toggle-password glyphicon glyphicon-eye-close" data-toggle="#add-key"></span>
+        <span class="field-icon toggle-password ti ti-eye-off" data-toggle="#add-key"></span>
       </div>
 
       <div class="modal-footer">
-        <button type="submit" id="addButton" class="btn btn-success btn-lg" style="width: 100%;"><span
-            class="glyphicon glyphicon-ok-sign"></span> Add
+        <button type="submit" id="addButton" class="btn btn-success btn-lg" style="width: 100%;"><i
+            class="ti ti-circle-check"></i> Add
         </button>
       </div>
     </form>
@@ -152,9 +152,8 @@
 {% block delete_modal %}
 
   <div class="modal-header">
-    <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-        class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
     <h4 class="modal-title custom_align" id="Heading">Deactivate License</h4>
+    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
   </div>
 
   <div class="modal-body">
@@ -162,16 +161,16 @@
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
       <input class="key" type="hidden" name="key">
 
-      <div class="alert alert-danger"><span class="glyphicon glyphicon-warning-sign"></span>
+      <div class="alert alert-danger"><i class="ti ti-alert-triangle"></i>
         Are you sure you want to deactivate this License?
       </div>
 
       <div class="modal-footer ">
-        <button id="deleteButton" type="button" class="btn btn-success"><span
-            class="glyphicon glyphicon-ok-sign" autofocus="autofocus"></span> Yes
+        <button id="deleteButton" type="button" class="btn btn-success"><i
+            class="ti ti-circle-check" autofocus="autofocus"></i> Yes
         </button>
-        <button type="button" class="btn btn-default" data-dismiss="modal"><span
-            class="glyphicon glyphicon-remove"></span> No
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i
+            class="ti ti-x"></i> No
         </button>
       </div>
     </form>

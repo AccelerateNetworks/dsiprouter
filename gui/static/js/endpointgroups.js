@@ -248,7 +248,7 @@
         }
 
         btn.addClass("btn-success");
-        btn.html("<span class='glyphicon glyphicon-check'></span> Saved!");
+        btn.html("<i class='ti ti-check'></i> Saved!");
         btn.attr("disabled", true);
 
         // Update Reload buttons
@@ -301,7 +301,11 @@
     modal_body.find(".cdr_send_day").val('1');
     modal_body.find(".cdr_send_month").val('*');
     modal_body.find(".cdr_send_weekday").val('*');
-    modal_body.find('.FusionPBXDomainOptions').addClass("hidden");
+    modal_body.find('.FusionPBXDomainOptions').addClass("d-none");
+    /* reset the FusionPBX toggle to off; if the widget is already built its
+       intercepted 'checked' setter updates the slider, otherwise the state is
+       picked up when the tab is next shown */
+    modal_body.find(".toggleFusionPBXDomain").prop('checked', false).trigger('change');
     modal_body.find('.updateButton').attr("disabled", false);
 
     // Clear out update button in add footer
@@ -314,13 +318,13 @@
     var btn;
     if (modal_selector == "#add") {
       btn = $('#add .modal-footer').find('#addButton');
-      btn.html("<span class='glyphicon glyphicon-ok-sign'></span> Add");
+      btn.html("<i class='ti ti-circle-check'></i> Add");
       btn.removeClass("btn-success");
       btn.addClass("btn-primary");
     }
     else {
       btn = $('#edit .modal-footer').find('#updateButton');
-      btn.html("<span class='glyphicon glyphicon-ok-sign'></span> Update");
+      btn.html("<i class='ti ti-circle-check'></i> Update");
       btn.removeClass("btn-success");
       btn.addClass("btn-warning");
     }
@@ -331,12 +335,13 @@
       $(this).remove();
     })
 
-    /* start endpoint-nav on first tab */
-    modal_body.find('#endpoint-nav .nav-tabs > li').removeClass("active");
-    modal_body.find('#endpoint-nav > .nav-tabs a').first().trigger('click');
+    /* start endpoint-nav on first tab
+       (BS5 tabs listen for native clicks, which jQuery .trigger('click') does
+       not dispatch on <a> elements, so show the tab through the tab API) */
+    modal_body.find('#endpoint-nav > .nav-tabs a').first().tab('show');
 
     // make sure userpwd options not shown
-    modal_body.find('.userpwd').addClass('hidden');
+    modal_body.find('.userpwd').addClass('d-none');
 
     /* make sure ip_addr not disabled */
     toggleElemDisabled(modal_body.find('.ip_addr'), false);
@@ -351,13 +356,13 @@
 
     if (gwgroup_data.auth.type == "ip") {
       $('#ip2.authtype').prop('checked', true);
-      $("#userpwd_enabled2").addClass('hidden');
-      $("#userpwd_enabled").addClass('hidden');
+      $("#userpwd_enabled2").addClass('d-none');
+      $("#userpwd_enabled").addClass('d-none');
     }
     else {
       $('#userpwd2.authtype').prop('checked', true);
-      $("#userpwd_enabled2").removeClass('hidden');
-      $("#userpwd_enabled").removeClass('hidden');
+      $("#userpwd_enabled2").removeClass('d-none');
+      $("#userpwd_enabled").removeClass('d-none');
     }
 
     // parse the cdr_send_interval
@@ -390,7 +395,7 @@
     var updatebtn = $('#edit .modal-footer').find("#updateButton");
     updatebtn.removeClass("btn-success");
     updatebtn.addClass("btn-warning");
-    updatebtn.html("<span class='glyphicon glyphicon-ok-sign'></span>Update");
+    updatebtn.html("<i class='ti ti-circle-check'></i>Update");
 
     if (gwgroup_data.endpoints) {
       for (var i = 0; i < gwgroup_data.endpoints.length; i++) {
@@ -399,12 +404,13 @@
       endpoint_table1.data('Tabledit').reload();
     }
 
-    if (gwgroup_data.fusionpbx.enabled) {
-      modal_body.find(".toggleFusionPBXDomain").bootstrapToggle('on');
-    }
-    else {
-      modal_body.find(".toggleFusionPBXDomain").bootstrapToggle('off');
-    }
+    /* Set the underlying checkbox state and let the change handler sync the
+       hidden field / options. The bootstrap5-toggle widget renders from this
+       state when its tab is shown (see the shown.bs.tab handler); don't call
+       .bootstrapToggle() here, it throws while the FusionPBX tab is hidden. */
+    modal_body.find(".toggleFusionPBXDomain")
+      .prop('checked', !!gwgroup_data.fusionpbx.enabled)
+      .trigger('change');
 
     if (gwgroup_data.auth.type == "userpwd") {
       /* userpwd auth enabled, Set the radio button to true */
@@ -480,7 +486,7 @@
 
       // Show the auth tab by default when the modal shows
       var modal_body = $('#edit .modal-body');
-      modal_body.find("[name='auth-toggle']").trigger('click');
+      modal_body.find("a[name='auth-toggle']").tab('show');
 
       // Put into JSON Message and send over
       $.ajax({
@@ -525,15 +531,23 @@
       var modal_body = modal.find('.modal-body');
 
       if (self.is(":checked") || self.prop("checked")) {
-        modal_body.find('.FusionPBXDomainOptions').removeClass("hidden");
+        modal_body.find('.FusionPBXDomainOptions').removeClass("d-none");
         modal_body.find('.fusionpbx_db_enabled').val(1);
-        self.bootstrapToggle('on');
       }
       else {
-        modal_body.find('.FusionPBXDomainOptions').addClass("hidden");
+        modal_body.find('.FusionPBXDomainOptions').addClass("d-none");
         modal_body.find('.fusionpbx_db_enabled').val(0);
-        self.bootstrapToggle('off');
       }
+    });
+
+    /* bootstrap5-toggle (ecmas build) throws if constructed while its element is
+       hidden, so it cannot be auto-initialized inside a hidden tab pane. Build
+       (or re-render) the FusionPBX toggle when its tab is shown and therefore
+       visible. Re-rendering also recalculates the slider size correctly. */
+    $('a[name="fusion-toggle"]').on('shown.bs.tab', function() {
+      $($(this).attr('href')).find('.toggleFusionPBXDomain').each(function() {
+        this.bootstrapToggle(this.bsToggle ? 'rerender' : undefined);
+      });
     });
 
     /* listener for freePBX toggle */
@@ -543,14 +557,12 @@
       var modal_body = modal.find('.modal-body');
 
       if (self.is(":checked") || self.prop("checked")) {
-        modal_body.find('.FreePBXDomainOptions').removeClass("hidden");
+        modal_body.find('.FreePBXDomainOptions').removeClass("d-none");
         modal_body.find('.freepbx_enabled').val(1);
-        self.bootstrapToggle('on');
       }
       else {
-        modal_body.find('.FreePBXDomainOptions').addClass("hidden");
+        modal_body.find('.FreePBXDomainOptions').addClass("d-none");
         modal_body.find('.freepbx_enabled').val(0);
-        self.bootstrapToggle('off');
       }
     });
 
@@ -558,13 +570,13 @@
       var input = $($(this).attr("toggle"));
       if (input.attr("type") == "password") {
         input.attr("type", "text");
-        $(this).removeClass("glyphicon glyphicon-eye-close");
-        $(this).addClass("glyphicon glyphicon-eye-open");
+        $(this).removeClass("ti-eye-off");
+        $(this).addClass("ti-eye");
       }
       else {
         input.attr("type", "password");
-        $(this).removeClass("glyphicon glyphicon-eye-open");
-        $(this).addClass("glyphicon glyphicon-eye-close");
+        $(this).removeClass("ti-eye");
+        $(this).addClass("ti-eye-off");
       }
     });
 
@@ -574,7 +586,7 @@
       var togglepwd_span = $(".toggle-password");
 
       if ($('#ip').is(':checked')) {
-        userpwd_div.addClass('hidden');
+        userpwd_div.addClass('d-none');
       }
       else {
         $.ajax({
@@ -585,12 +597,12 @@
           success: function(response, textStatus, jqXHR) {
             authpwd_inp.attr("type", "text");
             authpwd_inp.val(response.data[0])
-            togglepwd_span.removeClass("glyphicon glyphicon-eye-close");
-            togglepwd_span.addClass("glyphicon glyphicon-eye-open");
+            togglepwd_span.removeClass("ti-eye-off");
+            togglepwd_span.addClass("ti-eye");
           }
         });
 
-        userpwd_div.removeClass('hidden');
+        userpwd_div.removeClass('d-none');
       }
     });
 
@@ -598,10 +610,10 @@
       var userpwd_div = $('#userpwd_enabled2');
 
       if ($('#ip2').is(':checked')) {
-        userpwd_div.addClass('hidden');
+        userpwd_div.addClass('d-none');
       }
       else {
-        userpwd_div.removeClass('hidden');
+        userpwd_div.removeClass('d-none');
       }
     });
 

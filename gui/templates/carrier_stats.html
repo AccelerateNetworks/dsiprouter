@@ -5,35 +5,27 @@
 {% block custom_css %}
   <style>
     .stats-tabs { margin-bottom: 0; }
-    .tab-content { border: 1px solid #ddd; border-top: none; padding: 1em; background: #fff; }
+    .tab-content { border: 1px solid var(--bs-border-color); border-top: none; padding: 1em; background: var(--bs-body-bg); }
     .stats-summary { margin-bottom: 1.2em; }
     .stats-summary .stat-box {
       display: inline-block; min-width: 130px; padding: 0.6em 1em;
-      background: #f5f5f5; border: 1px solid #ddd; border-radius: 4px;
+      background: var(--bs-tertiary-bg); border: 1px solid var(--bs-border-color); border-radius: 4px;
       text-align: center; margin-right: 0.6em; margin-bottom: 0.4em;
     }
     .stats-summary .stat-box .stat-val { font-size: 1.5em; font-weight: bold; }
-    .stats-summary .stat-box .stat-lbl { font-size: 0.8em; color: #666; }
+    .stats-summary .stat-box .stat-lbl { font-size: 0.8em; color: var(--bs-secondary-color); }
     .filter-bar { margin-bottom: 1em; display: flex; flex-wrap: wrap; gap: 0.5em; align-items: flex-end; }
     .filter-bar .form-group { margin-bottom: 0; }
     table.stats-table { width: 100%; }
-    table.stats-table th { background: #337ab7; color: #fff; cursor: pointer; white-space: nowrap; }
+    table.stats-table th { background: var(--bs-primary); color: #fff; cursor: pointer; white-space: nowrap; }
     table.stats-table th:after       { content: ' \25B4\25BE'; font-size: 0.7em; opacity: 0.5; }
     table.stats-table th.sort-asc:after  { content: ' \25B2'; font-size: 0.7em; opacity: 1; }
     table.stats-table th.sort-desc:after { content: ' \25BC'; font-size: 0.7em; opacity: 1; }
-    table.stats-table tbody tr:hover { background: #eef4ff; }
     .asr-bar { display: inline-block; height: 10px; background: #5cb85c; border-radius: 3px; vertical-align: middle; }
     .asr-pct { margin-left: 4px; font-size: 0.85em; }
-    .lata-group-hdr td { background: #ddeeff; font-weight: bold; }
-    .lata-group-totals { font-weight: normal; color: #555; margin-left: 0.8em; font-size: 0.9em; }
+    .lata-group-hdr td { background: var(--bs-primary-bg-subtle); font-weight: bold; }
+    .lata-group-totals { font-weight: normal; color: var(--bs-secondary-color); margin-left: 0.8em; font-size: 0.9em; }
     #loadingSpinner { display: none; text-align: center; padding: 2em; }
-
-    [data-theme="dark"] .tab-content { background: #1e1e1e; border-color: #444; }
-    [data-theme="dark"] .stats-summary .stat-box { background: #2a2a2a; border-color: #444; }
-    [data-theme="dark"] .stats-summary .stat-box .stat-lbl { color: #aaa; }
-    [data-theme="dark"] table.stats-table tbody tr:hover { background: #333; }
-    [data-theme="dark"] .lata-group-hdr td { background: #2a3b4d; color: #e0e0e0; }
-    [data-theme="dark"] .lata-group-totals { color: #aaa; }
   </style>
 {% endblock %}
 
@@ -41,25 +33,25 @@
 {% block body %}
 <div class="container-fluid" style="padding: 1em 2em;">
 
-  <h3><i class="fa fa-bar-chart"></i> Carrier Traffic Statistics</h3>
+  <h3><i class="ti ti-chart-bar"></i> Carrier Traffic Statistics</h3>
 
   <!-- ── Filter bar ── -->
   <div class="filter-bar">
     <div class="form-group">
       <label>Carrier</label>
-      <select id="filterCarrier" class="form-control" style="min-width:160px;">
+      <select id="filterCarrier" class="form-select" style="min-width:160px;">
         <option value="">All Carriers</option>
       </select>
     </div>
     <div class="form-group">
       <label>Media Server</label>
-      <select id="filterMedia" class="form-control" style="min-width:160px;">
+      <select id="filterMedia" class="form-select" style="min-width:160px;">
         <option value="">All Media Servers</option>
       </select>
     </div>
     <div class="form-group">
       <label>LATA</label>
-      <select id="filterLata" class="form-control" style="min-width:100px;">
+      <select id="filterLata" class="form-select" style="min-width:100px;">
         <option value="">All LATAs</option>
       </select>
     </div>
@@ -72,7 +64,7 @@
       <input type="date" id="filterDateTo" class="form-control">
     </div>
     <div class="form-group" style="padding-top:24px;">
-      <button id="btnRefresh" class="btn btn-primary"><i class="fa fa-refresh"></i> Refresh</button>
+      <button id="btnRefresh" class="btn btn-primary"><i class="ti ti-refresh"></i> Refresh</button>
     </div>
   </div>
 
@@ -86,14 +78,14 @@
     <div class="stat-box"><div class="stat-val" id="sumTotalCost">—</div><div class="stat-lbl">Total Cost ($)</div></div>
   </div>
 
-  <div id="loadingSpinner"><i class="fa fa-spinner fa-spin fa-2x"></i> Loading…</div>
+  <div id="loadingSpinner"><span class="spinner-border" role="status"></span> Loading…</div>
 
   <!-- ── Tabs ── -->
   <ul class="nav nav-tabs stats-tabs" id="statsTabs">
-    <li class="active"><a href="#tabNpanxx"  data-toggle="tab">By NPANXX &amp; Carrier</a></li>
-    <li><a href="#tabCarrier" data-toggle="tab">By Carrier</a></li>
-    <li><a href="#tabMedia"   data-toggle="tab">By Media Server</a></li>
-    <li><a href="#tabLata"    data-toggle="tab">By LATA &amp; Carrier</a></li>
+    <li class="nav-item"><a class="nav-link active" href="#tabNpanxx"  data-bs-toggle="tab">By NPANXX &amp; Carrier</a></li>
+    <li class="nav-item"><a class="nav-link" href="#tabCarrier" data-bs-toggle="tab">By Carrier</a></li>
+    <li class="nav-item"><a class="nav-link" href="#tabMedia"   data-bs-toggle="tab">By Media Server</a></li>
+    <li class="nav-item"><a class="nav-link" href="#tabLata"    data-bs-toggle="tab">By LATA &amp; Carrier</a></li>
   </ul>
 
   <div class="tab-content">
@@ -101,7 +93,7 @@
     <!-- Tab 1: NPANXX per carrier -->
     <div class="tab-pane active" id="tabNpanxx">
       <p class="text-muted" style="font-size:0.85em;">One row per (LRN NPANXX, carrier) combination. NPANXX is the first 6 digits of the LRN. ASR includes all attempts (answered + failed). PDD = post-dial delay to first ring.</p>
-      <table class="table table-striped table-condensed table-bordered stats-table" id="tblNpanxx">
+      <table class="table table-striped table-hover table-sm table-bordered stats-table" id="tblNpanxx">
         <thead><tr>
           <th>NPANXX</th><th>Carrier</th>
           <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th><th>Rate ($/min)</th><th>Total Cost ($)</th>
@@ -113,7 +105,7 @@
     <!-- Tab 2: Aggregate per carrier -->
     <div class="tab-pane" id="tabCarrier">
       <p class="text-muted" style="font-size:0.85em;">Aggregate statistics per carrier across all LRN prefixes. ASR includes all attempts (answered + failed). PDD = post-dial delay to first ring.</p>
-      <table class="table table-striped table-condensed table-bordered stats-table" id="tblCarrier">
+      <table class="table table-striped table-hover table-sm table-bordered stats-table" id="tblCarrier">
         <thead><tr>
           <th>Carrier</th>
           <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th><th>Rate ($/min)</th><th>Total Cost ($)</th>
@@ -126,9 +118,9 @@
     <div class="tab-pane" id="tabMedia">
       <p class="text-muted" style="font-size:0.85em;">One row per (media server IP, carrier) combination, so a media IP shared by more than one carrier doesn't blend their stats together. PDD = average post-dial delay to first ring for calls through this server.</p>
       <div class="form-group" style="max-width:260px;">
-        <input type="text" id="filterMediaSearch" class="form-control input-sm" placeholder="Search IP or partial IP…" autocomplete="off">
+        <input type="text" id="filterMediaSearch" class="form-control form-control-sm" placeholder="Search IP or partial IP…" autocomplete="off">
       </div>
-      <table class="table table-striped table-condensed table-bordered stats-table" id="tblMedia">
+      <table class="table table-striped table-hover table-sm table-bordered stats-table" id="tblMedia">
         <thead><tr>
           <th>Media Server</th><th>Carrier</th>
           <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th>
@@ -140,7 +132,7 @@
     <!-- Tab 4: Per LATA group per carrier -->
     <div class="tab-pane" id="tabLata">
       <p class="text-muted" style="font-size:0.85em;">Statistics grouped by LATA and carrier. LRNs without a LATA are shown under "(unknown)". ASR includes all attempts.</p>
-      <table class="table table-striped table-condensed table-bordered stats-table" id="tblLata">
+      <table class="table table-striped table-hover table-sm table-bordered stats-table" id="tblLata">
         <thead><tr>
           <th>LATA</th><th>Carrier</th>
           <th>Attempts</th><th>Answered</th><th>ASR</th><th>ACD (s)</th><th>Total Min</th><th>Avg PDD (s)</th><th>Rate ($/min)</th><th>Total Cost ($)</th>
@@ -487,7 +479,7 @@
         var t = totals[lataLabel];
         var tAsr = t.total_calls > 0 ? (t.answered / t.total_calls * 100) : 0;
         $tb.append('<tr class="lata-group-hdr"><td colspan="10">'
-          + '<i class="fa fa-map-marker"></i> LATA ' + lataLabel
+          + '<i class="ti ti-map-pin"></i> LATA ' + lataLabel
           + '<span class="lata-group-totals">'
           +   fmtNum(t.total_calls) + ' attempts, '
           +   fmtNum(t.answered) + ' answered (' + tAsr.toFixed(1) + '%), '

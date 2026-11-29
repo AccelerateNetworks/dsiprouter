@@ -53,7 +53,7 @@
     media_ip_mismatch: ['warning', 'media IP mismatch'],
     known_fas:         ['danger',  'known FAS'],
     one_way_audio:     ['danger',  'one-way audio'],
-    manual:            ['default', 'manual'],
+    manual:            ['secondary', 'manual'],
     other:             ['info',    'other']
   };
 
@@ -497,14 +497,14 @@
         : c.info.cat === 'known_fas' ? b[1] + ': ' + c.info.vendors.join(', ') : b[1];
       $tb.append(
         $('<tr>').append(
-          $('<td>').append($('<input>', { type: 'checkbox', 'class': 'fas-call-cb' })
+          $('<td>').append($('<input>', { type: 'checkbox', 'class': 'form-check-input fas-call-cb' })
             .prop('checked', !!selected[c.row.call_id]).data('call-id', c.row.call_id)),
           $('<td>').text(fmtTime(c.row.call_start_time)),
           $('<td>').text(c.row.call_duration),
           $('<td>').text(tn(c.row.dst_username)),
           $('<td>').text(rcptCarrier(c.row)),
           $('<td>').html(mediaCellHtml(c.info)),
-          $('<td>').html('<span class="label label-' + b[0] + '">' + esc(label) + '</span>')
+          $('<td>').html('<span class="badge text-bg-' + b[0] + '">' + esc(label) + '</span>')
         )
       );
     });
@@ -612,7 +612,7 @@
     TEMPLATE_FIELDS.forEach(function (f) {
       $f.append(
         $('<div class="form-group">').append(
-          $('<label>', { 'for': 'fasTpl_' + f[0] }).text(f[1]),
+          $('<label>', { 'for': 'fasTpl_' + f[0], 'class': 'form-label' }).text(f[1]),
           $('<textarea>', { 'class': 'form-control', id: 'fasTpl_' + f[0], rows: f[2] }).val(values[f[0]] || '')
         )
       );

@@ -133,7 +133,7 @@
   function renderRcptCarrier(company, companytype) {
     if (!company) return '';
     return companytype
-      ? company + ' <span class="label label-default" style="font-size:0.75em;vertical-align:middle;">'
+      ? company + ' <span class="badge text-bg-secondary" style="font-size:0.75em;vertical-align:middle;">'
         + companytype + '</span>'
       : company;
   }
@@ -202,10 +202,10 @@
    */
   function renderSSBadge(row) {
     if (!row || !row.ss_signed) {
-      return '<span class="label label-default" title="No rotated cert URL was signed for this call (predates the STIR/SHAKEN rotation prototype, or this leg never signs outbound)">n/a</span>';
+      return '<span class="badge text-bg-secondary" title="No rotated cert URL was signed for this call (predates the STIR/SHAKEN rotation prototype, or this leg never signs outbound)">n/a</span>';
     }
     if (!row.ss_fetched) {
-      return '<span class="label label-warning" title="A rotated cert URL was signed for this call but no fetch was observed">not verified</span>';
+      return '<span class="badge text-bg-warning" title="A rotated cert URL was signed for this call but no fetch was observed">not verified</span>';
     }
     var tip = 'Cert fetched';
     if (row.ss_fetch_delay_ms != null) tip += ' ' + row.ss_fetch_delay_ms + 'ms after signing';
@@ -235,7 +235,7 @@
     var ipHtml    = ip    ? ' <small class="text-muted">' + $('<span>').text(ip).html() + '</small>' : '';
     var labelHtml = label ? ' <small class="text-muted">(' + $('<span>').text(label).html() + ')</small>' : '';
     var matchHtml = best  ? ' <small class="text-muted" title="Matched to destination carrier">&#9733;</small>' : '';
-    return '<span class="label label-success" title="' + $('<span>').text(tip).html() + '">verified</span>' + ipHtml + labelHtml + matchHtml;
+    return '<span class="badge text-bg-success" title="' + $('<span>').text(tip).html() + '">verified</span>' + ipHtml + labelHtml + matchHtml;
   }
 
   /**
@@ -429,7 +429,7 @@
       var count = fetches.filter(function (f) { return f.fetch_ip === ip; }).length;
       return '<div class="ss-wf-legend-row">' +
         '<span class="ss-wf-swatch" style="background:' + ipColor[ip] + '"></span>' +
-        esc(label) + (override ? ' <span class="text-muted glyphicon glyphicon-pencil" title="Manually labeled (ASN override) -- unrelated to whether this IP is associated with this call\'s destination carrier" style="font-size:0.85em;"></span>' : '') +
+        esc(label) + (override ? ' <span class="text-muted ti ti-pencil" title="Manually labeled (ASN override) -- unrelated to whether this IP is associated with this call\'s destination carrier" style="font-size:0.85em;"></span>' : '') +
         ' <span class="text-muted">(' + esc(ip) + ', ' + count + (count === 1 ? ' fetch' : ' fetches') + ')</span>' +
         '</div>';
     }).join('');
@@ -451,25 +451,40 @@
     );
   }
 
+  /** Bootstrap 5 popover instance on a cell, if one exists. */
+  function ssPopoverOf($cell) {
+    return ($cell && $cell.length) ? bootstrap.Popover.getInstance($cell[0]) : null;
+  }
+
+  // Bootstrap 5's popover sanitizer strips style/title attributes by default;
+  // the waterfall positions/colours its marks with inline styles and labels
+  // them with titles (all values escaped in buildWaterfallHtml()).
+  var SS_POPOVER_ALLOWLIST = (function () {
+    var list = $.extend(true, {}, bootstrap.Popover.Default.allowList);
+    list['*'] = (list['*'] || []).concat(['style', 'title']);
+    return list;
+  })();
+
   function showSSPopover($cell, detail, pinned) {
-    if ($cell.data('bs.popover')) $cell.popover('destroy');
+    if (ssPopoverOf($cell)) $cell.popover('dispose');
     $cell.popover({
       html: true,
       trigger: 'manual',
       // Prefer opening to the left: the STIR/SHAKEN column is the table's
       // last column, so a popover centered/right of the cell routinely ran
-      // off the right edge of the viewport. Bootstrap 3.3's "auto" mechanism
-      // still flips back to the right if there's not enough room on the left
-      // (e.g. a narrow/mobile viewport), and `viewport` keeps the calculation
-      // bounded to the actual visible area instead of the full document.
-      placement: 'auto left',
-      viewport: { selector: 'body', padding: 8 },
+      // off the right edge of the viewport. Bootstrap 5 (Popper) still flips
+      // to the fallback placements if there's not enough room on the left
+      // (e.g. a narrow/mobile viewport), and Popper keeps the calculation
+      // bounded to the actual visible area (the viewport) by default.
+      placement: 'left',
+      fallbackPlacements: ['left', 'right', 'bottom', 'top'],
       container: 'body',
+      allowList: SS_POPOVER_ALLOWLIST,
       // Custom template adds the ss-popover class to the root .popover
       // element, so CSS can widen just this popover (see enhanced_cdrs.html)
       // instead of loosening Bootstrap's 276px default for every popover.
-      template: '<div class="popover ss-popover" role="tooltip"><div class="arrow"></div>' +
-        '<h3 class="popover-title"></h3><div class="popover-content"></div></div>',
+      template: '<div class="popover ss-popover" role="tooltip"><div class="popover-arrow"></div>' +
+        '<h3 class="popover-header"></h3><div class="popover-body"></div></div>',
       content: buildWaterfallHtml(detail, pinned)
     });
     $cell.popover('show');
@@ -477,7 +492,7 @@
 
   function closeSSPopover(callId) {
     var $cell = $('#cdrs').find('td.ss-cell[data-call-id="' + callId + '"]');
-    if ($cell.data('bs.popover')) $cell.popover('destroy');
+    if (ssPopoverOf($cell)) $cell.popover('dispose');
   }
 
   /**
@@ -514,7 +529,7 @@
     function scheduleSSClose() {
       clearTimeout(ssCloseTimer);
       ssCloseTimer = setTimeout(function () {
-        if (ssHoverCell && ssHoverCell.data('bs.popover')) ssHoverCell.popover('destroy');
+        if (ssPopoverOf(ssHoverCell)) ssHoverCell.popover('dispose');
         ssHoverCell = null;
       }, 300);
     }
@@ -740,7 +755,7 @@
       var lbl = lookupLabel(ip);
       return lbl ? lbl + ' (' + ip + ')' : ip;
     }).join(', ');
-    return ' <span class="label label-warning" ' +
+    return ' <span class="badge text-bg-warning" ' +
       'title="RTP was actually observed arriving from an IP the carrier didn\'t advertise as its Media IP">' +
       'Actual: ' + text + '</span>';
   }
@@ -758,8 +773,8 @@
   // -------------------------------------------------------------------------
 
   function changeLoadingState(isLoading) {
-    if (isLoading) loading_spinner.removeClass('hidden');
-    else           loading_spinner.addClass('hidden');
+    if (isLoading) loading_spinner.removeClass('d-none');
+    else           loading_spinner.addClass('d-none');
   }
 
   var cdr_ajax_error_box = $('#cdr-ajax-error');
@@ -903,12 +918,12 @@
             render: function (data, type, row) {
               if (type !== 'display' || !data) return data || '';
               var code = parseInt(data, 10);
-              var cls = code < 300 ? 'label-success'
-                      : code < 400 ? 'label-info'
-                      : code < 500 ? 'label-warning'
-                      : 'label-danger';
+              var cls = code < 300 ? 'text-bg-success'
+                      : code < 400 ? 'text-bg-info'
+                      : code < 500 ? 'text-bg-warning'
+                      : 'text-bg-danger';
               var tip = row.sip_reason ? ' title="' + $('<span>').text(row.sip_reason).html() + '"' : '';
-              return '<span class="label ' + cls + '"' + tip + '>' + data + '</span>';
+              return '<span class="badge ' + cls + '"' + tip + '>' + data + '</span>';
             }
           },
           { data: 'call_direction' },
@@ -995,7 +1010,8 @@
                 f = f.trim();
                 var cls = severity[f] || 'default';
                 var label = f.replace(/_/g, ' ');
-                return '<span class="label label-' + cls + '" style="margin:1px;display:inline-block;">' + label + '</span>';
+                if (cls === 'default') cls = 'secondary';
+                return '<span class="badge text-bg-' + cls + '" style="margin:1px;display:inline-block;">' + label + '</span>';
               }).join(' ');
             }
           },
@@ -1035,7 +1051,7 @@
               if (!data) return '';
               var url = RECORDING_BASE + encodeURIComponent(row.call_id);
               return '<a href="' + url + '" target="_blank" rel="noopener" title="Play FusionPBX recording">'
-                   + '<span class="glyphicon glyphicon-headphones"></span></a>';
+                   + '<i class="ti ti-headphones"></i></a>';
             }
           }
         ],
@@ -1053,7 +1069,8 @@
       });
 
       // DataTables renders its filter box as a sibling of the <table>, inside
-      // the auto-generated #cdrs_filter wrapper -- not a descendant of #cdrs
+      // the auto-generated .dt-search wrapper (#cdrs_filter in DataTables
+      // 1.x) -- not a descendant of #cdrs
       // itself, so a plain `#cdrs input[type="search"]` selector never
       // matches anything (this used to silently no-op every binding below,
       // and _applyCdrFilters() below hit the same bug: cdr_table.search()
@@ -1062,7 +1079,7 @@
       // `.draw()` on that string threw -- Apply Filters never actually
       // requeried, and the loading spinner it had just shown was never
       // cleared since drawCallback was never reached).
-      var searchbox = $('#cdrs_filter input[type="search"]');
+      var searchbox = $('#cdrs_wrapper .dt-search input[type="search"]');
       searchbox.unbind();
       // Typing here no longer re-queries on its own -- see _applyCdrFilters().
       // Enter still submits immediately, as a shortcut for "just this one".
@@ -1113,7 +1130,7 @@
     Object.keys(groups).sort().forEach(function (lbl) {
       tbody.append(
         $('<tr>').append(
-          $('<td>', { colspan: 2, style: 'font-weight: bold; background: #f5f5f5; padding: 4px 8px;' }).text(lbl)
+          $('<td>', { colspan: 2, style: 'font-weight: bold; background: var(--bs-tertiary-bg); padding: 4px 8px;' }).text(lbl)
         )
       );
       groups[lbl].sort().forEach(function (ip) {
@@ -1121,8 +1138,8 @@
           .append($('<td>').text(ip))
           .append(
             $('<td>').append(
-              $('<button>', { 'class': 'btn btn-danger btn-xs', 'data-ip': ip })
-                .html('<span class="glyphicon glyphicon-trash"></span>')
+              $('<button>', { 'class': 'btn btn-danger btn-sm', 'data-ip': ip })
+                .html('<i class="ti ti-trash"></i>')
                 .on('click', function () { deleteLabel(ip); })
             )
           );
@@ -1143,7 +1160,7 @@
 
     unlabeled.forEach(function (ip) {
       $list.append(
-        $('<button>', { type: 'button', 'class': 'btn btn-default btn-xs', style: 'margin:0 4px 4px 0;' })
+        $('<button>', { type: 'button', 'class': 'btn btn-outline-secondary btn-sm', style: 'margin:0 4px 4px 0;' })
           .text(ip)
           .on('click', function () {
             $('#labelIpInput').val(ip).trigger('input');
@@ -1187,7 +1204,7 @@
 
     unlabeled.forEach(function (ip) {
       $list.append(
-        $('<button>', { type: 'button', 'class': 'btn btn-default btn-xs', style: 'margin:0 4px 4px 0;' })
+        $('<button>', { type: 'button', 'class': 'btn btn-outline-secondary btn-sm', style: 'margin:0 4px 4px 0;' })
           .text(ip)
           .on('click', function () {
             $('#asnIpInput').val(ip).trigger('input');
@@ -1221,8 +1238,8 @@
         .append($('<td>').text(asnOverrides[ip]))
         .append(
           $('<td>').append(
-            $('<button>', { 'class': 'btn btn-danger btn-xs', 'data-ip': ip })
-              .html('<span class="glyphicon glyphicon-trash"></span>')
+            $('<button>', { 'class': 'btn btn-danger btn-sm', 'data-ip': ip })
+              .html('<i class="ti ti-trash"></i>')
               .on('click', function () { deleteAsnOverride(ip); })
           )
         );
@@ -1285,7 +1302,7 @@
     // here instead of leaving it stuck forever waiting for a request that
     // was never sent.
     try {
-      cdr_table.search($('#cdrs_filter input[type="search"]').val()).draw();
+      cdr_table.search($('#cdrs_wrapper .dt-search input[type="search"]').val()).draw();
     } catch (e) {
       changeLoadingState(false);
       showCdrAjaxError('applying filters', null, e.message, null);
@@ -1404,7 +1421,7 @@
       var escDisp = $('<span>').text(disp).html();
       var chk = self._checked[v] ? ' checked' : '';
       $list.append(
-        '<li><label><input type="checkbox" id="' + uid + '" value="' + escVal + '"' + chk + '> ' + escDisp + '</label></li>'
+        '<li><label><input type="checkbox" class="form-check-input mt-0" id="' + uid + '" value="' + escVal + '"' + chk + '> ' + escDisp + '</label></li>'
       );
     });
 
@@ -1528,12 +1545,21 @@
     $('#cdr-filter-dtstart').val(_fmtDate(twoDaysAgoDate));
     $('#cdr-filter-dtend').val(_fmtDate(todayDate));
 
-    $('#cdr-date-range').datepicker({
-      format: 'yyyy-mm-dd',
-      autoclose: true,
-      todayHighlight: true,
-      endDate: '0d'
-    }).on('changeDate', function () {
+    // Native <input type="date"> (value is already yyyy-mm-dd, the same
+    // format the API received from bootstrap-datepicker). max = today stands
+    // in for the old endDate: '0d'; start/end bound each other's picker like
+    // the old input-daterange did.
+    function _syncDateBounds() {
+      var today = _fmtDate(new Date());
+      var start = $('#cdr-filter-dtstart').val();
+      var end   = $('#cdr-filter-dtend').val();
+      $('#cdr-filter-dtstart').attr('max', end || today);
+      $('#cdr-filter-dtend').attr({ min: start || null, max: today });
+    }
+    _syncDateBounds();
+
+    $('#cdr-filter-dtstart, #cdr-filter-dtend').on('change', function () {
+      _syncDateBounds();
       _cdrFilterReload();
     });
 
@@ -1565,7 +1591,7 @@
             : null;
           var first = (target && target.length)
             ? target
-            : epgroup_select.find('option:not(.hidden):not([disabled])').first();
+            : epgroup_select.find('option:not(.d-none):not([disabled])').first();
           if (first.length) {
             first.prop('selected', true);
             loadCDRDataTable(first.val());
@@ -1576,8 +1602,9 @@
     });
 
     // Default ON = Destination Group hidden, Source Address hidden
-    dst_grp_toggle.bootstrapToggle('on');
-    src_addr_toggle.bootstrapToggle('on');
+    // bootstrap5-toggle has no jQuery plugin: call it on the input element
+    if (dst_grp_toggle[0]) dst_grp_toggle[0].bootstrapToggle('on');
+    if (src_addr_toggle[0]) src_addr_toggle[0].bootstrapToggle('on');
 
     // Toggle Destination Group column visibility (ON = hidden)
     dst_grp_toggle.change(function () {

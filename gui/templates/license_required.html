@@ -38,9 +38,7 @@
     $('.wrap .content .content-inner').css({
       'padding': 0
     });
-    /* fix alert text color */
-    $('.alert > *').css({
-      'color': '#000000'
-    });
+    /* alert text color: BS5 alerts set their own (theme-aware) text color,
+       so the old forced #000000 override is no longer applied (unreadable in dark mode) */
   </script>
 {% endblock %}

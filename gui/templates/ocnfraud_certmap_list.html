@@ -12,7 +12,7 @@
         <td style="word-break: break-all;">{{ row.x5u }}</td>
         <td>{{ row.subject_name or '(unresolved)' }}</td>
         <td>{{ row.last_seen or 'never' }}</td>
-        <td><button type="button" class="btn btn-danger btn-xs certmap-remove" data-x5u="{{ row.x5u }}">Remove</button></td>
+        <td><button type="button" class="btn btn-danger btn-sm certmap-remove" data-x5u="{{ row.x5u }}">Remove</button></td>
       </tr>
       {% endfor %}
     </tbody>
