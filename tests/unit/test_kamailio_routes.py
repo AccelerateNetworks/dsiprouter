@@ -53,6 +53,17 @@ def reqinit_nat_block():
     return block[start:end]
 
 
+RTPE_GATE = 'if ($dlg_var(FLD_USE_RTPE) != "1" && !dlg_isflagset(FLD_USE_RTPE)) {'
+
+
+def rtpe_gate(route_name):
+    """The RTPEngine on/off test at the top of an RTPENGINE* route, verbatim."""
+    block = extract_route(LCR, route_name)
+    start = block.index(RTPE_GATE)
+    end = block.index('\n\t}\n', start) + len('\n\t}\n')
+    return block[start:end]
+
+
 def alias_lines():
     """The template's alias= lines, verbatim."""
     return '\n'.join(l for l in LCR.split('\n') if re.match(r'alias\s*=', l))
@@ -78,6 +89,8 @@ def substdefs(port):
 def harness_cfg(port):
     return f'''#!KAMAILIO
 #!define WITH_NAT
+#!define FLT_SRC_ALLOWED 3
+#!define FLD_USE_RTPE 1
 {substdefs(port)}
 debug=2
 log_stderror=yes
@@ -96,6 +109,8 @@ loadmodule "textops.so"
 loadmodule "sdpops.so"
 loadmodule "htable.so"
 loadmodule "nathelper.so"
+loadmodule "rr.so"
+loadmodule "dialog.so"
 modparam("htable", "htable", "codecpolicy=>size=4;autoexpire=0;")
 modparam("htable", "htable", "ipban=>size=4;autoexpire=300;")
 
@@ -119,7 +134,11 @@ request_route {{
 		append_to_reply("X-Url: $var(lnp_url)\\r\\n");
 		break;
 	case "rport":
+		if ($hdr(X-Allowed) == "1") {{ setflag(FLT_SRC_ALLOWED); }}
 {reqinit_nat_block()}
+		break;
+	case "rtpegate":
+		route(RTPE_GATE);
 		break;
 	case "myself":
 		if (is_myself("$hdr(X-U)")) {{ append_to_reply("X-Me: yes\\r\\n"); }}
@@ -148,6 +167,11 @@ request_route {{
 }}
 
 {extract_route(LCR, 'SET_IPBAN')}
+
+route[RTPE_GATE] {{
+	{rtpe_gate('RTPENGINEDELETE')}
+	append_to_reply("X-Rtpe: on\\r\\n");
+}}
 
 {extract_route(LCR, 'AMRWB_BELOW_OPUS')}
 
@@ -240,44 +264,74 @@ class KamailioRoutes(unittest.TestCase):
         return m.group(1).rstrip('\r') if m else None
 
     # ------------------------------------------------- symmetric signalling
-    def send_from(self, via_host, via_port, contact_host):
-        """INFO with Via sent-by and Contact chosen by the test and no
-        rport param. Returns the reply, or None when it went elsewhere."""
+    def send_from(self, via_host, contact_host, allowed=False):
+        """INFO with Via sent-by and Contact chosen by the test and no rport
+        param. The Via port is a second socket. Returns where the 200 went:
+        'source' (our sending socket) or 'via' (the Via port)."""
+        via = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        via.bind(('127.0.0.1', 0))
+        via.settimeout(2)
+        cid = str(uuid.uuid4())
         try:
-            return self.send('INFO', {
-                'X-Test': 'rport',
-                'Via': f'SIP/2.0/UDP {via_host}:{via_port};branch=z9hG4bK{uuid.uuid4().hex[:12]}',
-                'Contact': f'<sip:+12065550100@{contact_host}:5060>',
-            })
+            try:
+                r = self.send('INFO', {
+                    'X-Test': 'rport',
+                    'X-Allowed': '1' if allowed else '0',
+                    'Via': f'SIP/2.0/UDP {via_host}:{via.getsockname()[1]};branch=z9hG4bK{uuid.uuid4().hex[:12]}',
+                    'Contact': f'<sip:+12065550100@{contact_host}:5060>',
+                }, cid=cid)
+                self.assertTrue(r.startswith('SIP/2.0 200'), r)
+                return 'source'
+            except socket.timeout:
+                pass
+            # without rport the reply goes to the received IP (this host) on
+            # the Via port
+            while True:
+                data = via.recv(65535).decode(errors='replace')
+                if self.header(data, 'Call-ID') == cid and data.startswith('SIP/2.0 200'):
+                    return 'via'
         except socket.timeout:
             return None
+        finally:
+            via.close()
 
     def test_nated_request_replied_to_source_port(self):
-        elsewhere = free_port()   # nothing listens there
-        # private Contact (nat_uac_test 1)
-        r = self.send_from('127.0.0.1', elsewhere, '192.168.10.20')
-        self.assertIsNotNone(r)
-        self.assertTrue(r.startswith('SIP/2.0 200'))
-        # Via address differs from the source (nat_uac_test 2)
-        r = self.send_from('10.20.30.40', elsewhere, '127.0.0.1')
-        self.assertIsNotNone(r)
-        self.assertTrue(r.startswith('SIP/2.0 200'))
+        # private Contact (nat_uac_test 1), any source
+        self.assertEqual(self.send_from('127.0.0.1', '192.168.10.20'), 'source')
+        self.assertEqual(self.send_from('127.0.0.1', '192.168.10.20', allowed=True), 'source')
+        # Via address differs from the source (nat_uac_test 2), unknown source
+        self.assertEqual(self.send_from('10.20.30.40', '127.0.0.1'), 'source')
 
     def test_public_device_keeps_asymmetric_signalling(self):
-        # not NATed: the reply goes to the Via port, not to our socket
-        self.assertIsNone(self.send_from('127.0.0.1', free_port(), '127.0.0.1'))
+        # not NATed: the reply goes to the Via port
+        self.assertEqual(self.send_from('127.0.0.1', '127.0.0.1'), 'via')
+        # address-table source with a Via that differs from the source
+        # (multihomed carrier, FQDN in Via): no forced rport, so the reply
+        # goes to the received IP on the Via port
+        self.assertEqual(self.send_from('10.20.30.40', '127.0.0.1', allowed=True), 'via')
+
+    # ------------------------------------------------------------- rtpengine
+    def test_rtpengine_skipped_without_a_dialog(self):
+        # a stray or late CANCEL/BYE with no dialog bound must not reach
+        # rtpengine_delete() (it would cut an answered call's media)
+        r = self.send('INFO', {'X-Test': 'rtpegate'})
+        self.assertTrue(r.startswith('SIP/2.0 200'), r)
+        self.assertIsNone(self.header(r, 'X-Rtpe'))
 
     # ------------------------------------------------------------- aliases
     def test_template_aliases_match_myself(self):
         p = self.port
+        unused = next(x for x in range(20000, 20100) if x not in (p, 5061, 5090, 4443))
         cases = {
             f'sip:ext.example.test:{p}': 'yes',
             f'sip:int.example.test:{p}': 'yes',
             f'sip:localhost:{p}': 'yes',
             'sip:ext.example.test:5061': 'yes',
             'sip:ext.example.test:4443': 'yes',
+            'sip:int.example.test:5090': 'yes',
+            'sip:ext.example.test:5090': 'no',
             f'sip:other.example.test:{p}': 'no',
-            f'sip:ext.example.test:{p + 1 if p < 65535 else p - 1}': 'no',
+            f'sip:ext.example.test:{unused}': 'no',
         }
         for uri, want in cases.items():
             r = self.send('INFO', {'X-Test': 'myself', 'X-U': uri})
@@ -424,8 +478,10 @@ class MediaAndRouting(unittest.TestCase):
             for name in ('RTPENGINEOFFER', 'RTPENGINEANSWER', 'RTPENGINEDELETE'):
                 route = extract_route(text, name)
                 with self.subTest(role=role, route=name):
-                    self.assertIn('if ($dlg_var(FLD_USE_RTPE) == "0") {', route)
-                    self.assertNotIn('dlg_isflagset(FLD_USE_RTPE)', route)
+                    self.assertEqual(route.count('FLD_USE_RTPE'), 2)
+                    self.assertIn(RTPE_GATE, route)
+                    # the gate comes first
+                    self.assertLess(route.index(RTPE_GATE), route.index('xlog('))
 
     def test_every_media_mode_sets_the_dlg_var(self):
         for role, text in (('LCR', LCR), ('SBC', SBC)):
@@ -439,6 +495,25 @@ class MediaAndRouting(unittest.TestCase):
                         self.assertIn('$dlg_var(FLD_USE_RTPE) = "1";', case)
                     else:
                         self.assertIn('$dlg_var(FLD_USE_RTPE) = "0";', case)
+
+    def test_media_mode_set_without_sdp(self):
+        # a late-offer INVITE still gets FLD_USE_RTPE; only sdp_transport()
+        # needs the body
+        route = extract_route(RAW, 'SET_DST_MEDIA')
+        head = route[:route.index('switch (')]
+        self.assertIn('else if (!is_method("INVITE") || has_totag()) {', head)
+        calls = route.count('sdp_transport("$avp(src_media_tp)");')
+        self.assertEqual(calls, 10)
+        self.assertEqual(route.count('if ($var(has_sdp)) {\n\t\t\t\tsdp_transport('), calls)
+
+    def test_late_cancel_does_not_delete_media(self):
+        # only a CANCEL with no INVITE transaction reaches the end of
+        # HANDLE_CANCEL (RELAY exits): an answered call's media must stay
+        for role, text in (('LCR', LCR), ('SBC', SBC)):
+            with self.subTest(role=role):
+                route = extract_route(text, 'HANDLE_CANCEL')
+                code = re.sub(r'(?m)^\s*#(?!!).*$', '', route)
+                self.assertNotIn('route(RTPENGINEDELETE)', code)
 
     def test_media_transport_never_from_script_var(self):
         # sdp_transport() only fills an $avp; $var(src_media_tp) is always empty
@@ -459,18 +534,23 @@ class MediaAndRouting(unittest.TestCase):
         self.assertNotRegex(RAW, r'(?m)^#!define WITH_REPLY_NO_CONNECT')
         route = extract_route(LCR, 'REQINIT')
         i = route.index('set_reply_no_connect();')
-        self.assertEqual(route.rindex('#!ifdef', 0, i), route.index('#!ifdef WITH_REPLY_NO_CONNECT'))
+        start = route.index('#!ifdef WITH_REPLY_NO_CONNECT')
+        self.assertEqual(route.rindex('#!ifdef', 0, i), start)
+        self.assertNotIn('#!endif', route[start:i])
+        self.assertNotIn('#!else', route[start:i])
 
-    def test_sbc_carrier_to_uses_routed_number(self):
-        # drouting strip/prefix applies to the To user; display names pass through
-        anchor = '# drouting only removes prefix from ru, typically we want it removed from the To as well'
+    def test_sbc_carrier_uris_only(self):
+        # URI only, so display names (CNAM) pass through
+        anchor = '# URI only (52844885): the From/To display names (CNAM) pass through.'
         self.assertEqual(SBC.count(anchor), 1)
         i = SBC.index(anchor)
         block = SBC[i:SBC.index('msg_apply_changes();', i)]
         self.assertIn('uac_replace_from("$rz:$fU@$rd:$rp");', block)
-        self.assertIn('uac_replace_to("$rz:$rU@$rd:$rp");', block)
-        self.assertNotIn('"$rz:$tU@$rd:$rp"', SBC)
+        # dialed number in To (uac restore_mode is "none"): no tech prefix
+        self.assertIn('uac_replace_to("$rz:$tU@$rd:$rp");', block)
+        self.assertNotIn('$rz:$rU@', SBC)
         self.assertNotIn('uac_replace_from("\\"$fU\\""', SBC)
+        self.assertNotIn('uac_replace_to("\\"$tU\\""', block)
 
 
 if __name__ == '__main__':
