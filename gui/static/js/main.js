@@ -402,12 +402,6 @@ $(document).ready(function() {
     });
   });
 
-  /* clicks on "reload" button go to the drowdon instead */
-  $('#reload').click(function(ev){
-    ev.stopPropagation();
-    $('#reload-split').trigger('click');
-  });
-
   /* listener for authtype radio buttons */
   $('.authoptions.radio').get().forEach(function(elem) {
     elem.addEventListener('click', function(e) {

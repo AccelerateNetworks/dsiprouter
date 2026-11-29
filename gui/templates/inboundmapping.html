@@ -492,7 +492,7 @@
   {{ script_tag('combobox') }}
   <script type="application/javascript">
   
-    var DID_LIST = {{ imported_dids | safe }} || [];
+    var DID_LIST = {{ imported_dids | tojson }} || [];
     
     var gw_mapping = [];
     {% for gw in gatewayList %}

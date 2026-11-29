@@ -46,8 +46,8 @@
      to fix sizing) the .lcr-toggle switches once their modal / tab is visible */
   function initToggles(container) {
     $(container).find('input.lcr-toggle').each(function () {
-      if (this.offsetParent !== null) {
-        this.bootstrapToggle(this.bsToggle ? 'rerender' : undefined);
+      if (!this.bsToggle && this.offsetParent !== null) {
+        this.bootstrapToggle();
       }
     });
   }

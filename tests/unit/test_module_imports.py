@@ -39,11 +39,13 @@ class SiblingImports(unittest.TestCase):
 
     def test_package_dir_not_put_on_sys_path(self):
         for pkg in PKGS:
-            with open(os.path.join(GUI, 'modules', pkg, '__init__.py')) as fh:
-                src = fh.read()
-            with self.subTest(pkg=pkg):
-                self.assertNotIn('dirname(__file__)', src)
-                self.assertNotIn('_pkg_dir', src)
+            d, files = package_files(pkg)
+            for f in files:
+                with open(os.path.join(d, f)) as fh:
+                    src = fh.read()
+                with self.subTest(pkg=pkg, file=f):
+                    self.assertNotRegex(
+                        src, r'sys\.path\.(insert|append)\([^)]*(dirname\(__file__\)|_pkg_dir)')
 
 
 class ImportOrder(unittest.TestCase):
@@ -60,7 +62,8 @@ import modules.ai_screening.slots_poller as sp, modules.ai_screening.config as c
 import modules.ocnfraud.registry as r
 print(sp.set_htable_key.__module__, c.connection.__module__,
       r.connection.__module__, r.reload_htable.__module__,
-      "db" in sys.modules, "htable_reload" in sys.modules)
+      "db" in sys.modules, "htable_reload" in sys.modules,
+      any(p.rstrip("/").endswith(("modules/ocnfraud", "modules/ai_screening")) for p in sys.path))
 '''
 
     def test_each_package_gets_its_own_db_and_htable_reload(self):
@@ -71,7 +74,7 @@ print(sp.set_htable_key.__module__, c.connection.__module__,
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         self.assertEqual(p.stdout.split(), [
             'modules.ai_screening.htable_reload', 'modules.ai_screening.db',
-            'modules.ocnfraud.db', 'modules.ocnfraud.htable_reload', 'False', 'False'])
+            'modules.ocnfraud.db', 'modules.ocnfraud.htable_reload', 'False', 'False', 'False'])
 
 
 if __name__ == '__main__':

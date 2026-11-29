@@ -965,6 +965,10 @@ function parseReasonHdrHtml(hdr) {
   const ma = hdr.match(/v=analytics1;url=(\S+)/i);
   if (ma) {
     const url = ma[1];
+    // the header comes from the carrier: link only http(s) URLs (no javascript:)
+    let ok = false;
+    try { ok = ['http:', 'https:'].includes(new URL(url).protocol); } catch (e) {}
+    if (!ok) return escHtml(url);
     return '<a href="' + escHtml(url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(url) + '</a>';
   }
   return escHtml(parseReasonHdr(hdr));

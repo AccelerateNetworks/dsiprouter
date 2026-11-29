@@ -33,9 +33,10 @@ BS3 = {
     'glyphicon': re.compile(r'glyphicon'),
     'Font Awesome (never loaded)': re.compile(r'\bfa fa-'),
     'Bootstrap 3 class': re.compile(
-        r'class="[^"]*\b(panel-(heading|body|footer|default|title)|btn-default|btn-xs|col-xs-\d+'
+        r'class=["\'][^"\']*\b(panel-(heading|body|footer|default|title)|btn-default|btn-xs|col-xs-\d+'
         r'|pull-(left|right)|input-group-addon|input-group-btn|help-block|img-responsive'
-        r'|table-condensed|label label-[a-z]+)\b'),
+        r'|table-condensed|label label-[a-z]+'
+        r'|badge-(info|danger|success|warning|primary|secondary|default))\b'),
 }
 
 
@@ -81,6 +82,27 @@ class Bootstrap5Pitfalls(unittest.TestCase):
             for m in re.finditer(r'(src|href)="(/static/(js|css)/[^"]+|\{\{ url_for\(\'static\', filename=\'(js|css)/[^"]+)"', read(path)):
                 with self.subTest(file=os.path.basename(path), url=m.group(2)):
                     self.assertIn('?v=', m.group(2))
+
+    def test_reload_dropdown_not_swallowed(self):
+        # the Bootstrap 3 split button is gone; a click handler on #reload that
+        # stops propagation keeps Bootstrap 5's dropdown from opening
+        for path in SCRIPTS:
+            with self.subTest(file=os.path.basename(path)):
+                self.assertNotIn("$('#reload-split').trigger", code_only(read(path)))
+
+    def test_hidden_toggles_match_markup(self):
+        # an element that starts with d-none must be shown with removeClass('d-none')
+        d_none_ids = set()
+        for path in TEMPLATES:
+            for m in re.finditer(r'<[^>]*\bid="([\w-]+)"[^>]*>', read(path)):
+                if re.search(r'class="[^"]*\bd-none\b', m.group(0)):
+                    d_none_ids.add(m.group(1))
+        self.assertIn('plugin_creds', d_none_ids)
+        toggle = re.compile(r'(?:\$|find)\([\'"]#([\w-]+)[\'"]\)\s*\.(?:add|remove|toggle)Class\([\'"]hidden[\'"]')
+        for path in SCRIPTS:
+            for m in toggle.finditer(code_only(read(path))):
+                with self.subTest(file=os.path.basename(path), id=m.group(1)):
+                    self.assertNotIn(m.group(1), d_none_ids)
 
     def test_btn_close_icon_not_cleared(self):
         # the `background` shorthand also clears .btn-close's background-image
