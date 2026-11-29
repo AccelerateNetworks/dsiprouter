@@ -24,7 +24,9 @@ KAM = os.environ.get('KAMAILIO_BIN') or shutil.which('kamailio') or (
 MPATH = os.environ.get('KAMAILIO_MPATH', '/usr/lib/x86_64-linux-gnu/kamailio/modules/')
 
 with open(KAMCFG) as _f:
-    LCR = preprocess_roles(_f.read(), 'LCR')
+    RAW = _f.read()
+LCR = preprocess_roles(RAW, 'LCR')
+SBC = preprocess_roles(RAW, 'SBC')
 
 
 def lnp_url_statements():
@@ -43,6 +45,19 @@ def antiflood_block():
     return block[start:end]
 
 
+def reqinit_nat_block():
+    """route[REQINIT]'s WITH_NAT block (symmetric signalling), verbatim."""
+    block = extract_route(LCR, 'REQINIT')
+    start = block.index('#!ifdef WITH_NAT')
+    end = block.index('#!endif', start) + len('#!endif')
+    return block[start:end]
+
+
+def alias_lines():
+    """The template's alias= lines, verbatim."""
+    return '\n'.join(l for l in LCR.split('\n') if re.match(r'alias\s*=', l))
+
+
 def decline_block():
     """The real 603 reply code of failure_route[MANAGE_FAILURE], with
     $dlg_var swapped for $avp so it runs without a dialog."""
@@ -52,13 +67,25 @@ def decline_block():
     return block[start:end].replace('$dlg_var(', '$avp(').replace('dlg_var(decline', 'avp(decline')
 
 
+def substdefs(port):
+    """Values for the names the template's alias lines use."""
+    vals = {'INTERNAL_FQDN': 'int.example.test', 'EXTERNAL_FQDN': 'ext.example.test',
+            'INBOUND_NLB_FQDN': '', 'OUTBOUND_NLB_FQDN': '', 'SIP_PORT': port,
+            'SIPS_PORT': 5061, 'DMQ_PORT': 5090, 'WSS_PORT': 4443}
+    return '\n'.join(f'#!substdef "!{k}!{v}!g"' for k, v in vals.items())
+
+
 def harness_cfg(port):
     return f'''#!KAMAILIO
+#!define WITH_NAT
+{substdefs(port)}
 debug=2
 log_stderror=yes
 fork=yes
 children=1
+auto_aliases=no
 listen=udp:127.0.0.1:{port}
+{alias_lines()}
 mpath="{MPATH}"
 loadmodule "kex.so"
 loadmodule "sl.so"
@@ -68,6 +95,7 @@ loadmodule "xlog.so"
 loadmodule "textops.so"
 loadmodule "sdpops.so"
 loadmodule "htable.so"
+loadmodule "nathelper.so"
 modparam("htable", "htable", "codecpolicy=>size=4;autoexpire=0;")
 modparam("htable", "htable", "ipban=>size=4;autoexpire=300;")
 
@@ -89,6 +117,13 @@ request_route {{
 	case "lnpurl":
 {lnp_url_statements()}
 		append_to_reply("X-Url: $var(lnp_url)\\r\\n");
+		break;
+	case "rport":
+{reqinit_nat_block()}
+		break;
+	case "myself":
+		if (is_myself("$hdr(X-U)")) {{ append_to_reply("X-Me: yes\\r\\n"); }}
+		else {{ append_to_reply("X-Me: no\\r\\n"); }}
 		break;
 	case "ipban":
 		route(SET_IPBAN);
@@ -172,12 +207,13 @@ class KamailioRoutes(unittest.TestCase):
     @classmethod
     def send(cls, method, headers, body='', fuser='+12065550100', ruser='+12065550101', cid=None):
         lport = cls.sock.getsockname()[1]
+        cid = cid or str(uuid.uuid4())
         hdrs = {
             'Via': f'SIP/2.0/UDP 127.0.0.1:{lport};branch=z9hG4bK{uuid.uuid4().hex[:12]};rport',
             'Max-Forwards': '70',
             'From': f'<sip:{fuser}@pbx.example.net>;tag={uuid.uuid4().hex[:8]}',
             'To': f'<sip:{ruser}@lcr.example.net>',
-            'Call-ID': cid or str(uuid.uuid4()),
+            'Call-ID': cid,
             'CSeq': f'1 {method}',
             'Contact': f'<sip:{fuser}@127.0.0.1:{lport}>',
             **headers,
@@ -188,17 +224,65 @@ class KamailioRoutes(unittest.TestCase):
         msg = f'{method} sip:{ruser}@127.0.0.1:{cls.port} SIP/2.0\r\n' + ''.join(
             f'{k}: {v}\r\n' for k, v in hdrs.items()) + '\r\n' + body
         cls.sock.sendto(msg.encode(), ('127.0.0.1', cls.port))
+        # match on Call-ID: tm keeps retransmitting earlier INVITE final
+        # replies (no ACK is sent), and they must not answer this request
         deadline = time.time() + 3
         while time.time() < deadline:
             data = cls.sock.recv(65535).decode(errors='replace')
-            if not data.startswith('SIP/2.0 1'):
-                return data
+            if data.startswith('SIP/2.0 1') or cls.header(data, 'Call-ID') != cid:
+                continue
+            return data
         raise socket.timeout
 
     @staticmethod
     def header(reply, name):
         m = re.search(r'^' + re.escape(name) + r':\s?(.*)$', reply, re.M | re.I)
         return m.group(1).rstrip('\r') if m else None
+
+    # ------------------------------------------------- symmetric signalling
+    def send_from(self, via_host, via_port, contact_host):
+        """INFO with Via sent-by and Contact chosen by the test and no
+        rport param. Returns the reply, or None when it went elsewhere."""
+        try:
+            return self.send('INFO', {
+                'X-Test': 'rport',
+                'Via': f'SIP/2.0/UDP {via_host}:{via_port};branch=z9hG4bK{uuid.uuid4().hex[:12]}',
+                'Contact': f'<sip:+12065550100@{contact_host}:5060>',
+            })
+        except socket.timeout:
+            return None
+
+    def test_nated_request_replied_to_source_port(self):
+        elsewhere = free_port()   # nothing listens there
+        # private Contact (nat_uac_test 1)
+        r = self.send_from('127.0.0.1', elsewhere, '192.168.10.20')
+        self.assertIsNotNone(r)
+        self.assertTrue(r.startswith('SIP/2.0 200'))
+        # Via address differs from the source (nat_uac_test 2)
+        r = self.send_from('10.20.30.40', elsewhere, '127.0.0.1')
+        self.assertIsNotNone(r)
+        self.assertTrue(r.startswith('SIP/2.0 200'))
+
+    def test_public_device_keeps_asymmetric_signalling(self):
+        # not NATed: the reply goes to the Via port, not to our socket
+        self.assertIsNone(self.send_from('127.0.0.1', free_port(), '127.0.0.1'))
+
+    # ------------------------------------------------------------- aliases
+    def test_template_aliases_match_myself(self):
+        p = self.port
+        cases = {
+            f'sip:ext.example.test:{p}': 'yes',
+            f'sip:int.example.test:{p}': 'yes',
+            f'sip:localhost:{p}': 'yes',
+            'sip:ext.example.test:5061': 'yes',
+            'sip:ext.example.test:4443': 'yes',
+            f'sip:other.example.test:{p}': 'no',
+            f'sip:ext.example.test:{p + 1 if p < 65535 else p - 1}': 'no',
+        }
+        for uri, want in cases.items():
+            r = self.send('INFO', {'X-Test': 'myself', 'X-U': uri})
+            with self.subTest(uri):
+                self.assertEqual(self.header(r, 'X-Me'), want)
 
     # ------------------------------------------------------------ pike ban
     def test_pike_ban_uses_ipban_period(self):
@@ -328,6 +412,65 @@ class AntifloodExemption(unittest.TestCase):
         # an expiry of 0 would make the ban permanent
         self.assertIn('if ($var(ipban_period) < 1) {', route)
         self.assertLess(route.index('< 1'), route.index('$shtex(ipban=>$si)'))
+
+
+class MediaAndRouting(unittest.TestCase):
+    """Step 6 changes that need a dialog or a carrier to run for real."""
+
+    def test_rtpengine_routes_share_one_test(self):
+        # OFFER/ANSWER/DELETE must agree, or a call gets an answer without an
+        # offer (or a delete for a session that was never made)
+        for role, text in (('LCR', LCR), ('SBC', SBC)):
+            for name in ('RTPENGINEOFFER', 'RTPENGINEANSWER', 'RTPENGINEDELETE'):
+                route = extract_route(text, name)
+                with self.subTest(role=role, route=name):
+                    self.assertIn('if ($dlg_var(FLD_USE_RTPE) == "0") {', route)
+                    self.assertNotIn('dlg_isflagset(FLD_USE_RTPE)', route)
+
+    def test_every_media_mode_sets_the_dlg_var(self):
+        for role, text in (('LCR', LCR), ('SBC', SBC)):
+            route = extract_route(text, 'SET_DST_MEDIA')
+            cases = re.split(r'\n\t\t(?:case "[^"]+"|default):', route)[1:]
+            with self.subTest(role=role):
+                self.assertGreater(len(cases), 10)
+            for case in cases:
+                with self.subTest(role=role, case=case.strip().split('\n')[0]):
+                    if 'dlg_setflag(FLD_USE_RTPE);' in case:
+                        self.assertIn('$dlg_var(FLD_USE_RTPE) = "1";', case)
+                    else:
+                        self.assertIn('$dlg_var(FLD_USE_RTPE) = "0";', case)
+
+    def test_media_transport_never_from_script_var(self):
+        # sdp_transport() only fills an $avp; $var(src_media_tp) is always empty
+        route = extract_route(RAW, 'SET_DST_MEDIA')
+        code = re.sub(r'(?m)^\s*#(?!!).*$', '', route)
+        self.assertNotIn('$var(src_media_tp)', code)
+
+    def test_aliases_quote_host_only(self):
+        lines = [l for l in RAW.split('\n') if re.match(r'alias\s*=', l)]
+        self.assertGreater(len(lines), 10)
+        for l in lines:
+            with self.subTest(l):
+                self.assertRegex(l, r'^alias = "[A-Za-z_]+":[A-Z]+_PORT$')
+        self.assertNotRegex(RAW, r'(?m)^auto_aliases\s*=\s*(false|no|0)')
+
+    def test_reply_no_connect_off_by_default(self):
+        self.assertIn('##!define WITH_REPLY_NO_CONNECT', RAW)
+        self.assertNotRegex(RAW, r'(?m)^#!define WITH_REPLY_NO_CONNECT')
+        route = extract_route(LCR, 'REQINIT')
+        i = route.index('set_reply_no_connect();')
+        self.assertEqual(route.rindex('#!ifdef', 0, i), route.index('#!ifdef WITH_REPLY_NO_CONNECT'))
+
+    def test_sbc_carrier_to_uses_routed_number(self):
+        # drouting strip/prefix applies to the To user; display names pass through
+        anchor = '# drouting only removes prefix from ru, typically we want it removed from the To as well'
+        self.assertEqual(SBC.count(anchor), 1)
+        i = SBC.index(anchor)
+        block = SBC[i:SBC.index('msg_apply_changes();', i)]
+        self.assertIn('uac_replace_from("$rz:$fU@$rd:$rp");', block)
+        self.assertIn('uac_replace_to("$rz:$rU@$rd:$rp");', block)
+        self.assertNotIn('"$rz:$tU@$rd:$rp"', SBC)
+        self.assertNotIn('uac_replace_from("\\"$fU\\""', SBC)
 
 
 if __name__ == '__main__':
