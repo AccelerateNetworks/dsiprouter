@@ -848,6 +848,11 @@ function renewSSLCert() {
         openssl x509 -in ${DSIP_SSL_CERT} -noout -nameopt compat -issuer 2>/dev/null |
         perl -pe 's%^.*?/O=([^/]*).*?$%\1%'
     )
+    # it names a directory root copies keys from (and can come from settings.py): a host name only
+    if ! [[ "$EXTERNAL_FQDN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*$ ]]; then
+        printerr "invalid EXTERNAL_FQDN: ${EXTERNAL_FQDN}"
+        return 1
+    fi
     case "$CERT_ISSUER" in
         "Let's Encrypt")
             if certbot -n certificates | grep -q 'No certs found' &>/dev/null; then
@@ -858,7 +863,7 @@ function renewSSLCert() {
             certbot -n renew
             if (( $? == 0 )); then
                 # we only want to reload the live cert if it was actually changed
-                LAST_CHANGE_TS=$(stat -c '%Y' /etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem)
+                LAST_CHANGE_TS=$(stat -c '%Y' "/etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem")
                 if (( $? != 0 )); then
                     printerr "Could not find new certificate for ${EXTERNAL_FQDN}"
                     return 1
@@ -869,8 +874,8 @@ function renewSSLCert() {
 
                 rm -f ${DSIP_CERTS_DIR}/dsiprouter*
                 # --remove-destination: never through a link put there since the rm (the dsiprouter user owns the dir)
-                cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem ${DSIP_SSL_CERT}
-                cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem ${DSIP_SSL_KEY}
+                cp --remove-destination "/etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem" ${DSIP_SSL_CERT}
+                cp --remove-destination "/etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem" ${DSIP_SSL_KEY}
             else
                 printerr "Failed renewing certificate for ${EXTERNAL_FQDN} using LetsEncrypt"
                 return 1
@@ -935,15 +940,20 @@ function configureSSL() {
     if [[ -n "${DNS_NAME_OVERRIDE}" ]]; then
 	EXTERNAL_FQDN=${DNS_NAME_OVERRIDE}
     fi
+    # it names a directory root copies keys from (and can come from settings.py): a host name only
+    if ! [[ "$EXTERNAL_FQDN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*$ ]]; then
+        printerr "invalid EXTERNAL_FQDN: ${EXTERNAL_FQDN}"
+        return 1
+    fi
     # Try to create cert using LetsEncrypt's first
     printdbg "Generating Certs for ${EXTERNAL_FQDN} using LetsEncrypt"
-    certbot certonly --standalone --non-interactive --agree-tos -d ${EXTERNAL_FQDN} -m ${DSIP_SSL_EMAIL} \
+    certbot certonly --standalone --non-interactive --agree-tos -d "${EXTERNAL_FQDN}" -m "${DSIP_SSL_EMAIL}" \
         --server https://acme-v02.api.letsencrypt.org/directory --force-renewal --preferred-chain "ISRG Root X1"
     if (( $? == 0 )); then
         rm -f ${DSIP_CERTS_DIR}/dsiprouter*
         # --remove-destination: never through a link put there since the rm (the dsiprouter user owns the dir)
-        cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem ${DSIP_SSL_CERT}
-        cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem ${DSIP_SSL_KEY}
+        cp --remove-destination "/etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem" ${DSIP_SSL_CERT}
+        cp --remove-destination "/etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem" ${DSIP_SSL_KEY}
     else
         printwarn "Failed Generating Certs for ${EXTERNAL_FQDN} using LetsEncrypt"
 
@@ -1176,8 +1186,8 @@ function generateRtpengineConfig() {
 # should be run after reboot or change in network configurations
 function updateRtpengineConfig() {
     local INTERFACE=""
-    local RTP_PORT_MIN=${RTP_PORT_MIN:-$(getRtpengineConfigAttrib 'RTP_PORT_MIN' ${SYSTEM_RTPENGINE_CONFIG_FILE})}
-    local RTP_PORT_MAX=${RTP_PORT_MAX:-$(getRtpengineConfigAttrib 'RTP_PORT_MAX' ${SYSTEM_RTPENGINE_CONFIG_FILE})}
+    local RTP_PORT_MIN=${RTP_PORT_MIN:-$(getRtpengineConfigAttrib 'RTP_PORT_MIN' "$DSIP_RTPENGINE_CONFIG_FILE")}
+    local RTP_PORT_MAX=${RTP_PORT_MAX:-$(getRtpengineConfigAttrib 'RTP_PORT_MAX' "$DSIP_RTPENGINE_CONFIG_FILE")}
     local HOMER_ID=${HOMER_ID:-$(getConfigAttrib 'HOMER_ID' ${DSIP_CONFIG_FILE})}
     local HOMER_HEP_HOST=${HOMER_HEP_HOST:-$(getConfigAttrib 'HOMER_HEP_HOST' ${DSIP_CONFIG_FILE})}
     local HOMER_HEP_PORT=${HOMER_HEP_PORT:-$(getConfigAttrib 'HOMER_HEP_PORT' ${DSIP_CONFIG_FILE})}

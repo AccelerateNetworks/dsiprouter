@@ -1192,6 +1192,11 @@ function withKamDB() {
         [[ -n "$KAM_DB_NAME" ]] && CONN_OPTS+=( "--database=${KAM_DB_NAME}" )
     fi
 
+    # the server the settings name can not make the client send it a local file
+    if [[ "${CMD##*/}" == "mysql" ]]; then
+        CONN_OPTS+=( "--local-infile=0" )
+    fi
+
     if [[ -p /dev/stdin ]]; then
         ${CMD} "${CONN_OPTS[@]}" "$@" </dev/stdin
     else
@@ -1230,6 +1235,11 @@ function withRootDBConn() {
     [[ -n "$ROOT_DB_PORT" ]] && CONN_OPTS+=( "--port=${ROOT_DB_PORT}" )
     [[ -n "$ROOT_DB_USER" ]] && CONN_OPTS+=( "--user=${ROOT_DB_USER}" )
     [[ -n "$ROOT_DB_PASS" ]] && CONN_OPTS+=( "--password=${ROOT_DB_PASS}" )
+
+    # the server the settings name can not make the client send it a local file
+    if [[ "${CMD##*/}" == "mysql" ]]; then
+        CONN_OPTS+=( "--local-infile=0" )
+    fi
 
     if [[ -p /dev/stdin ]]; then
         ${CMD} "${CONN_OPTS[@]}" "$@" </dev/stdin
@@ -1372,20 +1382,33 @@ export -f grantKamDBRoutinePrivs
 # output: dumped database user as sql (redirect as needed)
 # returns: 0 on success, non zero otherwise
 function dumpDBUser() {
-    USER=$(printf '%s' "$1" | cut -s -d '@' -f 1)
-    if [[ -n "$USER" ]]; then
-        shift
-        USER="$1"
+    # "user" or "user@<anything>" (the callers pass user@dbname)
+    local DB_USER="${1%%@*}"
+    local QUERIES LINE
+    local -a OPTS=(--local-infile=0)
+
+    # read from a file the dsiprouter user owns, used in SQL run as DB root
+    [[ "$DB_USER" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+    QUERIES=$(withRootDBConn mysql -sN -A \
+        -e "SELECT DISTINCT CONCAT('SHOW GRANTS FOR ', QUOTE(user), '@', QUOTE(host), ';') FROM mysql.user WHERE user='${DB_USER}';" \
+        </dev/null 2>/dev/null) &&
+    [[ -n "$QUERIES" ]] || return 1
+    # the rows come back from whatever server ROOT_DB_HOST/PORT (from a
+    # dsiprouter-owned file) point at: run them only if each is exactly the
+    # expected statement, and in sandbox mode where the client has it
+    while IFS= read -r LINE; do
+        [[ "$LINE" =~ ^SHOW\ GRANTS\ FOR\ \'[A-Za-z0-9_.-]+\'@\'[A-Za-z0-9_.:%-]+\'\;$ ]] || return 1
+    done <<<"$QUERIES"
+    if mysql --help 2>/dev/null | grep -q -- '--sandbox'; then
+        OPTS+=(--sandbox)
     fi
 
-    (withRootDBConn mysql -sN -A \
-        -e "SELECT DISTINCT CONCAT('SHOW GRANTS FOR ''',user,'''@''',host,''';') FROM mysql.user WHERE user='${USER}'" 2>/dev/null \
-        | withRootDBConn mysql -sN -A 2>/dev/null \
+    withRootDBConn mysql "${OPTS[@]}" -sN -A -e "$QUERIES" </dev/null 2>/dev/null \
         | sed 's/$/;/g' \
-        | awk '!x[$0]++' &&
-        printf '%s\n' 'FLUSH PRIVILEGES;';
-        exit ${PIPESTATUS[0]}; ) 2>/dev/null
-    return $?
+        | awk '!x[$0]++'
+    (( ${PIPESTATUS[0]} == 0 )) || return 1
+    printf '%s\n' 'FLUSH PRIVILEGES;'
+    return 0
 }
 export -f dumpDBUser
 

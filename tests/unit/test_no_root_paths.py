@@ -170,6 +170,52 @@ class NoRoot(unittest.TestCase):
         self.assertIn('asFileDirOwner "${DSIP_CERTS_DIR}/ca/." awk', ca)
         self.assertNotIn('<${DSIP_SSL_CA}', ca)
 
+    def test_db_user_dump_runs_only_checked_rows(self):
+        """dumpDBUser runs, as DB root, statements the DB server returned."""
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, 'mysql')
+            with open(fake, 'w') as fh:
+                fh.write('#!/bin/bash\nprintf "%s\\n" "$*" >>"$FAKE_LOG"\n'
+                         'case "$*" in *mysql.user*) printf "%s\\n" "$FAKE_ROWS" ;; '
+                         '*SHOW\\ GRANTS*) echo "GRANT USAGE ON *.* TO \'kam\'@\'localhost\'" ;; esac\n')
+            os.chmod(fake, 0o755)
+            env = {**os.environ, 'PATH': d + ':' + os.environ['PATH'], 'FAKE_LOG': os.path.join(d, 'log')}
+
+            def run(user, rows):
+                if os.path.exists(env['FAKE_LOG']):
+                    os.remove(env['FAKE_LOG'])
+                return subprocess.run(['bash', '-c', 'source "$1" >/dev/null 2>&1; dumpDBUser "$2"', '_',
+                                       os.path.join(REPO, 'dsiprouter', 'dsip_lib.sh'), user],
+                                      capture_output=True, text=True, env={**env, 'FAKE_ROWS': rows})
+            good = "SHOW GRANTS FOR 'kam'@'localhost';"
+            p = run('kam@kamailio', good)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("GRANT USAGE ON *.* TO 'kam'@'localhost';", p.stdout)
+            self.assertIn('--local-infile=0', open(env['FAKE_LOG']).read())
+            for rows in (good + "\nsystem touch /tmp/x", "\\! touch /tmp/x", "DROP DATABASE kamailio;"):
+                with self.subTest(rows=rows):
+                    p = run('kam@kamailio', rows)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertNotIn('SHOW GRANTS', open(env['FAKE_LOG']).read().split('\n', 1)[1])
+            self.assertNotEqual(run("x' OR '1'='1", good).returncode, 0)
+
+    def test_db_clients_never_send_local_files(self):
+        lib = open(os.path.join(REPO, 'dsiprouter', 'dsip_lib.sh')).read()
+        for fn in ('withKamDB', 'withRootDBConn'):
+            body = lib[lib.index(f'function {fn}()'):lib.index(f'export -f {fn}')]
+            self.assertIn('CONN_OPTS+=( "--local-infile=0" )', body, fn)
+
+    def test_letsencrypt_paths_need_a_host_name(self):
+        sh = open(os.path.join(REPO, 'dsiprouter.sh')).read()
+        for fn in ('renewSSLCert', 'configureSSL'):
+            body = sh[sh.index(f'function {fn}()'):]
+            body = body[:body.index('\n}\n')]
+            self.assertLess(body.index('invalid EXTERNAL_FQDN'), body.index('/etc/letsencrypt/live/'), fn)
+        self.assertNotRegex(sh, r'[^"]/etc/letsencrypt/live/\$\{EXTERNAL_FQDN\}')
+        upd = sh[sh.index('function updateRtpengineConfig'):]
+        upd = upd[:upd.index('\n}\n')]
+        self.assertNotIn('SYSTEM_RTPENGINE_CONFIG_FILE', upd)
+
     def test_ipv4_subnet_helper(self):
         def rc(ip, net):
             return subprocess.run(['bash', '-c', 'source "$1" >/dev/null 2>&1; ipv4AddrInSubnet "$2" "$3"',
