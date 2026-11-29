@@ -6,14 +6,14 @@ stays out of scope for this first build, same as the compliance-record
 dashboard/report).
 
 Usage examples:
-    python3 cli.py list-config
-    python3 cli.py set-filter-mode 58 all_unknown --notes "pbx.example.net opted in"
-    python3 cli.py set-filter-mode 58 none
-    python3 cli.py list-caller-list 58
-    python3 cli.py add-caller-list-entry 58 12065550100 allow
-    python3 cli.py remove-caller-list-entry 58 12065550100
-    python3 cli.py list-unassigned-numbers
-    python3 cli.py add-unassigned-number 12065550199 --notes "Rule 67 canary"
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py list-config
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py set-filter-mode 58 all_unknown --notes "pbx.example.net opted in"
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py set-filter-mode 58 none
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py list-caller-list 58
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py add-caller-list-entry 58 12065550100 allow
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py remove-caller-list-entry 58 12065550100
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py list-unassigned-numbers
+    python3 /opt/dsiprouter/gui/ai_screening_cli.py add-unassigned-number 12065550199 --notes "Rule 67 canary"
 """
 import argparse
 import sys
@@ -21,9 +21,7 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-import config
-
-
+from . import config
 def _print_rows(rows):
     if not rows:
         print("(no rows)")

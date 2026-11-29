@@ -48,9 +48,9 @@ import json
 import re
 from datetime import datetime
 
-from db import connection
-from htable_reload import reload_htable
-from lrn import normalize_tn
+from .db import connection
+from .htable_reload import reload_htable
+from .lrn import normalize_tn
 
 KAMAILIO_LOG = '/var/log/kamailio.log'
 TIERS = ('potential', 'confirmed')

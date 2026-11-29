@@ -41,7 +41,7 @@ import json
 import os
 import re
 
-from db import connection
+from .db import connection
 
 LOG_PATH = '/var/log/kamailio.log'
 OFFSET_PATH = '/var/lib/dsiprouter/ocnfraud_ingest.offset'

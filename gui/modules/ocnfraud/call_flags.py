@@ -16,7 +16,7 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-from db import connection
+from .db import connection
 
 INSERT_SQL = """
     INSERT INTO ocn_flagged_calls (callid, ocn_code, reason, flagged_by)

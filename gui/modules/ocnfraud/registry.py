@@ -8,8 +8,8 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-from db import connection
-from htable_reload import reload_htable
+from .db import connection
+from .htable_reload import reload_htable
 
 # OCNs excluded from escalation/draft entirely, regardless of what their call
 # stats look like -- checked by report.py and escalation.py so this holds

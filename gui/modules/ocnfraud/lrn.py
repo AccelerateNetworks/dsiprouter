@@ -82,7 +82,7 @@ import urllib.request
 
 import settings
 
-from db import connection
+from .db import connection
 
 # HTTPS, not the plain http:// the vendor's example uses: the API id is a bearer
 # credential carried in the query string, so the URL itself is a secret. The

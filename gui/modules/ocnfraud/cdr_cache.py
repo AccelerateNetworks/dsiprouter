@@ -24,7 +24,7 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 
 import fcntl
 
-from db import connection
+from .db import connection
 
 LIVE_VIEW = 'ocn_dedup_cdrs_full_live'
 TABLE = 'ocn_dedup_cdrs_full'

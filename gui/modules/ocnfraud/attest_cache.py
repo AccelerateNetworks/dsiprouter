@@ -33,8 +33,8 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-from db import connection
-from htable_reload import reload_htable
+from .db import connection
+from .htable_reload import reload_htable
 
 WINDOW_DAYS = 180
 

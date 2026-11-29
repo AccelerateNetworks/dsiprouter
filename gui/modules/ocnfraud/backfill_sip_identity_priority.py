@@ -22,8 +22,8 @@ import csv
 import json
 from datetime import datetime
 
-from db import connection
-from backfill_sip_identity import _parse_identity, LOCAL_TZ, INSERT_SQL, INSERT_BATCH_SIZE, CSV_PATH
+from .db import connection
+from .backfill_sip_identity import _parse_identity, LOCAL_TZ, INSERT_SQL, INSERT_BATCH_SIZE, CSV_PATH
 
 DEFAULT_PRIORITY_OCN_CODES = {'7575'}
 

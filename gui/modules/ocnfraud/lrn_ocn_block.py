@@ -31,8 +31,8 @@ if _gui_root not in sys.path:
 
 import argparse
 
-from db import connection
-from htable_reload import reload_htable
+from .db import connection
+from .htable_reload import reload_htable
 
 UPSERT_SQL = """
     INSERT INTO dsip_lrn_ocn_blocklist (ocn_code, carrier_name, enforce, reason, carrier_group, added_by)

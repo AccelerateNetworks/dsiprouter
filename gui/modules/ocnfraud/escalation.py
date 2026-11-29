@@ -15,8 +15,8 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 import argparse
 from datetime import datetime
 
-from db import connection
-from registry import EXEMPT_OCNS
+from .db import connection
+from .registry import EXEMPT_OCNS
 
 DEADLINE_DAYS = 8
 

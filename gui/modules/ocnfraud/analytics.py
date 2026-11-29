@@ -8,9 +8,9 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-from db import connection
-from detect import RULE67_TN
-from tn_mismatch import _normalize_tn_sql
+from .db import connection
+from .detect import RULE67_TN
+from .tn_mismatch import _normalize_tn_sql
 
 WINDOW_HOURS = 24 * 7
 RECENT_LIMIT = 200
