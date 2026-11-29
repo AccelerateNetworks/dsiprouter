@@ -271,8 +271,8 @@
       /* bootstrap5-toggle (ecmas build) throws if constructed while hidden, so
          (re)build the load-balancing slider now that its pane is visible */
       target_link.closest('.modal').find('.toggle-loadbalancing').each(function() {
-        if (this.offsetParent !== null) {
-          this.bootstrapToggle(this.bsToggle ? 'rerender' : undefined);
+        if (!this.bsToggle && this.offsetParent !== null) {
+          this.bootstrapToggle();
         }
       });
 
@@ -286,16 +286,26 @@
       return false;
     });
 
+    /* the add modal has no Config tab: build its load-balancing toggle when
+       the modal is shown (bootstrap5-toggle throws if built while hidden) */
+    $('#add-group').on('shown.bs.modal', function() {
+      $(this).find('.toggle-loadbalancing').each(function() {
+        if (!this.bsToggle && this.offsetParent !== null) {
+          this.bootstrapToggle();
+        }
+      });
+    });
+
     /* listener for plguin dropdown changes */
     plugin_name_sel.change(function() {
       var modal_body = $('#add-group .modal-body');
 
       // TODO: Use the carriergroup plugin architecture to get meta data about the plugin
       if ($(this).val() === '') {
-        modal_body.find('#plugin_creds').addClass('hidden');
+        modal_body.find('#plugin_creds').addClass('d-none');
       }
       else {
-        modal_body.find('#plugin_creds').removeClass('hidden');
+        modal_body.find('#plugin_creds').removeClass('d-none');
       }
     });
 

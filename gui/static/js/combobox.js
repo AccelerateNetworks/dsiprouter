@@ -158,7 +158,7 @@
         }
         this.listbox.appendChild(resultItem);
       }
-      aria.removeClass(this.listbox, 'hidden');
+      aria.removeClass(this.listbox, 'd-none');
       this.combobox.setAttribute('aria-expanded', 'true');
       this.resultsCount = results.length;
       this.shown = true;
@@ -295,7 +295,7 @@
     this.shown = false;
     this.activeIndex = -1;
     this.listbox.innerHTML = '';
-    aria.addClass(this.listbox, 'hidden');
+    aria.addClass(this.listbox, 'd-none');
     this.combobox.setAttribute('aria-expanded', 'false');
     this.resultsCount = 0;
     this.input.setAttribute('aria-activedescendant', '');

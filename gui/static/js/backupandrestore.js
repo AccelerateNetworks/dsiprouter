@@ -23,10 +23,10 @@
    */
   function changeLoadingState(isLoading) {
     if (isLoading) {
-      loading_spinner.removeClass('hidden');
+      loading_spinner.removeClass('d-none');
     }
     else {
-      loading_spinner.addClass('hidden');
+      loading_spinner.addClass('d-none');
     }
   }
 

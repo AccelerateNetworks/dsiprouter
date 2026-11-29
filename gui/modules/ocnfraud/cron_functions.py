@@ -39,11 +39,6 @@ import os
 import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
-# this package's own dir isn't on sys.path when imported as modules.ocnfraud.cron_functions
-# (only the gui root is, per the convention above) -- add it so the bare sibling
-# imports below (matching this module's own standalone-script convention) resolve
-if os.path.dirname(__file__) not in sys.path:
-    sys.path.insert(0, os.path.dirname(__file__))
 
 from datetime import datetime, timedelta
 

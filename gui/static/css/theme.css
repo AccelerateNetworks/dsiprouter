@@ -33,6 +33,20 @@
   background-color: #35476b !important;
 }
 
+/* Bootstrap 5 paints table cells over the row: tint the cells too */
+tr.selected > td,
+tr.selected > th {
+  --bs-table-bg: #acbad4;
+  --bs-table-accent-bg: #acbad4;
+  background-color: #acbad4;
+}
+[data-theme="dark"] tr.selected > td,
+[data-theme="dark"] tr.selected > th {
+  --bs-table-bg: #35476b;
+  --bs-table-accent-bg: #35476b;
+  background-color: #35476b;
+}
+
 /* ── Code blocks (highlight.js github theme is light only) ───── */
 [data-theme="dark"] pre,
 [data-theme="dark"] pre code.hljs,
@@ -62,3 +76,17 @@
 /* ── Bootstrap 3 compatibility ───────────────────────────────── */
 /* Bootstrap 5 dropped .hide; some table cells and JS still use it */
 .hide { display: none !important; }
+
+/* ── Upstream main.css light-only rules ──────────────────────── */
+/* modal tabs: main.css hard-codes light borders/backgrounds */
+.modal-body .nav-tabs { border-bottom-color: var(--bs-border-color); }
+.modal-body .nav-tabs li a { color: var(--bs-secondary-color); }
+.modal-body .nav-tabs li a:hover { border-color: var(--bs-border-color); }
+.modal-body .nav-tabs li a.active,
+.modal-body .nav-tabs li.active a {
+  color: var(--bs-body-color);
+  background-color: var(--bs-body-bg);
+  border-color: var(--bs-border-color) var(--bs-border-color) var(--bs-body-bg);
+}
+/* modal close icon (.close .ti-x is black in main.css) */
+[data-theme="dark"] .modal-header .close .ti-x { color: var(--bs-body-color); }
