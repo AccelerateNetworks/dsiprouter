@@ -349,12 +349,29 @@ def _https_url(url):
     return url
 
 
+class LrnApiError(Exception):
+    """An LRN API failure whose message never holds the request URL.
+
+    requests exceptions print the full URL, and the API key is in its query
+    string, so they are replaced here (raise ... from None also drops them
+    from logged tracebacks)."""
+
+
 def _lrn_lookup(number, ani, api_url, api_key):
     url = _https_url(api_url).rstrip('/')
     params = {'id': api_key, 'did': number, 'ani': ani, 'format': 'json'}
-    resp = requests.get(url, params=params, timeout=10, allow_redirects=False)
-    resp.raise_for_status()
-    return resp.json()
+    try:
+        resp = requests.get(url, params=params, timeout=10, allow_redirects=False)
+        resp.raise_for_status()
+    except requests.HTTPError as ex:
+        code = ex.response.status_code if ex.response is not None else 'error'
+        raise LrnApiError(f'LRN API returned HTTP {code}') from None
+    except requests.RequestException as ex:
+        raise LrnApiError(f'LRN API request failed ({type(ex).__name__})') from None
+    try:
+        return resp.json()
+    except ValueError:
+        raise LrnApiError('LRN API returned invalid JSON') from None
 
 
 def _parse_gwgroups(gwgroups):
@@ -2628,8 +2645,8 @@ def lrn_lookup():
             return jsonify({'success': False, 'error': 'number parameter required'}), 400
 
         return jsonify({'success': True, 'data': _lrn_lookup(number, ani, api_url, api_key)})
-    except requests.RequestException as ex:
-        return jsonify({'success': False, 'error': f'LRN API error: {ex}'}), 502
+    except LrnApiError as ex:
+        return jsonify({'success': False, 'error': str(ex)}), 502
     except Exception as ex:
         debugException(ex)
         return jsonify({'success': False, 'error': str(ex)}), 500

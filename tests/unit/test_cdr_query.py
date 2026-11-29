@@ -104,8 +104,20 @@ class LcrColumns(unittest.TestCase):
     def helper(self):
         from _helpers import load_functions
         import sqlalchemy.sql as sql
-        return load_functions(API_ROUTES, ['LCR_CDR_COLUMNS', '_lcr_cdr_columns_present', 'lcrCdrColumnsSql'],
-                              inject={'text': sql.text, 'bindparam': sql.bindparam})
+        return load_functions(API_ROUTES, ['LCR_CDR_COLUMNS', 'SCHEMA_RECHECK_SECS', '_lcr_cdr_columns_present',
+                                           'lcrCdrColumnsSql', '_tables_present', 'tableExists'],
+                              inject={'text': sql.text, 'bindparam': sql.bindparam, 'time': self.clock})
+
+    class Clock:
+        """Stands in for the time module: monotonic() returns now."""
+        def __init__(self):
+            self.now = 1000.0
+
+        def monotonic(self):
+            return self.now
+
+    def setUp(self):
+        self.clock = self.Clock()
 
     def test_whitelist_order_matches(self):
         self.assertEqual(list(LCR_COLS), _whitelist()[-4:])
@@ -123,11 +135,55 @@ class LcrColumns(unittest.TestCase):
         self.assertEqual(h.lcrCdrColumnsSql(self.FakeDb(set(LCR_COLS)), 'cdrs', 't1'),
                          't1.media_ip, t1.lrn, t1.lcr_carrier, t1.lcr_ocn')
 
+    def test_missing_columns_are_checked_again_later(self):
+        """dsiprouter schema on a running host adds them: no GUI restart needed."""
+        try:
+            h = self.helper()
+        except ImportError:
+            self.skipTest('sqlalchemy not installed')
+        db = self.FakeDb(set())
+        h.lcrCdrColumnsSql(db, 'acc', 'acc')
+        db.present = set(LCR_COLS)
+        self.assertIn('NULL AS lrn', h.lcrCdrColumnsSql(db, 'acc', 'acc'))
+        self.clock.now += h.SCHEMA_RECHECK_SECS
+        self.assertEqual(h.lcrCdrColumnsSql(db, 'acc', 'acc'),
+                         'acc.media_ip, acc.lrn, acc.lcr_carrier, acc.lcr_ocn')
+        self.clock.now += 10 * h.SCHEMA_RECHECK_SECS
+        h.lcrCdrColumnsSql(db, 'acc', 'acc')
+        self.assertEqual(db.calls, 2)  # complete: cached for good
+
+    def test_missing_table_is_checked_again_later(self):
+        try:
+            h = self.helper()
+        except ImportError:
+            self.skipTest('sqlalchemy not installed')
+        answers = [0, 1]
+        calls = []
+
+        class Db:
+            def execute(self, stmt, params):
+                calls.append(params['table'])
+                n = answers.pop(0)
+                return type('R', (), {'scalar': lambda _s: n})()
+
+        db = Db()
+        self.assertFalse(h.tableExists(db, 'dsip_lcr_ratedeck'))
+        self.assertFalse(h.tableExists(db, 'dsip_lcr_ratedeck'))
+        self.clock.now += h.SCHEMA_RECHECK_SECS
+        self.assertTrue(h.tableExists(db, 'dsip_lcr_ratedeck'))
+        self.clock.now += 10 * h.SCHEMA_RECHECK_SECS
+        self.assertTrue(h.tableExists(db, 'dsip_lcr_ratedeck'))
+        self.assertEqual(len(calls), 2)
+
     def test_rate_tables_are_optional(self):
         for table in ('dsip_lcr_ratedeck', 'dsip_lcr_ocn_rates'):
             with self.subTest(table=table):
                 i = GEN.index('FROM ' + table)
                 self.assertIn(f"if tableExists(db, '{table}')", GEN[i:i + 400])
+
+    def test_cdr_id_filter_is_an_expanding_bind(self):
+        self.assertIn("t1.cdr_id IN :cdrfilter", GEN)
+        self.assertIn("sql.bindparams(bindparam('cdrfilter', expanding=True))", GEN)
 
     def test_both_halves_use_the_helper(self):
         self.assertIn("lcrCdrColumnsSql(db, 'cdrs', 't1')", GEN)

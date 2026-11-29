@@ -144,10 +144,11 @@
         "pageLength": 100
       });
 
-      // make searchbox less spammy
-      var searchbox = $('#cdrs input[type="search"]');
-      searchbox.unbind();
-      searchbox.bind('input', delayedCallback(
+      // make searchbox less spammy (DataTables 2 puts it in the table's
+      // container, outside #cdrs, and binds it with jQuery: replace that)
+      var searchbox = $(cdr_table.table().container()).find('.dt-search input');
+      searchbox.off();
+      searchbox.on('input', delayedCallback(
         function(ev) {
           cdr_table.search(this.value).draw();
         }, 500)

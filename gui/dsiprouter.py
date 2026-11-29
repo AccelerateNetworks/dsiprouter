@@ -28,7 +28,8 @@ from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 from sysloginit import initSyslogLogger
 from shared import updateConfig, getCustomRoutes, debugException, debugEndpoint, forkRoleCheck, \
-    stripDictVals, strFieldsToDict, dictToStrFields, allowed_file, showError, IO, objToDict, StatusCodes
+    stripDictVals, strFieldsToDict, dictToStrFields, allowed_file, showError, IO, objToDict, StatusCodes, \
+    loginThrottled, loginFailed, loginFailsClear
 from util.networking import safeUriToHost, safeFormatSipUri, safeStripPort
 from database import DummySession, createSessionObjects, startSession, settingsTableToDict, \
     DB_ENGINE_NAME, SESSION_LOADER_NAME, settingsToTableFormat, getDsipSettingsTableAsDict, \
@@ -146,10 +147,11 @@ GUI_ADMIN_PREFIXES = (
 )
 # need a write role even for GET: lease minting (a GET that creates an
 # endpoint and SIP credentials), call recordings (presigned URLs), paid LRN
-# dips, outbound ipinfo lookups
+# dips, outbound ipinfo / ip-api lookups
 GUI_WRITE_PREFIXES = (
     '/api/v1/lease', '/enhanced-cdrs/api/recording', '/enhanced-cdrs/api/recordings',
     '/lcr/lrn_lookup', '/lcr/cost', '/complaints/media-ips',
+    '/enhanced-cdrs/media-labels/suggest', '/enhanced-cdrs/asn-overrides/suggest',
 )
 # POST routes that only read
 GUI_READ_POST_ENDPOINTS = (
@@ -318,54 +320,7 @@ def favicon():
 
 
 # ── GUI login helpers ────────────────────────────────────────────────────────
-# Failed GUI logins kept in memory (the GUI runs as one bjoern process):
-# 5 per (client IP, username) or 20 per client IP in 15 minutes. Keyed by
-# IP so a scanner can't lock the settings admin out from everywhere.
-_LOGIN_FAIL_WINDOW = 15 * 60
-_LOGIN_FAIL_MAX_USER = 5
-_LOGIN_FAIL_MAX_IP = 20
-_LOGIN_FAIL_MAX_KEYS = 10000
-_login_fails = {}
-_login_fails_lock = threading.Lock()
-
-
-def _loginKeys(username):
-    ip = str(request.remote_addr)
-    return ('user:' + ip + ':' + str(username).lower(), 'ip:' + ip)
-
-
-def _pruneLoginFails(now):
-    """Drop expired entries so a username/IP spray can't grow memory forever."""
-    for key in list(_login_fails):
-        recent = [t for t in _login_fails[key] if now - t < _LOGIN_FAIL_WINDOW]
-        if recent:
-            _login_fails[key] = recent
-        else:
-            del _login_fails[key]
-
-
-def _loginThrottled(username):
-    now = time.monotonic()
-    with _login_fails_lock:
-        if len(_login_fails) > _LOGIN_FAIL_MAX_KEYS:
-            _pruneLoginFails(now)
-        user_key, ip_key = _loginKeys(username)
-        counts = []
-        for key in (user_key, ip_key):
-            recent = [t for t in _login_fails.get(key, []) if now - t < _LOGIN_FAIL_WINDOW]
-            if recent:
-                _login_fails[key] = recent
-            else:
-                _login_fails.pop(key, None)
-            counts.append(len(recent))
-    return counts[0] >= _LOGIN_FAIL_MAX_USER or counts[1] >= _LOGIN_FAIL_MAX_IP
-
-
-def _loginFailed(username):
-    now = time.monotonic()
-    with _login_fails_lock:
-        for key in _loginKeys(username):
-            _login_fails.setdefault(key, []).append(now)
+# The failed-login throttle lives in shared.py: /api/v1/auth/login uses it too.
 
 
 def _startGuiSession(username, groups, source):
@@ -377,12 +332,7 @@ def _startGuiSession(username, groups, source):
     session['username'] = username
     session['user_groups'] = list(groups)
     session['auth_source'] = source
-    _login_fails_clear(username)
-
-
-def _login_fails_clear(username):
-    with _login_fails_lock:
-        _login_fails.pop(_loginKeys(username)[0], None)
+    loginFailsClear(username)
 
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -407,22 +357,29 @@ def login():
             settings.DSIP_USERNAME = os.getenv('DSIP_USERNAME', settings.DSIP_USERNAME)
             settings.DSIP_PASSWORD = os.getenv('DSIP_PASSWORD', settings.DSIP_PASSWORD)
 
-        if _loginThrottled(form['username']):
+        if loginThrottled(form['username']):
             flash('Too many failed logins, try again later')
             return redirect(url_for('index'))
 
-        # if username valid, hash password and compare with stored password
-        if form['username'] == settings.DSIP_USERNAME:
-            if isinstance(settings.DSIP_PASSWORD, bytes):
-                pwcheck = Credentials.hashCreds(form['password'], settings.DSIP_PASSWORD[-(Credentials.SALT_LEN * 2):])
-            else:
-                pwcheck = form['password']
+        # if username valid, hash password and compare with stored password.
+        # The settings admin's name is reserved in any case (the dsip_user
+        # check is case-insensitive), so ADMIN never falls through either.
+        if form['username'].lower() == str(settings.DSIP_USERNAME).strip().lower():
+            try:
+                if isinstance(settings.DSIP_PASSWORD, bytes):
+                    pwcheck = Credentials.hashCreds(form['password'], settings.DSIP_PASSWORD[-(Credentials.SALT_LEN * 2):])
+                else:
+                    pwcheck = form['password']
+                matched = secrets.compare_digest(pwcheck, settings.DSIP_PASSWORD)
+            except (ValueError, TypeError):
+                # hashCreds refuses passwords over 64 bytes: a failed login, not a 500
+                matched = False
 
-            if secrets.compare_digest(pwcheck, settings.DSIP_PASSWORD):
+            if matched and form['username'] == settings.DSIP_USERNAME:
                 _startGuiSession(form['username'], ['dsip_admin'], 'settings')
                 return redirect(url_for('index'))
             # the settings admin's name never falls through to other logins
-            _loginFailed(form['username'])
+            loginFailed(form['username'])
             flash('Wrong Username or Password')
             return redirect(url_for('index'))
 
@@ -453,7 +410,7 @@ def login():
             db.close()
 
         # if we got here auth failed
-        _loginFailed(form['username'])
+        loginFailed(form['username'])
         flash('Wrong Username or Password')
         return redirect(url_for('index'))
 

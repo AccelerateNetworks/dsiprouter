@@ -157,9 +157,12 @@ $(function() {
     }
   ];
 
-  function initTable() {
+  /* initialSearch: the search box value of the first request, so a drill-in
+     loads the filtered rows only (no unfiltered request first) */
+  function initTable(initialSearch) {
     $('#decline-table-head').html(grouped ? GROUP_HEAD : FLAT_HEAD);
     dt = $('#decline-table').DataTable({
+      search:      { search: initialSearch || '' },
       processing:  true,
       serverSide:  true,
       order:       [[0, 'desc']],
@@ -244,13 +247,13 @@ $(function() {
      per-event view, filtered to just that number */
   $('#decline-table tbody').on('click', '.dl-drill', function(e) {
     e.preventDefault();
-    var caller = $(this).data('caller');
+    /* attr, not data(): data() turns a number-like caller into a Number */
+    var caller = String($(this).attr('data-caller') || '');
     grouped = false;
     $('#dl-group-caller').prop('checked', false);
     dt.destroy();
     $('#decline-table tbody').empty();
-    initTable();
-    dt.search(caller).draw();
+    initTable(caller);
   });
 
   /* export (flat view only -- grouped view has no CSV export yet) */

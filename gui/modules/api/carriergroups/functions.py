@@ -6,11 +6,31 @@ from werkzeug import exceptions as http_exceptions
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 import settings
-from shared import debugException, debugEndpoint, stripDictVals, strFieldsToDict, dictToStrFields, showError
+from shared import debugException, debugEndpoint, stripDictVals, strFieldsToDict, dictToStrFields, showError, \
+    sessionHasRole, ADMIN_ROLES
 from database import startSession, DummySession, Gateways, Address, UAC, GatewayGroups, Dispatcher, DsipGwgroup2LB, \
     OutboundRoutes
 from util.ipc import STATE_SHMEM_NAME, getSharedMemoryDict
 from util.networking import safeUriToHost, safeFormatSipUri, safeStripPort, encodeSipUser
+
+
+# where a carrier registration sends its stored password
+UAC_TARGET_FIELDS = ('l_username', 'r_username', 'auth_username', 'r_domain', 'realm', 'auth_proxy')
+
+
+def uacTargetChanges(stored, new_fields):
+    """Names of the UAC target fields whose new value differs from the stored row.
+
+    r_username is stored encoded by UAC() but written raw by updates, so
+    either form of the new value counts as unchanged."""
+    changed = []
+    for field in UAC_TARGET_FIELDS:
+        cur = str(getattr(stored, field, None) or '')
+        new = str(new_fields.get(field) or '')
+        same = {new, encodeSipUser(new)} if field == 'r_username' else {new}
+        if cur not in same:
+            changed.append(field)
+    return changed
 
 
 def displayCarrierGroups(gwgroup=None):
@@ -181,6 +201,17 @@ def addUpdateCarrierGroups(data=None):
                 # don't get the password field, and their saves wiped it.
                 if not auth_password:
                     del uac_fields['auth_password']
+                    # A non-admin can't see that password, so they may not send it
+                    # somewhere else either (a new proxy or domain would receive the
+                    # digest auth): changing the target needs the password again.
+                    if session.get('logged_in') and not sessionHasRole(ADMIN_ROLES):
+                        stored = db.query(UAC).filter(UAC.l_uuid == gwgroup).first()
+                        if stored is not None and stored.auth_password:
+                            changed = uacTargetChanges(stored, uac_fields)
+                            if changed:
+                                raise http_exceptions.Forbidden(
+                                    'Changing {} keeps the stored password only for dsip_admin; '
+                                    'enter the password to change it'.format(', '.join(changed)))
                 if not db.query(UAC).filter(UAC.l_uuid == gwgroup).update(
                     uac_fields,
                     synchronize_session=False
@@ -228,10 +259,9 @@ def addUpdateCarrierGroups(data=None):
         return showError(type=error)
     except http_exceptions.HTTPException as ex:
         debugException(ex)
-        error = "http"
         db.rollback()
         db.flush()
-        return showError(type=error)
+        return showError(type='http', code=ex.code, msg=ex.description)
     except Exception as ex:
         debugException(ex)
         error = "server"

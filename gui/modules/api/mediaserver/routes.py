@@ -360,8 +360,8 @@ def postExtensions():
 
 
         # get request data
+        # not printed: the body holds the media server's API credentials
         data = getRequestData()
-        print(data)
 
         # sanity checks
         for k, v in data.items():
@@ -435,8 +435,8 @@ def putExtensions():
 
 
         # get request data
+        # not printed: the body holds the media server's API credentials
         data = getRequestData()
-        print(data)
 
         # sanity checks
         for k, v in data.items():

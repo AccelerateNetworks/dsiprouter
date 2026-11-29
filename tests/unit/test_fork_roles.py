@@ -80,8 +80,24 @@ class Wiring(unittest.TestCase):
         src = open(DSIPROUTER).read()
         block = src[src.index('GUI_WRITE_PREFIXES = ('):]
         block = block[:block.index(')\n')]
-        for p in ('/api/v1/lease', '/enhanced-cdrs/api/recording', '/lcr/lrn_lookup', '/lcr/cost'):
+        for p in ('/api/v1/lease', '/enhanced-cdrs/api/recording', '/lcr/lrn_lookup', '/lcr/cost',
+                  '/enhanced-cdrs/media-labels/suggest', '/enhanced-cdrs/asn-overrides/suggest'):
             self.assertIn(repr(p), block, p)
+
+    def test_label_suggestions_need_a_write_role(self):
+        """They make outbound ip-api and reverse DNS lookups on the GUI thread."""
+        src = open(BLUEPRINTS['enhanced_cdr']).read()
+        block = src[src.index('ENHANCED_CDR_WRITE_PREFIXES = ('):]
+        block = block[:block.index(')\n')]
+        for p in ('/enhanced-cdrs/media-labels/suggest', '/enhanced-cdrs/asn-overrides/suggest'):
+            self.assertIn(repr(p), block, p)
+        self.assertIn('write_prefixes=ENHANCED_CDR_WRITE_PREFIXES', src)
+
+    def test_cdr_email_needs_a_write_role(self):
+        src = open(os.path.join(GUI, 'modules', 'api', 'api_routes.py')).read()
+        body = src[src.index('def getGatewayGroupCDRS('):]
+        body = body[:body.index('return generateCDRS(')]
+        self.assertIn("args['send_email'] and session.get('logged_in') and not sessionHasRole(WRITE_ROLES)", body)
 
     def test_decorators_are_defined_before_use(self):
         """A module-level decorator used before its def raises NameError at
