@@ -136,6 +136,7 @@ function install() {
         rm -f /etc/systemd/system/systemd-networkd.service.d/00-dsiprouter.conf
         rm -f /etc/systemd/system/networking.service.d/00-dsiprouter.conf
         rm -f /etc/systemd/system/NetworkManager-wait-online.service.d/00-dsiprouter.conf
+        rm -f /etc/systemd/system/systemd-networkd-wait-online.service.d/00-dsiprouter.conf
         rm -f /usr/lib/systemd/networkd-pre
         rm -f /usr/lib/ifupdown/networking-pre
         systemctl daemon-reload

@@ -647,7 +647,7 @@ function generateDsiprouterConfig() {
     mkdir -p ${BACKUPS_DIR}/gui/
     cp -f ${DSIP_SYSTEM_CONFIG_DIR}/gui/*.py ${BACKUPS_DIR}/gui/ 2>/dev/null
     rm -f ${DSIP_SYSTEM_CONFIG_DIR}/gui/*.py 2>/dev/null
-    cp -f ${DSIP_PROJECT_DIR}/gui/settings.py ${DSIP_CONFIG_FILE}
+    cp --remove-destination ${DSIP_PROJECT_DIR}/gui/settings.py ${DSIP_CONFIG_FILE}
 }
 
 function updateDsiprouterConfig() {
@@ -1288,15 +1288,16 @@ function generateKamailioConfig() {
     # Backup kamcfg, generate fresh config from templates, and link it in where kamailio wants it
     mkdir -p ${BACKUPS_DIR}/kamailio
     cp -af ${SYSTEM_KAMAILIO_CONFIG_DIR}/. ${BACKUPS_DIR}/kamailio/
-    cp -f ${PROJECT_KAMAILIO_CONFIG_DIR}/*.cfg ${DSIP_SYSTEM_CONFIG_DIR}/kamailio/
+    # --remove-destination: cp -f would write through a link the dsiprouter user left in its directory
+    cp --remove-destination ${PROJECT_KAMAILIO_CONFIG_DIR}/*.cfg ${DSIP_SYSTEM_CONFIG_DIR}/kamailio/
     ln -sft ${SYSTEM_KAMAILIO_CONFIG_DIR}/ ${DSIP_SYSTEM_CONFIG_DIR}/kamailio/*
 
     # version specific settings
     if (( ${KAM_MAJ_MIN_INT} >= 52 )); then
-        sed -i -r -e 's~#+(modparam\(["'"'"']htable["'"'"'], ?["'"'"']dmq_init_sync["'"'"'], ?[0-9]\))~\1~g' ${DSIP_KAMAILIO_CONFIG_FILE}
+        asFileDirOwner "$DSIP_KAMAILIO_CONFIG_FILE" sed -i -r -e 's~#+(modparam\(["'"'"']htable["'"'"'], ?["'"'"']dmq_init_sync["'"'"'], ?[0-9]\))~\1~g' "$DSIP_KAMAILIO_CONFIG_FILE"
     fi
     if (( ${KAM_MAJ_MIN_INT} <= 57 )); then
-        sed -i -r -e 's~#*(modparam\(["'"'"']rtpengine["'"'"'], ?["'"'"']ping_mode["'"'"'], ?[0-9]\))~#\1~g' ${DSIP_KAMAILIO_CONFIG_FILE}
+        asFileDirOwner "$DSIP_KAMAILIO_CONFIG_FILE" sed -i -r -e 's~#*(modparam\(["'"'"']rtpengine["'"'"'], ?["'"'"']ping_mode["'"'"'], ?[0-9]\))~#\1~g' "$DSIP_KAMAILIO_CONFIG_FILE"
     fi
 
     # Fix the mpath and export $mpath
@@ -2157,10 +2158,14 @@ function handleRequest() {
                 printerr 'invalid release in the upgrade request'
                 return 1
             fi
-            rm -f "${DSIP_UPGRADE_LOG}.exitcode"
             # the log and the result are written where only root can create files
             # the log shows the credentials reset by the upgrade, of the service users only the dsiprouter user can read it
             mkdir -p "$(dirname "$DSIP_UPGRADE_LOG")" &&
+            [[ -n "$(find -H "$(dirname "$DSIP_UPGRADE_LOG")" -maxdepth 0 -type d -user root ! -perm /022 -print 2>/dev/null)" ]] || {
+                printerr "$(dirname "$DSIP_UPGRADE_LOG") must be owned by root and writable only by root"
+                return 1
+            }
+            rm -f "${DSIP_UPGRADE_LOG}.exitcode" "$DSIP_UPGRADE_LOG" &&
             # owned by root so the dsiprouter user can read but not rewrite it
             install -o root -g dsiprouter -m 640 /dev/null "$DSIP_UPGRADE_LOG" || {
                 printerr 'failed creating the upgrade log'
@@ -2213,20 +2218,24 @@ function handleRequest() {
 function installUpgradeConfig() {
     local TEMPLATE="${DSIP_PROJECT_DIR}/gui/upgrade_settings.py"
     local URL_REGEX='^https://[A-Za-z0-9._~%@:/+-]+$'
-    local NAME VALUE
+    local NAME VALUE CONFIG_COPY
     local -a NAMES
 
     mapfile -t NAMES < <(grep -oP '^[A-Z_]+(?=[ \t]*=)' "$TEMPLATE")
     if (( ${#NAMES[@]} == 0 )); then
         return 1
     fi
+    # the dsiprouter config is read and changed as its owner: the dsiprouter
+    # user can replace it with a link to a file only root may read or write
+    CONFIG_COPY=$(mktemp) || return 1
+    withConfigOwner cat "$DSIP_CONFIG_FILE" >"$CONFIG_COPY" 2>/dev/null
 
     if [[ ! -f "$DSIP_UPGRADE_CONFIG_FILE" ]]; then
-        install -o root -g root -m 644 "$TEMPLATE" "$DSIP_UPGRADE_CONFIG_FILE" || return 1
+        install -o root -g root -m 644 "$TEMPLATE" "$DSIP_UPGRADE_CONFIG_FILE" || { rm -f "$CONFIG_COPY"; return 1; }
         # the settings made in the dsiprouter config of a previous version are carried over once
         for NAME in "${NAMES[@]}"; do
-            grep -q "^${NAME}[ \t]*=" "$DSIP_CONFIG_FILE" 2>/dev/null || continue
-            VALUE=$(getConfigAttrib "$NAME" "$DSIP_CONFIG_FILE")
+            grep -q "^${NAME}[ \t]*=" "$CONFIG_COPY" 2>/dev/null || continue
+            VALUE=$(getConfigAttrib "$NAME" "$CONFIG_COPY")
             if [[ "$VALUE" == "True" || "$VALUE" == "False" ]]; then
                 setConfigAttrib "$NAME" "$VALUE" "$DSIP_UPGRADE_CONFIG_FILE"
             elif [[ "$VALUE" =~ $URL_REGEX ]]; then
@@ -2234,12 +2243,14 @@ function installUpgradeConfig() {
             fi
         done
     fi
-    chown root:root "$DSIP_UPGRADE_CONFIG_FILE" && chmod 644 "$DSIP_UPGRADE_CONFIG_FILE" || return 1
+    chown root:root "$DSIP_UPGRADE_CONFIG_FILE" && chmod 644 "$DSIP_UPGRADE_CONFIG_FILE" || { rm -f "$CONFIG_COPY"; return 1; }
 
     # the settings are not read from the dsiprouter config any more
     for NAME in "${NAMES[@]}"; do
-        sed -i -e "/^${NAME}[ \t]*=/d" "$DSIP_CONFIG_FILE" 2>/dev/null
+        grep -q "^${NAME}[ \t]*=" "$CONFIG_COPY" 2>/dev/null || continue
+        withConfigOwner sed -i -e "/^${NAME}[ \t]*=/d" "$DSIP_CONFIG_FILE" 2>/dev/null
     done
+    rm -f "$CONFIG_COPY"
     return 0
 }
 
@@ -4070,6 +4081,17 @@ function updatePermissions() {
         chown -R root:root /etc/nginx/sites-enabled/ /etc/nginx/sites-available/
         chmod 755 /etc/nginx/sites-enabled/ /etc/nginx/sites-available/
         find /etc/nginx/sites-enabled/ /etc/nginx/sites-available/ -type f -exec chmod 644 {} +
+        # links left from when the dsiprouter user could write here: only links
+        # to a root-only file under /etc/nginx stay, chown -R did not follow them
+        local LINK TARGET
+        while IFS= read -r -d '' LINK; do
+            TARGET=$(readlink -f "$LINK")
+            if [[ "$TARGET" != /etc/nginx/* || ! -f "$TARGET" ]] ||
+               [[ -z "$(find "$TARGET" -maxdepth 0 -user root ! -perm /022 -print 2>/dev/null)" ]]; then
+                printwarn "removing nginx site link ${LINK} (to ${TARGET:-nothing}): not a root-only file under /etc/nginx"
+                rm -f "$LINK"
+            fi
+        done < <(find /etc/nginx/sites-enabled/ /etc/nginx/sites-available/ -type l -print0 2>/dev/null)
         # a provisioning site written by the dsiprouter user is replaced by one generated from its server list
         if [[ -f "$PROVISIONER_SITE" && ! -L "$PROVISIONER_SITE" ]]; then
             SERVERS_FILE=$(mktemp) &&

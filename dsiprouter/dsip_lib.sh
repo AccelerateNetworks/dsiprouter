@@ -183,7 +183,7 @@ function setConfigAttrib() {
             VALUE="b'${VALUE}'"
         fi
     fi
-    sed -i -r -e "s|^$NAME[ \t]*=[ \t]*.*|$NAME = $VALUE|g" ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" sed -i -r -e "s|^$NAME[ \t]*=[ \t]*.*|$NAME = $VALUE|g" "$CONFIG_FILE"
 }
 export -f setConfigAttrib
 
@@ -311,6 +311,31 @@ function withConfigOwner() {
 }
 export -f withConfigOwner
 
+# usage:    asFileDirOwner <file> <cmd> [args...]
+# notes:    for commands that replace a file in place (sed -i, perl -i): they write a new file in its
+#           directory, reading the old one through whatever is at its path. A directory another user
+#           owns (the dsiprouter config dirs) can hold a link that user put there, to a file only root
+#           may read or write. When called by root the command runs as the directory's owner instead.
+#           The file is handed to that owner first (chown -h never follows a link), like withConfigOwner.
+function asFileDirOwner() {
+    local FILE="$1"
+    local OWNER=''
+    shift
+
+    if (( $(id -u) == 0 )); then
+        OWNER=$(stat -c '%U' "$(dirname "$FILE")" 2>/dev/null)
+    fi
+    if [[ -z "$OWNER" || "$OWNER" == "root" || "$OWNER" == "UNKNOWN" ]]; then
+        "$@"
+        return $?
+    fi
+
+    chown -h "$OWNER" "$FILE" 2>/dev/null
+    runuser -u "$OWNER" -- "$@"
+    return $?
+}
+export -f asFileDirOwner
+
 # usage:    secureBackupsDir <dir>
 # notes:    root restores system files from the backups directory, so only root may write to it
 #           previous versions handed the directory to the dsiprouter user, what is in it from then can not be trusted
@@ -393,7 +418,7 @@ function enableKamailioConfigAttrib() {
     local NAME="$1"
     local CONFIG_FILE="$2"
 
-    sed -i -r -e "s~#+(!(define|trydef|redefine)[[:space:]]? $NAME)~#\1~g" ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" sed -i -r -e "s~#+(!(define|trydef|redefine)[[:space:]]? $NAME)~#\1~g" "$CONFIG_FILE"
 }
 export -f enableKamailioConfigAttrib
 
@@ -403,7 +428,7 @@ function disableKamailioConfigAttrib() {
     local NAME="$1"
     local CONFIG_FILE="$2"
 
-    sed -i -r -e "s~#+(!(define|trydef|redefine)[[:space:]]? $NAME)~##\1~g" ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" sed -i -r -e "s~#+(!(define|trydef|redefine)[[:space:]]? $NAME)~##\1~g" "$CONFIG_FILE"
 }
 export -f disableKamailioConfigAttrib
 
@@ -416,8 +441,8 @@ function setKamailioConfigDburl() {
     local VALUE="$2"
     local CONFIG_FILE="$3"
 
-    perl -e "\$dburl='${VALUE}';" \
-        -0777 -i -pe 's~(#!(define|trydef|redefine)\s+?'"${NAME}"'\s+)['"'"'"](?!cluster\:).*['"'"'"]~\1"${dburl}"~g' ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" perl -e "\$dburl='${VALUE}';" \
+        -0777 -i -pe 's~(#!(define|trydef|redefine)\s+?'"${NAME}"'\s+)['"'"'"](?!cluster\:).*['"'"'"]~\1"${dburl}"~g' "$CONFIG_FILE"
 }
 export -f setKamailioConfigDburl
 
@@ -429,8 +454,8 @@ function setKamailioConfigSubst() {
     local VALUE="$2"
     local CONFIG_FILE="$3"
 
-    perl -e "\$name='$NAME'; \$value='$VALUE';" \
-        -i -pe 's~(#!subst(?:def|defs)?.*!${name}!).*(!.*)~\1${value}\2~g' ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" perl -e "\$name='$NAME'; \$value='$VALUE';" \
+        -i -pe 's~(#!subst(?:def|defs)?.*!${name}!).*(!.*)~\1${value}\2~g' "$CONFIG_FILE"
 }
 export -f setKamailioConfigSubst
 
@@ -443,8 +468,8 @@ function setKamailioConfigGlobal() {
     local CONFIG_FILE="$3"
     local REPLACE_TOKEN='__ABCDEFGHIJKLMNOPQRSTUVWXYZ__'
 
-    perl -pi -e "s~^(${NAME}\s?=\s?)(?:(\"|')(.*?)(\"|')|\d+)(\sdesc\s(?:\"|').*?(?:\"|'))?~\1\2${REPLACE_TOKEN}\4\5~g" ${CONFIG_FILE}
-    sed -i -e "s%${REPLACE_TOKEN}%${VALUE}%g" ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" perl -pi -e "s~^(${NAME}\s?=\s?)(?:(\"|')(.*?)(\"|')|\d+)(\sdesc\s(?:\"|').*?(?:\"|'))?~\1\2${REPLACE_TOKEN}\4\5~g" "$CONFIG_FILE"
+    asFileDirOwner "$CONFIG_FILE" sed -i -e "s%${REPLACE_TOKEN}%${VALUE}%g" "$CONFIG_FILE"
 }
 export -f setKamailioConfigGlobal
 
@@ -454,7 +479,7 @@ function enableRtpengineConfigAttrib() {
     local NAME="$1"
     local CONFIG_FILE="$2"
 
-    sed -i -r -e "s~^#+(${NAME}[ \t]*=[ \t]*.*)~\1~g" ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" sed -i -r -e "s~^#+(${NAME}[ \t]*=[ \t]*.*)~\1~g" "$CONFIG_FILE"
 }
 export -f enableRtpengineConfigAttrib
 
@@ -464,7 +489,7 @@ function disableRtpengineConfigAttrib() {
     local NAME="$1"
     local CONFIG_FILE="$2"
 
-    sed -i -r -e "s~^#*(${NAME}[ \t]*=[ \t]*.*)~#\1~g" ${CONFIG_FILE}
+    asFileDirOwner "$CONFIG_FILE" sed -i -r -e "s~^#*(${NAME}[ \t]*=[ \t]*.*)~#\1~g" "$CONFIG_FILE"
 }
 export -f disableRtpengineConfigAttrib
 
@@ -721,8 +746,8 @@ function ipv4AddrInSubnet() {
     local NETWORK=$(echo "$2" | cut -s -d'/' -f1)
     local PREFIX=$(echo "$2" | cut -s -d'/' -f2)
 
-    # validate input
-    if [[ -z "$NETWORK" || -z "$PREFIX" ]]; then
+    # validate input (one slash only: cut would drop what follows a second)
+    if [[ -z "$NETWORK" || -z "$PREFIX" || "$2" == */*/* ]]; then
         return 2
     fi
     if ! ipv4Test "$IP_ADDR" || ! ipv4Test "$NETWORK"; then
@@ -777,7 +802,7 @@ export -f getPhysicalIfaces
 #       this will fail if the internal IP is not assigned to the default interface/default route
 #       not sure what networking scenarios that would be useful for, the community should provide us feedback on this
 function getInternalIP() {
-    local INTERNAL_IP="" INTERFACE=""
+    local INTERNAL_IP="" INTERFACE4="" INTERFACE6=""
 
     case "$1" in
         -4)
@@ -794,32 +819,35 @@ function getInternalIP() {
             ;;
     esac
 
+    # each family has its own default interface; the device follows "dev"
+    # (a default route without a gateway has it in another column)
+    if (( ${IPV4_ENABLED} == 1 )); then
+        INTERFACE4=$(ip -4 route show default 2>/dev/null | grep -oP '\bdev \K\S+' | head -1)
+    fi
     if (( ${IPV6_ENABLED} == 1 )); then
-		INTERFACE=$(ip -br -6 a| grep UP | head -1 | awk {'print $1'})
-    else
-		INTERFACE=$(ip -4 route show default | head -1 | awk '{print $5}')
+        INTERFACE6=$(ip -6 route show default 2>/dev/null | grep -oP '\bdev \K\S+' | head -1)
+        if [[ -z "$INTERFACE6" ]]; then
+            INTERFACE6=$(ip -br -6 a | grep UP | head -1 | awk {'print $1'})
+        fi
     fi
 
     # no default interface: print nothing (ip addr show "" would list every
     # interface and could return 127.0.0.1 from lo)
-    if [[ -z "$INTERFACE" ]]; then
-        return 0
-    fi
 
     # Get the ip address without depending on DNS
-    if (( ${IPV4_ENABLED} == 1 )); then
+    if [[ -n "$INTERFACE4" ]]; then
         # use the source address for routes out of the default interface, it may have multiple addresses
         # this is a routing table lookup only, no packets are sent
-        INTERNAL_IP=$(ip -4 route get $GOOGLE_DNS_IPV4 oif "$INTERFACE" 2>/dev/null | head -1 | grep -oP 'src \K([^\s]+)')
+        INTERNAL_IP=$(ip -4 route get $GOOGLE_DNS_IPV4 oif "$INTERFACE4" 2>/dev/null | head -1 | grep -oP 'src \K([^\s]+)')
         if [[ -z "$INTERNAL_IP" ]]; then
-            INTERNAL_IP=$(ip -4 addr show "$INTERFACE" | grep 'inet ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
+            INTERNAL_IP=$(ip -4 addr show "$INTERFACE4" | grep 'inet ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
         fi
     fi
 
-    if (( ${IPV6_ENABLED} == 1 )) && [[ -z "$INTERNAL_IP" ]]; then
+    if [[ -n "$INTERFACE6" && -z "$INTERNAL_IP" ]]; then
         # Marked for removal because it depends on DNS
         #INTERNAL_IP=$(ip -6 route get $GOOGLE_DNS_IPV6 2>/dev/null | head -1 | grep -oP 'src \K([^\s]+)')
-		INTERNAL_IP=$(ip -6 addr show "$INTERFACE" scope global | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
+		INTERNAL_IP=$(ip -6 addr show "$INTERFACE6" scope global | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
     fi
 
     printf '%s' "$INTERNAL_IP"
@@ -1315,7 +1343,12 @@ function grantKamDBRoutinePrivs() {
     while IFS= read -r LINE; do
         [[ "$LINE" =~ ^GRANT\ SELECT\ ON\ mysql\.proc\ TO\ \'[A-Za-z0-9_.-]+\'@\'[A-Za-z0-9_.:%-]+\'\;$ ]] || return 1
     done <<<"$GRANTS"
-    withRootDBConn mysql --sandbox -e "$GRANTS" </dev/null 2>/dev/null
+    # the rows are checked above: clients without a sandbox mode run them too
+    local -a OPTS=(--local-infile=0)
+    if mysql --help 2>/dev/null | grep -q -- '--sandbox'; then
+        OPTS+=(--sandbox)
+    fi
+    withRootDBConn mysql "${OPTS[@]}" -e "$GRANTS" </dev/null 2>/dev/null
     return $?
 }
 export -f grantKamDBRoutinePrivs
