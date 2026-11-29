@@ -9,11 +9,11 @@
 {% block body %}
 
 
-  <div class="col-md-12" style="margin-bottom:10px">
-    <a class="btn btn-default btn-sm" href="/ocnfraud/spam">Manage Caller ID Spam List &rarr;</a>
-    <form action="/ocnfraud/carrier-search" method="GET" class="form-inline" style="display: inline-block; margin-left: 10px;">
-      <input class="form-control input-sm" type="text" name="carrier" placeholder="Search calls by originating carrier, e.g. Qwest" style="width: 280px;">
-      <button type="submit" class="btn btn-default btn-sm">Search by Carrier</button>
+  <div class="col-md-12 d-flex flex-wrap align-items-center gap-2" style="margin-bottom:10px">
+    <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/spam">Manage Caller ID Spam List &rarr;</a>
+    <form action="/ocnfraud/carrier-search" method="GET" class="d-flex flex-wrap align-items-center gap-2 ms-2">
+      <input class="form-control form-control-sm" type="text" name="carrier" placeholder="Search calls by originating carrier, e.g. Qwest" style="width: 280px;">
+      <button type="submit" class="btn btn-outline-secondary btn-sm">Search by Carrier</button>
     </form>
   </div>
   <div class="col-md-12">
@@ -48,7 +48,7 @@
                 <input type="hidden" name="contact_email" value="{{ row.contact_email }}"/>
                 <input type="hidden" name="contact_phone" value="{{ row.contact_phone }}"/>
                 <input type="hidden" name="contact_address" value="{{ row.contact_address }}"/>
-                <button type="submit" class="btn btn-success btn-xs">Apply to {{ rmd_ocn_code }}</button>
+                <button type="submit" class="btn btn-success btn-sm">Apply to {{ rmd_ocn_code }}</button>
               </form>
             </td>
           </tr>
@@ -57,11 +57,11 @@
           {% endfor %}
         </tbody>
       </table>
-      <form action="/ocnfraud/rmd-lookup" method="POST" role="form" class="form-inline">
+      <form action="/ocnfraud/rmd-lookup" method="POST" role="form" class="d-flex flex-wrap align-items-center gap-2">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
         <input type="hidden" name="ocn_code" value="{{ rmd_ocn_code }}"/>
-        <input class="form-control" type="text" name="search_name" placeholder="Retry with a different name or RMD filer ID" value="{{ rmd_search_name }}">
-        <button type="submit" class="btn btn-default btn-sm">Search Again</button>
+        <input class="form-control w-auto" type="text" name="search_name" placeholder="Retry with a different name or RMD filer ID" value="{{ rmd_search_name }}">
+        <button type="submit" class="btn btn-outline-secondary btn-sm">Search Again</button>
       </form>
     </div>
     {% endif %}
@@ -78,7 +78,7 @@
         </thead>
         <tbody>
           {% for row in registry %}
-          <tr {% if row.ocn_code in escalated_ocns %}style="background-color: rgba(217, 83, 79, 0.15);"{% endif %}>
+          <tr {% if row.ocn_code in escalated_ocns %}style="--bs-table-bg: rgba(217, 83, 79, 0.15);"{% endif %}>
             <td>{{ row.ocn_code }}</td>
             <td>{{ row.carrier_name }}</td>
             <td>{{ row.robocall_mitigation_contact_name }}</td>
@@ -90,17 +90,17 @@
               {% if row.ocn_code == '224C' %}
               <span class="text-muted"><em>Upstream FGD tandem -- signs all TDM calls directed to us; draft/escalation disabled.</em></span>
               {% else %}
-              <a class="btn btn-primary btn-xs" href="{{ url_for('displayOcnDraft', ocn_code=row.ocn_code) }}">Generate Draft</a>
+              <a class="btn btn-primary btn-sm" href="{{ url_for('displayOcnDraft', ocn_code=row.ocn_code) }}">Generate Draft</a>
               <form class="ocnfraud-inline-form" action="/ocnfraud/escalation/open" method="POST">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
                 <input type="hidden" name="ocn_code" value="{{ row.ocn_code }}"/>
-                <button type="submit" class="btn btn-warning btn-xs">Open Escalation</button>
+                <button type="submit" class="btn btn-warning btn-sm">Open Escalation</button>
               </form>
               {% endif %}
               <form class="ocnfraud-inline-form" action="/ocnfraud/rmd-lookup" method="POST">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
                 <input type="hidden" name="ocn_code" value="{{ row.ocn_code }}"/>
-                <button type="submit" class="btn btn-default btn-xs">Look Up RMD</button>
+                <button type="submit" class="btn btn-outline-secondary btn-sm">Look Up RMD</button>
               </form>
             </td>
           </tr>
@@ -110,13 +110,13 @@
         </tbody>
       </table>
 
-      <form action="/ocnfraud/registry" method="POST" role="form" class="form-inline">
+      <form action="/ocnfraud/registry" method="POST" role="form" class="d-flex flex-wrap align-items-center gap-2">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
         <input class="form-control" type="text" name="ocn_code" placeholder="OCN (e.g. 258K)" required style="width: 120px;">
-        <input class="form-control" type="text" name="carrier_name" placeholder="Carrier name" required>
-        <input class="form-control" type="text" name="contact_name" placeholder="Contact name">
-        <input class="form-control" type="email" name="contact_email" placeholder="Contact email">
-        <input class="form-control" type="text" name="notes" placeholder="Notes">
+        <input class="form-control w-auto" type="text" name="carrier_name" placeholder="Carrier name" required>
+        <input class="form-control w-auto" type="text" name="contact_name" placeholder="Contact name">
+        <input class="form-control w-auto" type="email" name="contact_email" placeholder="Contact email">
+        <input class="form-control w-auto" type="text" name="notes" placeholder="Notes">
         <button type="submit" class="btn btn-success btn-sm">Add / Update OCN</button>
       </form>
     </div>
@@ -127,7 +127,7 @@
       <p>Maps the exact cert URL seen in a call's Identity header to the OCN that signed it (exact match only -- see comments in <code>dsip_ocn_cert_map</code> for why). Grouped by OCN since a carrier can sign through more than one cert host.</p>
       <div id="certmap-list" data-loaded="0"><p class="ocnfraud-empty">Loading cert mappings&hellip;</p></div>
 
-      <form action="/ocnfraud/certmap" method="POST" role="form" class="form-inline">
+      <form action="/ocnfraud/certmap" method="POST" role="form" class="d-flex flex-wrap align-items-center gap-2">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
         <input class="form-control" type="text" name="x5u" placeholder="https://.../cert.crt" required style="width: 400px;">
         <input class="form-control" type="text" name="ocn_code" placeholder="OCN" required style="width: 100px;">
@@ -145,7 +145,7 @@
         </thead>
         <tbody>
           {% for row in escalations %}
-          <tr {% if row.days_remaining is not none and row.days_remaining < 0 %}style="background: #fdf0ef;"{% endif %}>
+          <tr {% if row.days_remaining is not none and row.days_remaining < 0 %}style="--bs-table-bg: var(--bs-danger-bg-subtle);"{% endif %}>
             <td>{{ row.ocn_code }}</td>
             <td>{{ row.status }}</td>
             <td>{{ row.first_notice_sent_at }}</td>
@@ -155,13 +155,13 @@
               <form class="ocnfraud-inline-form" action="/ocnfraud/escalation/resolve" method="POST">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
                 <input type="hidden" name="ocn_code" value="{{ row.ocn_code }}"/>
-                <button type="submit" class="btn btn-default btn-xs">Mark Resolved</button>
+                <button type="submit" class="btn btn-outline-secondary btn-sm">Mark Resolved</button>
               </form>
               <form class="ocnfraud-inline-form" action="/ocnfraud/block" method="POST" onsubmit="return confirm('This will reject all live traffic signed by {{ row.ocn_code }} immediately. Confirm you have verified no adequate reply was received.');">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
                 <input type="hidden" name="ocn_code" value="{{ row.ocn_code }}"/>
-                <input class="form-control" type="text" name="reason" placeholder="Block reason" required style="width: 160px; display: inline-block;">
-                <button type="submit" class="btn btn-danger btn-xs">Block</button>
+                <input class="form-control form-control-sm" type="text" name="reason" placeholder="Block reason" required style="width: 160px; display: inline-block;">
+                <button type="submit" class="btn btn-danger btn-sm">Block</button>
               </form>
             </td>
           </tr>
@@ -188,7 +188,7 @@
               <form class="ocnfraud-inline-form" action="/ocnfraud/unblock" method="POST" onsubmit="return confirm('This will allow traffic from {{ row.ocn_code }} again immediately. Confirm this is intended.');">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
                 <input type="hidden" name="ocn_code" value="{{ row.ocn_code }}"/>
-                <button type="submit" class="btn btn-default btn-xs">Unblock</button>
+                <button type="submit" class="btn btn-outline-secondary btn-sm">Unblock</button>
               </form>
             </td>
           </tr>
@@ -234,10 +234,10 @@
             <td>{{ row.duration }}s</td>
             <td>
               {% if row.ocn_code %}
-              <a class="btn btn-primary btn-xs" href="{{ url_for('displayOcnDraft', ocn_code=row.ocn_code, kind='mismatch') }}">Generate Mismatch Draft</a>
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
+              <a class="btn btn-primary btn-sm" href="{{ url_for('displayOcnDraft', ocn_code=row.ocn_code, kind='mismatch') }}">Generate Mismatch Draft</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
               {% else %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
               {% endif %}
             </td>
           </tr>
@@ -263,16 +263,16 @@
         <thead><tr><th>Type</th><th>Caller #</th><th>Recipient #</th><th>Route</th><th>Duration</th><th>From OCN</th><th>To OCN</th><th>Date</th><th>Actions</th></tr></thead>
         <tbody>
           {% for row in signer_flips %}
-          <tr {% if row.is_downgrade %}style="background-color: rgba(217, 83, 79, 0.15);"{% endif %}>
+          <tr {% if row.is_downgrade %}style="--bs-table-bg: rgba(217, 83, 79, 0.15);"{% endif %}>
             <td>
-              {% if row.is_downgrade %}<span class="label label-danger">⬇ Downgraded</span>
-              {% else %}<span class="label label-default">↔ Changed</span>{% endif %}
+              {% if row.is_downgrade %}<span class="badge text-bg-danger">⬇ Downgraded</span>
+              {% else %}<span class="badge text-bg-secondary">↔ Changed</span>{% endif %}
             </td>
             <td>{{ row.orig_tn }}</td>
             <td>{{ row.recipient_tn or '' }}</td>
             <td>
-              {% if row.to_is_rule67 %}<span class="label label-default">Rule 67 Fwd</span>
-              {% else %}<span class="label label-success">Real Route</span>{% endif %}
+              {% if row.to_is_rule67 %}<span class="badge text-bg-secondary">Rule 67 Fwd</span>
+              {% else %}<span class="badge text-bg-success">Real Route</span>{% endif %}
             </td>
             <td>{{ row.to_duration }}s</td>
             <td title="{{ row.from_x5u }}">{{ row.from_ocn_code or 'unmapped' }}{% if row.from_carrier_name %} ({{ row.from_carrier_name }}){% endif %} [{{ row.from_attest or '?' }}]</td>
@@ -280,9 +280,9 @@
             <td>{{ row.to_call_time }}</td>
             <td>
               {% if row.link_ocn_code %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?ocn_code={{ row.link_ocn_code }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?ocn_code={{ row.link_ocn_code }}">View Calls</a>
               {% elif row.link_x5u %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?x5u={{ row.link_x5u | urlencode }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?x5u={{ row.link_x5u | urlencode }}">View Calls</a>
               {% endif %}
             </td>
           </tr>
@@ -315,7 +315,7 @@
         <thead><tr><th>OCN</th><th>Carrier</th><th>Calls</th><th>Avg Duration</th><th>Short-Duration Rate</th><th>B/C Attest Rate</th><th>Rule 67 Fwd (+12065550199)</th><th>Actions</th></tr></thead>
         <tbody>
           {% for row in signers|sort(attribute='short_rate', reverse=True) %}
-          <tr {% if row.ocn_code in escalated_ocns %}style="background-color: rgba(217, 83, 79, 0.15);"{% endif %}>
+          <tr {% if row.ocn_code in escalated_ocns %}style="--bs-table-bg: rgba(217, 83, 79, 0.15);"{% endif %}>
             <td>{{ row.ocn_code or '-' }}</td>
             <td>{{ row.carrier_name or '' }}</td>
             <td>{{ row.call_count }}</td>
@@ -327,9 +327,9 @@
             </td>
             <td>
               {% if row.ocn_code %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
               {% else %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
               {% endif %}
             </td>
           </tr>
@@ -358,9 +358,9 @@
             <td>{{ row.call_start_time }}</td>
             <td>
               {% if row.ocn_code %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
               {% else %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
               {% endif %}
             </td>
           </tr>
@@ -389,9 +389,9 @@
             <td>{{ '%.0f'|format(row.bc_attest_rate * 100) if row.bc_attest_rate is not none else '' }}%</td>
             <td>
               {% if row.ocn_code %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?ocn_code={{ row.ocn_code }}">View Calls</a>
               {% else %}
-              <a class="btn btn-default btn-xs" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
+              <a class="btn btn-outline-secondary btn-sm" href="/ocnfraud/signer-calls?x5u={{ row.x5u | urlencode }}">View Calls</a>
               {% endif %}
             </td>
           </tr>
@@ -428,7 +428,7 @@
       .then(function (html) { list.innerHTML = html; list.setAttribute('data-loaded', '1'); })
       .catch(function (e) {
         list.setAttribute('data-loaded', '0');
-        list.innerHTML = '<p style="color:#a94442;">Could not load cert mappings (' + e.message + '). Close and reopen this section to retry.</p>';
+        list.innerHTML = '<p class="text-danger">Could not load cert mappings (' + e.message + '). Close and reopen this section to retry.</p>';
       });
   }
   section.addEventListener('toggle', function () { if (section.open) { load(); } });

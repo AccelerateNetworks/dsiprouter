@@ -883,7 +883,9 @@ div.dt-container div.dt-paging {
   order: 2;
   margin-left: auto;
   border: none;
-  background: transparent;
+  /* background-color only: the background shorthand also cleared the
+     Bootstrap 5 .btn-close icon (a background-image) */
+  background-color: transparent;
   box-shadow: none;
   outline: none;
 }

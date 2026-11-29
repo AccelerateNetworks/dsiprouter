@@ -113,7 +113,7 @@
     {% if not magic_link_token and endpoint_groups %}
     <div class="form-group" style="margin-bottom:14px;">
       <label>Endpoint Group</label>
-      <select id="sel-gwgroup" class="form-control">
+      <select id="sel-gwgroup" class="form-select">
         <option value="">— All —</option>
         {% for g in endpoint_groups %}
         <option value="{{ g.id }}">{{ g.name }}</option>
@@ -125,11 +125,9 @@
     <div class="input-group">
       <input id="inp-phone" type="tel" class="form-control"
              placeholder="e.g. 15095550100" style="font-size:1.1rem; height:44px;">
-      <span class="input-group-btn">
-        <button id="btn-lookup" class="btn btn-primary" style="height:44px;">
-          Look Up
-        </button>
-      </span>
+      <button id="btn-lookup" class="btn btn-primary" style="height:44px;">
+        Look Up
+      </button>
     </div>
     <div id="lookup-spinner" style="display:none; margin-top:10px; color:#7f8c8d;">
       Searching calls in the last 72 hours&hellip;
@@ -202,7 +200,7 @@
                 placeholder="Any other details about the issue…"></textarea>
     </div>
 
-    <button id="btn-submit" class="btn btn-danger btn-block" disabled style="margin-top:8px;">
+    <button id="btn-submit" class="btn btn-danger w-100" disabled style="margin-top:8px;">
       Submit Report
     </button>
     <div id="submit-spinner" style="display:none; margin-top:8px; color:#7f8c8d;">
@@ -217,7 +215,7 @@
     <p style="font-size:2rem; margin:0;">&#9989;</p>
     <h3 style="color:#27ae60; margin:12px 0 6px;">Report Submitted</h3>
     <p id="success-detail" style="color:#555;"></p>
-    <button class="btn btn-default" onclick="resetPortal()">Report Another Issue</button>
+    <button class="btn btn-outline-secondary" onclick="resetPortal()">Report Another Issue</button>
   </div>
 
   <!-- Decline Log -->
@@ -231,19 +229,19 @@
     </div>
     <div style="margin-bottom:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
       {% if endpoint_groups %}
-      <select id="decline-gwgroup" class="form-control" style="width:auto;">
+      <select id="decline-gwgroup" class="form-select" style="width:auto;">
         <option value="">— All Groups —</option>
         {% for g in endpoint_groups %}
         <option value="{{ g.id }}">{{ g.name }}</option>
         {% endfor %}
       </select>
       {% endif %}
-      <button class="btn btn-default btn-sm" onclick="loadDeclines()">&#8635; Refresh</button>
+      <button class="btn btn-outline-secondary btn-sm" onclick="loadDeclines()">&#8635; Refresh</button>
     </div>
     <div id="decline-bulk-bar" style="display:none;">
       <span id="decline-sel-count" style="font-size:.85rem; font-weight:600;"></span>
       <button class="btn btn-success btn-sm" id="btn-bulk-handled">&#10003; Mark Selected Handled</button>
-      <button class="btn btn-default btn-sm" id="btn-bulk-desel" style="margin-left:auto;">Deselect All</button>
+      <button class="btn btn-outline-secondary btn-sm" id="btn-bulk-desel" style="margin-left:auto;">Deselect All</button>
     </div>
     <div style="overflow-x:auto;">
       <table>
@@ -291,7 +289,7 @@
       {% if not scoped_gwgroupid %}
       <div class="form-group">
         <label>Endpoint Group</label>
-        <select id="lnk-gwgroup" class="form-control">
+        <select id="lnk-gwgroup" class="form-select">
           {% for g in endpoint_groups %}
           <option value="{{ g.id }}">{{ g.name }}</option>
           {% endfor %}
@@ -313,14 +311,12 @@
                placeholder="e.g. 30" style="width:160px;">
       </div>
       <button class="btn btn-success btn-sm" id="btn-create-link">Create Link</button>
-      <button class="btn btn-default btn-sm" id="btn-cancel-create">Cancel</button>
+      <button class="btn btn-outline-secondary btn-sm" id="btn-cancel-create">Cancel</button>
       <div id="new-link-result" style="display:none; margin-top:12px;">
         <label>Share this link:</label>
         <div class="input-group">
           <input id="new-link-url" type="text" class="form-control link-url" readonly>
-          <span class="input-group-btn">
-            <button class="btn btn-default btn-sm" onclick="copyLink()">Copy</button>
-          </span>
+          <button class="btn btn-outline-secondary btn-sm" onclick="copyLink()">Copy</button>
         </div>
       </div>
     </div>
@@ -347,7 +343,7 @@
       {% if not scoped_gwgroupid %}
       <div class="form-group">
         <label>Endpoint Group</label>
-        <select id="usr-gwgroup" class="form-control" style="width:auto;">
+        <select id="usr-gwgroup" class="form-select" style="width:auto;">
           {% for g in endpoint_groups %}
           <option value="{{ g.id }}">{{ g.name }}</option>
           {% endfor %}
@@ -362,7 +358,7 @@
                placeholder="e.g. carrier admin">
       </div>
       <button class="btn btn-success btn-sm" id="btn-create-user">Create</button>
-      <button class="btn btn-default btn-sm" id="btn-cancel-user">Cancel</button>
+      <button class="btn btn-outline-secondary btn-sm" id="btn-cancel-user">Cancel</button>
     </div>
     <div id="users-table" style="margin-top:16px;"></div>
   </div>
@@ -375,7 +371,7 @@
       <p>Unlabeled media IPs seen in the last 72 hours. ISP names are pre-filled — edit and save to label them.</p>
     </div>
     <div style="margin-bottom:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-      <button class="btn btn-default btn-sm" id="btn-refresh-ips">&#8635; Refresh</button>
+      <button class="btn btn-outline-secondary btn-sm" id="btn-refresh-ips">&#8635; Refresh</button>
       <button class="btn btn-success btn-sm" id="btn-save-all-ips">Save All</button>
       <span id="media-ip-status" style="font-size:.85rem; color:#7f8c8d;"></span>
     </div>
@@ -610,11 +606,11 @@ function loadDeclines() {
       const checkDisab = d.handled ? ' disabled title="Already handled"' : '';
       const handledBtn = d.handled
         ? '<span class="handled-check">&#10003; Handled</span>'
-        : `<button class="btn btn-success btn-xs btn-mark-handled" data-id="${d.id}">&#10003; Mark Handled</button>`;
+        : `<button class="btn btn-success btn-sm btn-mark-handled" data-id="${d.id}">&#10003; Mark Handled</button>`;
       const noteHtml = `<div>
           <input type="text" class="decline-note-input" data-id="${d.id}"
             placeholder="Add note…" value="${escHtml(d.notes)}">
-          <button class="btn btn-default btn-xs btn-save-note" data-id="${d.id}">Save</button>
+          <button class="btn btn-outline-secondary btn-sm btn-save-note" data-id="${d.id}">Save</button>
         </div>`;
       rows += `<tr data-id="${d.id}"${handledCls}>
         <td><input type="checkbox" class="decline-chk" data-id="${d.id}"${checkDisab}></td>
@@ -702,7 +698,7 @@ $('#btn-bulk-handled').on('click', function() {
     contentType: 'application/json',
     data: JSON.stringify({ids: ids}),
     success: function(r) {
-      btn.prop('disabled', false).text('&#10003; Mark Selected Handled');
+      btn.prop('disabled', false).text('\u2713 Mark Selected Handled');
       if (!r.success) { alert(r.error || 'Failed'); return; }
       ids.forEach(function(id) {
         const row = $('tr[data-id="' + id + '"]');
@@ -713,7 +709,7 @@ $('#btn-bulk-handled').on('click', function() {
       updateBulkBar();
       $('#decline-check-all').prop('checked', false);
     },
-    error: function() { alert('Bulk update failed.'); btn.prop('disabled', false).text('&#10003; Mark Selected Handled'); }
+    error: function() { alert('Bulk update failed.'); btn.prop('disabled', false).text('\u2713 Mark Selected Handled'); }
   });
 });
 
@@ -764,7 +760,7 @@ function loadUsers() {
               ${u.label ? '<span style="color:#555; font-size:.85rem; margin-left:6px;">— ' + escHtml(u.label) + '</span>' : ''}
               <div style="font-size:.8rem; color:#aaa; margin-top:2px;">Login: <code>/complaints/login</code></div>
             </div>
-            <button class="btn btn-default btn-xs" onclick="deleteUser(${u.id})">Delete</button>
+            <button class="btn btn-outline-secondary btn-sm" onclick="deleteUser(${u.id})">Delete</button>
           </div>`;
       });
     }
@@ -800,10 +796,10 @@ function loadUnlabeledIPs() {
       rows += `<tr data-ip="${escHtml(item.ip)}">
         <td style="padding:6px 10px; border-bottom:1px solid #f0f0f0; white-space:nowrap; font-family:monospace;">${escHtml(item.ip)}</td>
         <td style="padding:6px 10px; border-bottom:1px solid #f0f0f0;">
-          <input type="text" class="form-control input-sm media-ip-label" value="${escHtml(item.isp)}" placeholder="e.g. Bandwidth.com" style="width:100%;">
+          <input type="text" class="form-control form-control-sm media-ip-label" value="${escHtml(item.isp)}" placeholder="e.g. Bandwidth.com" style="width:100%;">
         </td>
         <td style="padding:6px 10px; border-bottom:1px solid #f0f0f0;">
-          <button class="btn btn-success btn-xs btn-save-ip">Save</button>
+          <button class="btn btn-success btn-sm btn-save-ip">Save</button>
         </td>
       </tr>`;
     });
@@ -928,7 +924,7 @@ function loadLinks() {
                 <strong>${escHtml(l.label || '(no label)')}</strong>
                 <span style="color:#7f8c8d; font-size:.85rem; margin-left:8px;">${escHtml(l.group_name)}</span>
               </div>
-              <button class="btn btn-default btn-xs" onclick="deleteLink(${l.id}, this)">Delete</button>
+              <button class="btn btn-outline-secondary btn-sm" onclick="deleteLink(${l.id}, this)">Delete</button>
             </div>
             <div class="link-url" style="margin:6px 0;">${escHtml(url)}
               <a href="${escHtml(url)}" target="_blank" style="margin-left:6px; font-size:.8rem;">&nearr;</a>

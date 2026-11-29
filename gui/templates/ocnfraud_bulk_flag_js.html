@@ -43,25 +43,25 @@
     cell.textContent = '';
     if (reason) {
       var label = document.createElement('span');
-      label.className = 'label label-info';
+      label.className = 'badge text-bg-info';
       label.title = 'Flagged: ' + reason;
       label.textContent = 'Flagged: ' + reason;
       var btn = document.createElement('button');
-      btn.type = 'button'; btn.className = 'btn btn-default btn-xs'; btn.textContent = 'Unflag';
+      btn.type = 'button'; btn.className = 'btn btn-outline-secondary btn-sm'; btn.textContent = 'Unflag';
       btn.style.marginLeft = '4px';
       btn.addEventListener('click', function () { unflag([callid]); });
       cell.appendChild(label); cell.appendChild(btn);
     } else if (isRule67) {
       var auto = document.createElement('span');
-      auto.className = 'label label-default'; auto.textContent = 'Auto-included';
+      auto.className = 'badge text-bg-secondary'; auto.textContent = 'Auto-included';
       cell.appendChild(auto);
     } else {
       var input = document.createElement('input');
-      input.className = 'form-control input-sm'; input.type = 'text';
+      input.className = 'form-control form-control-sm'; input.type = 'text';
       input.placeholder = 'Reason, e.g. Invalid phone number';
       input.style.width = '170px'; input.style.display = 'inline-block';
       var fbtn = document.createElement('button');
-      fbtn.type = 'button'; fbtn.className = 'btn btn-warning btn-xs'; fbtn.textContent = 'Flag as Evidence';
+      fbtn.type = 'button'; fbtn.className = 'btn btn-warning btn-sm'; fbtn.textContent = 'Flag as Evidence';
       fbtn.style.marginLeft = '4px';
       fbtn.addEventListener('click', function () {
         if (!input.value.trim()) { input.focus(); return; }
@@ -76,7 +76,7 @@
     } else if (reason) {
       // a Rule 67 row that just got flagged needs a checkbox so it can be bulk-unflagged
       var nb = document.createElement('input');
-      nb.type = 'checkbox'; nb.className = 'row-select'; nb.setAttribute('data-flagged', '1');
+      nb.type = 'checkbox'; nb.className = 'form-check-input row-select'; nb.setAttribute('data-flagged', '1');
       tr.querySelector('td.ocnfraud-select').appendChild(nb);
     }
   }

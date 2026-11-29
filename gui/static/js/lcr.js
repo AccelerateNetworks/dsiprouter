@@ -17,26 +17,39 @@
   function showAlert(msg, type) {
     type = type || 'success';
     var html = '<div class="alert alert-' + type + ' alert-dismissible" role="alert">'
-      + '<button type="button" class="close" data-dismiss="alert"><span>&times;</span></button>'
-      + msg + '</div>';
+      + msg
+      + '<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>'
+      + '</div>';
     $('.content-section').prepend(html);
     setTimeout(function () { $('.alert').first().fadeOut(500, function () { $(this).remove(); }); }, 5000);
   }
 
   function enabledBadge(val) {
-    return val ? '<span class="label label-success">Yes</span>'
-               : '<span class="label label-default">No</span>';
+    return val ? '<span class="badge text-bg-success">Yes</span>'
+               : '<span class="badge text-bg-secondary">No</span>';
   }
 
   function ovrTypeBadge(t) {
-    var cls = { lrn: 'badge-lrn', ocn: 'badge-ocn', number: 'badge-number' }[t] || '';
+    var cls = { lrn: 'text-bg-info badge-lrn', ocn: 'text-bg-warning badge-ocn', number: 'text-bg-danger badge-number' }[t] || 'text-bg-secondary';
     return '<span class="badge ' + cls + '">' + t.toUpperCase() + '</span>';
   }
 
   function getToggleVal(id) { return $('#' + id).prop('checked'); }
+  /* bootstrap5-toggle (ecmas build) has no jQuery plugin; it watches the input's
+     `checked` property, so setting it also updates an already-built toggle */
   function setToggleVal(id, val) {
-    var $el = $('#' + id);
-    if (val) { $el.bootstrapToggle('on'); } else { $el.bootstrapToggle('off'); }
+    var el = document.getElementById(id);
+    if (el) { el.checked = !!val; }
+  }
+
+  /* bootstrap5-toggle throws if constructed while hidden, so build (or re-render,
+     to fix sizing) the .lcr-toggle switches once their modal / tab is visible */
+  function initToggles(container) {
+    $(container).find('input.lcr-toggle').each(function () {
+      if (this.offsetParent !== null) {
+        this.bootstrapToggle(this.bsToggle ? 'rerender' : undefined);
+      }
+    });
   }
 
   function esc(s) {
@@ -94,10 +107,10 @@
         + '<td>' + c.priority + '</td>'
         + '<td>' + enabledBadge(c.enabled) + '</td>'
         + '<td>'
-        + '  <button class="btn btn-primary btn-xs btn-carrier-edit" data-id="' + c.id + '">'
-        + '    <span class="glyphicon glyphicon-pencil"></span></button> '
-        + '  <button class="btn btn-danger btn-xs btn-carrier-delete" data-id="' + c.id + '">'
-        + '    <span class="glyphicon glyphicon-trash"></span></button>'
+        + '  <button class="btn btn-primary btn-sm btn-carrier-edit" data-id="' + c.id + '">'
+        + '    <i class="ti ti-pencil"></i></button> '
+        + '  <button class="btn btn-danger btn-sm btn-carrier-delete" data-id="' + c.id + '">'
+        + '    <i class="ti ti-trash"></i></button>'
         + '</td></tr>'
       );
     });
@@ -233,10 +246,10 @@
         {
           targets: 6,
           render: function (d, type, row) {
-            return '<button class="btn btn-primary btn-xs btn-rd-edit" data-id="' + row.id + '">'
-              + '<span class="glyphicon glyphicon-pencil"></span></button> '
-              + '<button class="btn btn-danger btn-xs btn-rd-delete" data-id="' + row.id + '">'
-              + '<span class="glyphicon glyphicon-trash"></span></button>';
+            return '<button class="btn btn-primary btn-sm btn-rd-edit" data-id="' + row.id + '">'
+              + '<i class="ti ti-pencil"></i></button> '
+              + '<button class="btn btn-danger btn-sm btn-rd-delete" data-id="' + row.id + '">'
+              + '<i class="ti ti-trash"></i></button>';
           }
         }
       ],
@@ -244,7 +257,7 @@
       pageLength: 25,
       lengthMenu: [10, 25, 50, 100, 250],
       language: {
-        processing: '<i class="fa fa-spinner fa-spin"></i> Loading…',
+        processing: '<span class="spinner-border spinner-border-sm"></span> Loading…',
         emptyTable: 'No rate deck entries. Import a file or add entries manually.'
       }
     });
@@ -356,7 +369,7 @@
       $('#ri-replace').prop('checked', false);
       $('#ri-file').val('');
       _importFile = null;
-      $drop.find('i').attr('class', 'fa fa-3x fa-cloud-upload');
+      $drop.find('i').attr('class', 'ti ti-upload fs-1');
       $drop.find('.import-filename').remove();
       $('#btn-ri-upload').prop('disabled', true).text('Upload');
       $('#ri-results').hide().text('');
@@ -382,7 +395,7 @@
   var _importFile = null;
   function selectImportFile(f) {
     _importFile = f;
-    $drop.find('i').attr('class', 'fa fa-3x fa-file-text-o');
+    $drop.find('i').attr('class', 'ti ti-file-text fs-1');
     $drop.find('.import-filename').remove();
     $drop.append('<div class="import-filename"><strong>' + esc(f.name) + '</strong></div>');
     $('#btn-ri-upload').prop('disabled', false);
@@ -423,7 +436,7 @@
       .then(function (r) { return r.json(); })
       .then(function (job) {
         if (job.status === 'running') {
-          $res.html('<i class="fa fa-spinner fa-spin"></i> ' + esc(job.message || 'Processing…'));
+          $res.html('<span class="spinner-border spinner-border-sm"></span> ' + esc(job.message || 'Processing…'));
           setTimeout(function () { _pollImportJob(jobId, $btn, $res); }, 1500);
           return;
         }
@@ -477,14 +490,14 @@
         + '<td>' + esc(o.description) + '</td>'
         + '<td>' + enabledBadge(o.enabled) + '</td>'
         + '<td>' + (o.stop_on_failure
-            ? '<span class="label label-warning">Stop</span>'
-              + (o.reply_code ? ' <span class="label label-default">' + o.reply_code + '</span>' : '')
+            ? '<span class="badge text-bg-warning">Stop</span>'
+              + (o.reply_code ? ' <span class="badge text-bg-secondary">' + o.reply_code + '</span>' : '')
             : '<span class="text-muted">—</span>') + '</td>'
         + '<td>'
-        + '  <button class="btn btn-primary btn-xs btn-ovr-edit" data-id="' + o.id + '">'
-        + '    <span class="glyphicon glyphicon-pencil"></span></button> '
-        + '  <button class="btn btn-danger btn-xs btn-ovr-delete" data-id="' + o.id + '">'
-        + '    <span class="glyphicon glyphicon-trash"></span></button>'
+        + '  <button class="btn btn-primary btn-sm btn-ovr-edit" data-id="' + o.id + '">'
+        + '    <i class="ti ti-pencil"></i></button> '
+        + '  <button class="btn btn-danger btn-sm btn-ovr-delete" data-id="' + o.id + '">'
+        + '    <i class="ti ti-trash"></i></button>'
         + '</td></tr>'
       );
     });
@@ -629,11 +642,11 @@
         + '<td><code>' + e.ocn + '</code></td>'
         + '<td>' + (e.description || '<span class="text-muted">—</span>') + '</td>'
         + '<td>' + (e.enabled
-            ? '<span class="label label-success">Yes</span>'
-            : '<span class="label label-default">No</span>') + '</td>'
-        + '<td class="text-right">'
-          + '<button class="btn btn-xs btn-default btn-excl-edit" data-id="' + e.id + '"><span class="glyphicon glyphicon-pencil"></span></button> '
-          + '<button class="btn btn-xs btn-danger btn-excl-delete" data-id="' + e.id + '"><span class="glyphicon glyphicon-trash"></span></button>'
+            ? '<span class="badge text-bg-success">Yes</span>'
+            : '<span class="badge text-bg-secondary">No</span>') + '</td>'
+        + '<td class="text-end">'
+          + '<button class="btn btn-sm btn-outline-secondary btn-excl-edit" data-id="' + e.id + '"><i class="ti ti-pencil"></i></button> '
+          + '<button class="btn btn-sm btn-danger btn-excl-delete" data-id="' + e.id + '"><i class="ti ti-trash"></i></button>'
         + '</td>'
         + '</tr>';
     });
@@ -732,11 +745,11 @@
 
   var SSR_STATUS_CLASS = {
     degraded: 'danger', whitelisted: 'success', inconsistent: 'warning',
-    never: 'default', learning: 'info', na: 'default'
+    never: 'secondary', learning: 'info', na: 'secondary'
   };
 
   function ssrStatusBadge(status, since, extraTitle) {
-    return '<span class="label label-' + (SSR_STATUS_CLASS[status] || 'default') + '"'
+    return '<span class="badge text-bg-' + (SSR_STATUS_CLASS[status] || 'secondary') + '"'
       + ' title="' + esc((since ? 'since ' + since : '') + (extraTitle ? ' ' + extraTitle : '')) + '">'
       + esc(status === 'na' ? 'n/a' : status) + '</span>';
   }
@@ -787,13 +800,13 @@
       var destStatus = r.dest_status === 'na'
         ? '<span class="text-muted" title="destination company maps to no known carrier family">n/a</span>'
         : ssrStatusBadge(r.dest_status, r.dest_status_since, r.dest_family)
-          + (r.dest_watch ? ' <span class="label label-primary" title="calls not verified by the destination get flagged">watched</span>' : '');
+          + (r.dest_watch ? ' <span class="badge text-bg-primary" title="calls not verified by the destination get flagged">watched</span>' : '');
 
       var flagged = [];
       if (r.last_anomaly_at) flagged.push('no lookup: ' + esc(r.last_anomaly_at));
       if (r.last_dest_missing_at) flagged.push('dest: ' + esc(r.last_dest_missing_at));
 
-      var ovr = '<select class="form-control input-sm ssr-override" style="width:auto;"'
+      var ovr = '<select class="form-select form-select-sm ssr-override" style="width:auto;"'
         + ' data-carrier="' + r.carrier_id + '" data-ocn="' + esc(r.ocn) + '">'
         + '<option value=""' + (!r.override ? ' selected' : '') + '>Auto</option>'
         + '<option value="whitelist"' + (r.override === 'whitelist' ? ' selected' : '') + '>Always whitelist</option>'
@@ -805,11 +818,11 @@
         + '<td><code>' + esc(r.ocn) + '</code></td>'
         + '<td>' + (esc(r.company) || '<span class="text-muted">—</span>') + '</td>'
         + '<td>' + ssrStatusBadge(r.status, r.status_since) + '</td>'
-        + '<td class="text-right">' + ssrPct(r.hits, r.branches) + '</td>'
-        + '<td class="text-right">' + ssrPct(r.recent_hits, r.recent_branches) + '</td>'
+        + '<td class="text-end">' + ssrPct(r.hits, r.branches) + '</td>'
+        + '<td class="text-end">' + ssrPct(r.recent_hits, r.recent_branches) + '</td>'
         + '<td>' + destStatus + '</td>'
-        + '<td class="text-right">' + ssrPct(r.dest_hits, r.dest_branches) + '</td>'
-        + '<td class="text-right">' + ssrPct(r.dest_recent_hits, r.dest_recent_branches) + '</td>'
+        + '<td class="text-end">' + ssrPct(r.dest_hits, r.dest_branches) + '</td>'
+        + '<td class="text-end">' + ssrPct(r.dest_recent_hits, r.dest_recent_branches) + '</td>'
         + '<td style="font-size:11px;">' + (flagged.join('<br>') || '<span class="text-muted">—</span>') + '</td>'
         + '<td style="font-size:11px;">' + (fetchers || '<span class="text-muted">—</span>') + '</td>'
         + '<td>' + ovr + '</td>'
@@ -864,15 +877,15 @@
       tbody += '<tr>'
         + '<td>' + r.id + '</td>'
         + '<td>' + r.carrier_name + '</td>'
-        + '<td><span class="label label-default">' + typeLabel + '</span></td>'
+        + '<td><span class="badge text-bg-secondary">' + typeLabel + '</span></td>'
         + '<td><code>' + r.ocn + '</code></td>'
         + '<td>' + r.rate.toFixed(6) + '</td>'
         + '<td>' + (r.enabled
-            ? '<span class="label label-success">Yes</span>'
-            : '<span class="label label-default">No</span>') + '</td>'
-        + '<td class="text-right">'
-          + '<button class="btn btn-xs btn-default btn-ocnr-edit" data-id="' + r.id + '"><span class="glyphicon glyphicon-pencil"></span></button> '
-          + '<button class="btn btn-xs btn-danger btn-ocnr-delete" data-id="' + r.id + '"><span class="glyphicon glyphicon-trash"></span></button>'
+            ? '<span class="badge text-bg-success">Yes</span>'
+            : '<span class="badge text-bg-secondary">No</span>') + '</td>'
+        + '<td class="text-end">'
+          + '<button class="btn btn-sm btn-outline-secondary btn-ocnr-edit" data-id="' + r.id + '"><i class="ti ti-pencil"></i></button> '
+          + '<button class="btn btn-sm btn-danger btn-ocnr-delete" data-id="' + r.id + '"><i class="ti ti-trash"></i></button>'
         + '</td>'
         + '</tr>';
     });
@@ -1007,18 +1020,18 @@
   }
 
   var REASON_LABELS = {
-    slow_183:          '<span class="label label-warning">slow_183</span>',
-    multiple_183:      '<span class="label label-info">multiple_183</span>',
-    slow_answer:       '<span class="label label-warning">slow_answer</span>',
-    high_pdd:          '<span class="label label-warning">high_pdd</span>',
-    short_call:        '<span class="label label-info">short_call</span>',
-    early_disconnect:  '<span class="label label-danger">early_disconnect</span>',
-    no_early_media:    '<span class="label label-info">no_early_media</span>',
-    excessive_reinvite:'<span class="label label-warning">excessive_reinvite</span>',
-    asr_degradation:   '<span class="label label-danger">asr_degradation</span>',
-    pdd_regression:    '<span class="label label-warning">pdd_regression</span>',
-    combined:          '<span class="label label-danger">combined</span>',
-    manual:            '<span class="label label-default">manual</span>'
+    slow_183:          '<span class="badge text-bg-warning">slow_183</span>',
+    multiple_183:      '<span class="badge text-bg-info">multiple_183</span>',
+    slow_answer:       '<span class="badge text-bg-warning">slow_answer</span>',
+    high_pdd:          '<span class="badge text-bg-warning">high_pdd</span>',
+    short_call:        '<span class="badge text-bg-info">short_call</span>',
+    early_disconnect:  '<span class="badge text-bg-danger">early_disconnect</span>',
+    no_early_media:    '<span class="badge text-bg-info">no_early_media</span>',
+    excessive_reinvite:'<span class="badge text-bg-warning">excessive_reinvite</span>',
+    asr_degradation:   '<span class="badge text-bg-danger">asr_degradation</span>',
+    pdd_regression:    '<span class="badge text-bg-warning">pdd_regression</span>',
+    combined:          '<span class="badge text-bg-danger">combined</span>',
+    manual:            '<span class="badge text-bg-secondary">manual</span>'
   };
 
   function buildQualityCarrierOptions(selector, selectedId) {
@@ -1064,7 +1077,7 @@
           + '<td>' + esc(a.phone_number || a.lrn) + '</td>'
           + '<td class="text-muted" style="font-size:0.9em;">' + esc(a.lrn) + '</td>'
           + '<td>' + esc(a.carrier_name) + '</td>'
-          + '<td><span class="label label-default">' + esc(a.reason_code) + '</span></td>'
+          + '<td><span class="badge text-bg-secondary">' + esc(a.reason_code) + '</span></td>'
           + '<td>' + a.flag_count + '</td>'
           + '<td>' + esc(a.updated_at) + '</td>'
           + '<td class="text-muted" style="font-size:0.9em;">' + esc(a.archived_at) + '</td>'
@@ -1095,7 +1108,7 @@
 
     var tbody = '';
     visible.forEach(function (q) {
-      var reasonLabel = REASON_LABELS[q.reason_code] || '<span class="label label-default">' + esc(q.reason_code) + '</span>';
+      var reasonLabel = REASON_LABELS[q.reason_code] || '<span class="badge text-bg-secondary">' + esc(q.reason_code) + '</span>';
       var rawLrn   = q.lrn          || '';
       var rawPhone = q.phone_number  || '';
       var rawUuid  = q.call_id       || '';
@@ -1103,7 +1116,7 @@
       // Carrier link → carrier stats filtered to this carrier (opens in new tab)
       var carrierLink = q.gwgroupid
         ? '<a href="/carrier-stats?carrier=' + encodeURIComponent(q.carrier_name) + '" target="_blank" title="View carrier record">'
-            + esc(q.carrier_name) + ' <span class="glyphicon glyphicon-share-alt" style="font-size:0.8em;"></span></a>'
+            + esc(q.carrier_name) + ' <i class="ti ti-share" style="font-size:0.8em;"></i></a>'
         : esc(q.carrier_name);
       // Media IP — show labeled IP(s) with a link to the Carrier Records page for this group
       var mediaCell = '<span class="text-muted">—</span>';
@@ -1118,7 +1131,7 @@
           : '/enhanced-cdrs';
         mediaCell = parts.join('<br>')
           + ' <a href="' + recordsUrl + '" target="_blank" title="Open Carrier Records">'
-          + '<span class="glyphicon glyphicon-list-alt" style="font-size:0.85em;"></span></a>';
+          + '<i class="ti ti-list-details" style="font-size:0.85em;"></i></a>';
       }
       tbody += '<tr>'
         + '<td><input type="checkbox" class="chk-quality-row" data-id="' + q.id + '"></td>'
@@ -1129,8 +1142,8 @@
             + (rawUuid
                 ? '<code style="font-size:0.85em;">' + esc(rawUuid.substring(0, 8)) + '&hellip;</code>'
                   + ' <button class="btn-copy-uuid" data-uuid="' + esc(rawUuid) + '" title="' + esc(rawUuid) + '"'
-                  + ' style="background:none;border:none;padding:0 2px;cursor:pointer;color:#aaa;font-size:0.85em;">'
-                  + '<span class="glyphicon glyphicon-copy"></span></button>'
+                  + ' style="background:none;border:none;padding:0 2px;cursor:pointer;color:var(--bs-secondary-color);font-size:0.85em;">'
+                  + '<i class="ti ti-copy"></i></button>'
                 : '<span class="text-muted">—</span>')
             + '</td>'
         + '<td>' + carrierLink + '</td>'
@@ -1138,14 +1151,14 @@
         + '<td style="min-width:260px;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(q.description || '') + '">'
             + (esc(q.description) || '<span class="text-muted">—</span>') + '</td>'
         + '<td>' + mediaCell + '</td>'
-        + '<td><span class="badge">' + q.flag_count + '</span></td>'
+        + '<td><span class="badge text-bg-secondary">' + q.flag_count + '</span></td>'
         + '<td><small>' + (q.updated_at || '—') + '</small></td>'
         + '<td>' + (q.enabled
-            ? '<span class="label label-success">Yes</span>'
-            : '<span class="label label-default">No</span>') + '</td>'
-        + '<td class="text-right">'
-          + '<button class="btn btn-xs btn-default btn-quality-edit" data-id="' + q.id + '"><span class="glyphicon glyphicon-pencil"></span></button> '
-          + '<button class="btn btn-xs btn-danger btn-quality-delete" data-id="' + q.id + '"><span class="glyphicon glyphicon-trash"></span></button>'
+            ? '<span class="badge text-bg-success">Yes</span>'
+            : '<span class="badge text-bg-secondary">No</span>') + '</td>'
+        + '<td class="text-end">'
+          + '<button class="btn btn-sm btn-outline-secondary btn-quality-edit" data-id="' + q.id + '"><i class="ti ti-pencil"></i></button> '
+          + '<button class="btn btn-sm btn-danger btn-quality-delete" data-id="' + q.id + '"><i class="ti ti-trash"></i></button>'
         + '</td>'
         + '</tr>';
     });
@@ -1161,10 +1174,10 @@
     var uuid = $(this).data('uuid');
     var $btn = $(this);
     navigator.clipboard.writeText(uuid).then(function () {
-      var $icon = $btn.find('.glyphicon');
-      $icon.removeClass('glyphicon-copy').addClass('glyphicon-ok');
+      var $icon = $btn.find('.ti');
+      $icon.removeClass('ti-copy').addClass('ti-check');
       setTimeout(function () {
-        $icon.removeClass('glyphicon-ok').addClass('glyphicon-copy');
+        $icon.removeClass('ti-check').addClass('ti-copy');
       }, 1500);
     });
   });
@@ -1230,7 +1243,7 @@
     var $btn = $(this).prop('disabled', true).text('Analyzing…');
     jsonFetch('/lcr/quality/analyze', { method: 'POST' })
       .then(function (r) {
-        $btn.prop('disabled', false).html('<span class="glyphicon glyphicon-stats"></span> Analyze Now');
+        $btn.prop('disabled', false).html('<i class="ti ti-chart-bar"></i> Analyze Now');
         if (!r.success) { showAlert('Analysis error: ' + r.error, 'danger'); return; }
         var msg = 'Analysis complete. ';
         if (r.total === 0) {
@@ -1244,7 +1257,7 @@
         loadQualityFlags();
       })
       .catch(function () {
-        $btn.prop('disabled', false).html('<span class="glyphicon glyphicon-stats"></span> Analyze Now');
+        $btn.prop('disabled', false).html('<i class="ti ti-chart-bar"></i> Analyze Now');
         showAlert('Analysis request failed', 'danger');
       });
   });
@@ -1387,13 +1400,13 @@
     var $btn = $(this);
     var $res = $('#sync-result');
 
-    $btn.prop('disabled', true).html('<i class="fa fa-spin fa-refresh"></i> Syncing…');
+    $btn.prop('disabled', true).html('<span class="spinner-border spinner-border-sm"></span> Syncing…');
     $res.hide().removeClass('alert-success alert-danger alert-warning');
 
     fetch('/lcr/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' } })
       .then(function (r) { return r.json(); })
       .then(function (resp) {
-        $btn.prop('disabled', false).html('<i class="fa fa-refresh"></i> Sync to Kamailio');
+        $btn.prop('disabled', false).html('<i class="ti ti-refresh"></i> Sync to Kamailio');
         if (!resp.success) {
           $res.addClass('alert-danger')
               .html('<strong>Sync failed:</strong> ' + esc(resp.error))
@@ -1401,10 +1414,10 @@
           return;
         }
         var reloadLine = resp.htable_reloaded
-          ? '<span class="text-success"><i class="fa fa-check"></i> Htable reloaded in Kamailio.</span>'
-          : '<span class="text-warning"><i class="fa fa-exclamation-triangle"></i> '
+          ? '<span class="text-success"><i class="ti ti-check"></i> Htable reloaded in Kamailio.</span>'
+          : '<span class="text-warning"><i class="ti ti-alert-triangle"></i> '
             + esc(resp.reload_message) + ' — click <strong>Reload</strong> in the top bar.</span>';
-        var html = '<strong><i class="fa fa-check-circle"></i> Sync complete.</strong><br>'
+        var html = '<strong><i class="ti ti-circle-check"></i> Sync complete.</strong><br>'
           + resp.synced_prefixes + ' NPA prefixes written to <code>dsip_lcr</code> &nbsp;|&nbsp; '
           + resp.dr_rules_created + ' LCR route(s) created &nbsp;|&nbsp; '
           + 'Carriers: ' + resp.carriers_used.map(function(n){ return '<em>'+esc(n)+'</em>'; }).join(', ')
@@ -1414,7 +1427,7 @@
             .show();
       })
       .catch(function (e) {
-        $btn.prop('disabled', false).html('<i class="fa fa-refresh"></i> Sync to Kamailio');
+        $btn.prop('disabled', false).html('<i class="ti ti-refresh"></i> Sync to Kamailio');
         $res.addClass('alert-danger')
             .html('<strong>Request failed:</strong> ' + e)
             .show();
@@ -1430,7 +1443,7 @@
     var ani = $('#cost-ani').val().trim();
     if (!num) { showAlert('Enter a destination number', 'warning'); return; }
 
-    var $btn  = $('#btn-cost-lookup').prop('disabled', true).html('<span class="glyphicon glyphicon-refresh"></span> Looking up…');
+    var $btn  = $('#btn-cost-lookup').prop('disabled', true).html('<span class="spinner-border spinner-border-sm"></span> Looking up…');
     var $res  = $('#cost-result').hide();
     var $sum  = $('#cost-summary').empty();
     var $tbody = $('#tbl-cost-carriers tbody').empty();
@@ -1440,7 +1453,7 @@
 
     jsonFetch(url)
       .then(function (resp) {
-        $btn.prop('disabled', false).html('<span class="glyphicon glyphicon-search"></span> Lookup Cost');
+        $btn.prop('disabled', false).html('<i class="ti ti-search"></i> Lookup Cost');
 
         if (!resp.success) {
           showAlert('Lookup failed: ' + esc(resp.error), 'danger');
@@ -1454,14 +1467,14 @@
         summaryHtml += '<strong>Dialed:</strong> <code>' + esc(d.dialed) + '</code>';
         if (d.lrn && d.lrn !== d.dialed) {
           summaryHtml += ' &nbsp;&rarr;&nbsp; <strong>LRN:</strong> <code>' + esc(d.lrn) + '</code>'
-            + ' <span class="label label-info">LNP</span>';
+            + ' <span class="badge text-bg-info">LNP</span>';
           if (d.lrn !== d.route_number) {
             summaryHtml += ' (routing on <code>' + esc(d.route_number) + '</code>)';
           }
         }
         if (d.ani) {
-          var rateType = d.intrastate === true ? '<span class="label label-success">Intrastate</span>'
-                       : d.intrastate === false ? '<span class="label label-default">Interstate</span>'
+          var rateType = d.intrastate === true ? '<span class="badge text-bg-success">Intrastate</span>'
+                       : d.intrastate === false ? '<span class="badge text-bg-secondary">Interstate</span>'
                        : '';
           summaryHtml += ' &nbsp;&bull;&nbsp; <strong>ANI:</strong> <code>' + esc(d.ani) + '</code> ' + rateType;
         }
@@ -1477,7 +1490,7 @@
 
         // Override notice
         if (d.override) {
-          summaryHtml += '<span class="label label-warning">Override</span> '
+          summaryHtml += '<span class="badge text-bg-warning">Override</span> '
             + esc(d.override.override_type.toUpperCase()) + ' match: routing forced to '
             + '<strong>' + esc(d.override.carrier) + '</strong><br>';
         }
@@ -1491,7 +1504,7 @@
               + ' <small class="text-muted">(prefix <code>' + esc(d.winner.dest_code) + '</code>)</small></span>';
           } else {
             summaryHtml += '<span class="winner-badge"><strong>Winner:</strong> '
-              + esc(d.winner.carrier) + ' <span class="label label-warning">override – rate N/A</span></span>';
+              + esc(d.winner.carrier) + ' <span class="badge text-bg-warning">override – rate N/A</span></span>';
           }
         } else {
           summaryHtml += '<span class="cost-no-route"><strong>No route found</strong> — no carrier has a matching prefix.</span>';
@@ -1506,17 +1519,17 @@
             var intraTd = c.intra_rate != null ? '$' + parseFloat(c.intra_rate).toFixed(6) : '<span class="text-muted">—</span>';
             var appTd;
             if (d.intrastate === true) {
-              appTd = '<strong class="text-success">$' + parseFloat(c.intra_rate != null ? c.intra_rate : c.inter_rate).toFixed(6) + '</strong> <span class="label label-success">intra</span>';
+              appTd = '<strong class="text-success">$' + parseFloat(c.intra_rate != null ? c.intra_rate : c.inter_rate).toFixed(6) + '</strong> <span class="badge text-bg-success">intra</span>';
             } else if (d.intrastate === false) {
-              appTd = '<strong class="text-success">$' + parseFloat(c.inter_rate).toFixed(6) + '</strong> <span class="label label-default">inter</span>';
+              appTd = '<strong class="text-success">$' + parseFloat(c.inter_rate).toFixed(6) + '</strong> <span class="badge text-bg-secondary">inter</span>';
             } else {
               appTd = '<span class="text-muted">provide ANI</span>';
             }
             var statusBadges = '';
-            if (c.excluded) statusBadges += ' <span class="label label-danger" title="Carrier excluded for this OCN">Excluded</span>';
-            if (c.quality_flagged) statusBadges += ' <span class="label label-warning" title="Active quality flag for this LRN">Quality Flag</span>';
-            var rowClass = c.excluded || c.quality_flagged ? ' class="danger"'
-                         : i === 0 ? ' class="success"' : '';
+            if (c.excluded) statusBadges += ' <span class="badge text-bg-danger" title="Carrier excluded for this OCN">Excluded</span>';
+            if (c.quality_flagged) statusBadges += ' <span class="badge text-bg-warning" title="Active quality flag for this LRN">Quality Flag</span>';
+            var rowClass = c.excluded || c.quality_flagged ? ' class="table-danger"'
+                         : i === 0 ? ' class="table-success"' : '';
             $tbody.append(
               '<tr' + rowClass + '>'
               + '<td>' + (i + 1) + '</td>'
@@ -1535,7 +1548,7 @@
         $res.show();
       })
       .catch(function (e) {
-        $btn.prop('disabled', false).html('<span class="glyphicon glyphicon-search"></span> Lookup Cost');
+        $btn.prop('disabled', false).html('<i class="ti ti-search"></i> Lookup Cost');
         showAlert('Request failed: ' + e, 'danger');
       });
   }
@@ -1548,28 +1561,22 @@
 
   /* ── init ───────────────────────────────────────────────────────────────── */
   $(document).ready(function () {
-    // Patch the bootstrap-toggle widget instances for the stop-on-failure checkboxes so
-    // the reply-code dropdown shows/hides whenever the toggle changes state.  We patch
-    // the widget's own on()/off() methods rather than relying on event propagation because
-    // Bootstrap 3 modal event handling can swallow or reorder click/change events.
-    // $(document).ready fires after bootstrap-toggle's own $(function(){...}) init, so the
-    // widget instances exist and can be retrieved via .data('bs.toggle').
+    // Show/hide the reply-code dropdown whenever the user flips a stop-on-failure toggle.
+    // bootstrap5-toggle dispatches a bubbling native 'change' event on user interaction
+    // (but not when setToggleVal() sets `checked` programmatically; the modal-open
+    // handlers set the reply group's visibility themselves).
     function wireStopReplyToggle(stopId, groupId, replyId) {
-      var widget = $('#' + stopId).data('bs.toggle');
-      if (!widget) return;
-      var _on  = widget.on.bind(widget);
-      var _off = widget.off.bind(widget);
-      widget.on = function (silent) {
-        _on(silent);
-        if (!silent) { $('#' + groupId).show(); }
-      };
-      widget.off = function (silent) {
-        _off(silent);
-        if (!silent) { $('#' + groupId).hide(); $('#' + replyId).val(''); }
-      };
+      $('#' + stopId).on('change', function () {
+        if (this.checked) { $('#' + groupId).show(); }
+        else { $('#' + groupId).hide(); $('#' + replyId).val(''); }
+      });
     }
     wireStopReplyToggle('oa-stop', 'oa-reply-group', 'oa-reply');
     wireStopReplyToggle('oe-stop', 'oe-reply-group', 'oe-reply');
+
+    // Build the .lcr-toggle switches once their modal / tab pane is visible.
+    $('.modal').on('shown.bs.modal', function () { initToggles(this); });
+    $('a[href="#tab-settings"]').on('shown.bs.tab', function () { initToggles('#tab-settings'); });
 
     // Initialize the server-side rate deck DataTable immediately (it self-loads).
     initRatedeckDT();
