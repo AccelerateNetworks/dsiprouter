@@ -304,9 +304,6 @@ class KamailioRoutes(unittest.TestCase):
                 self.assertEqual(self.header(r, 'Reason'), reason)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class AntifloodExemption(unittest.TestCase):
     """Sources in the address table (carriers, PBXes) are not pike-counted."""
@@ -331,3 +328,7 @@ class AntifloodExemption(unittest.TestCase):
         # an expiry of 0 would make the ban permanent
         self.assertIn('if ($var(ipban_period) < 1) {', route)
         self.assertLess(route.index('< 1'), route.index('$shtex(ipban=>$si)'))
+
+
+if __name__ == '__main__':
+    unittest.main()
