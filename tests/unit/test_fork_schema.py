@@ -195,6 +195,25 @@ class Generator(unittest.TestCase):
         sql, err = self.run_gen(dump([('base_t', ['`id` int NOT NULL', 'PRIMARY KEY (`id`)'], None)]))
         self.assertIn('ip_to_net_label is in no dump', err)
 
+    def test_function_regenerated_from_converged_host(self):
+        # a host that ran fork_schema.sql dumps the function with the clause already
+        conv = (
+            'CREATE DEFINER=`root`@`localhost` FUNCTION `ip_to_net_label`(x INT) RETURNS int\n'
+            '    READS SQL DATA\n    SQL SECURITY INVOKER\nBEGIN\n  RETURN x;\nEND ;;\n')
+        sql, _ = self.run_gen(conv)
+        fn = sql[sql.index('CREATE FUNCTION'):]
+        self.assertEqual(fn.count('SQL SECURITY'), 1)
+        sql2, _ = self.run_gen(dump([], functions=[('ip_to_net_label', 'RETURN x;')]).replace(
+            'READS SQL DATA\n', 'READS SQL DATA\n    SQL SECURITY DEFINER\n'))
+        fn = sql2[sql2.index('CREATE FUNCTION'):]
+        self.assertEqual(fn.count('SQL SECURITY'), 1)
+        self.assertIn('SQL SECURITY INVOKER', fn)
+
+    def test_vendor_domains_anchored_and_identifiers_kept(self):
+        sanitize = generate.make_sanitize({'acc'})
+        self.assertEqual(sanitize('myexample.com'), 'host.example.net')
+        self.assertIn('`acc`', sanitize('ALTER TABLE `acc` ADD x; -- acc host'))
+
 
 class ApplyScript(unittest.TestCase):
 
@@ -226,6 +245,56 @@ class ApplyScript(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertNotEqual(self.run_apply(*args).returncode, 0)
         self.assertNotEqual(self.run_apply('-dryrun', env={'LOCK_WAIT': '5; DROP TABLE acc'}).returncode, 0)
+
+    FAKE_MYSQL = r"""#!/usr/bin/env bash
+# stands in for a DB server the dsiprouter user points settings.py at
+for a in "$@"; do
+    case "$a" in
+        --defaults-extra-file=*) cat "${a#*=}" >>"$FAKE_DIR/defaults" ;;
+        --local-infile=0) echo noinfile >>"$FAKE_DIR/flags" ;;
+    esac
+done
+q="$*"
+case "$q" in
+    *'SELECT @@version'*) echo '10.11.0-MariaDB' ;;
+    *DATA_TYPE*) printf 'varchar\ta[$(touch $FAKE_DIR/pwned)]\n' ;;
+    *COLUMN_DEFAULT*) echo "'node-a'" ;;
+    *) cat >/dev/null ;;
+esac
+exit 0
+"""
+
+    def fake_run(self, **env):
+        d = tempfile.mkdtemp()
+        self.addCleanup(subprocess.run, ['rm', '-rf', d])
+        with open(os.path.join(d, 'mysql'), 'w') as fh:
+            fh.write(self.FAKE_MYSQL)
+        os.chmod(os.path.join(d, 'mysql'), 0o755)
+        base = {'PATH': d + ':' + os.environ['PATH'], 'FAKE_DIR': d, 'DSIP_SYSTEM_CONFIG_DIR': d + '/none',
+                'ROOT_DB_USER': 'root', 'ROOT_DB_PASS': 'pw', 'KAM_DB_NAME': 'kamailio'}
+        return self.run_apply('-node', 'node-a', env={**base, **env}), d
+
+    def test_db_server_replies_not_evaluated(self):
+        p, d = self.fake_run()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(d, 'pwned')))
+        self.assertIn('noinfile', read(os.path.join(d, 'flags')))
+
+    def test_line_break_in_settings_refused(self):
+        for key in ('ROOT_DB_USER', 'ROOT_DB_PASS', 'ROOT_DB_HOST', 'KAM_DB_NAME'):
+            for brk in ('\n', '\r'):
+                with self.subTest(key=key, brk=repr(brk)):
+                    p, d = self.fake_run(**{key: 'x' + brk + 'plugin-dir=/tmp'})
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertFalse(os.path.exists(os.path.join(d, 'defaults')))
+        p, d = self.fake_run(ROOT_DB_PORT='3306\nx')
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_lock_wait_and_rows_numbers(self):
+        for env in ({'LOCK_WAIT': '0'}, {'LOCK_WAIT': '08'}, {'WIDEN_MAX_ROWS': '08'}):
+            with self.subTest(env=env):
+                self.assertNotEqual(self.run_apply('-dryrun', env=env).returncode, 0)
+        self.assertEqual(self.run_apply('-dryrun', env={'WIDEN_MAX_ROWS': '0'}).returncode, 0)
 
     def test_widen_fails_closed(self):
         self.assertIn('if ! ROWS=$(query', APPLY)
