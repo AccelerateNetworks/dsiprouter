@@ -506,6 +506,23 @@ class MediaAndRouting(unittest.TestCase):
         self.assertEqual(calls, 10)
         self.assertEqual(route.count('if ($var(has_sdp)) {\n\t\t\t\tsdp_transport('), calls)
 
+    def test_answer_only_after_an_offer(self):
+        # a late-offer INVITE gets no offer from the branch; the reply SDP is
+        # then relayed untouched instead of rtpengine_answer() failing (503)
+        marker, check = '$dlg_var(rtpe_offered) = "1";', 'if ($dlg_var(rtpe_offered) != "1") {'
+        for role, text in (('LCR', LCR), ('SBC', SBC)):
+            with self.subTest(role=role):
+                offer = extract_route(text, 'RTPENGINEOFFER')
+                self.assertLess(offer.index('if (!rtpengine_offer('), offer.index(marker))
+                answer = extract_route(text, 'RTPENGINEANSWER')
+                self.assertLess(answer.index(RTPE_GATE), answer.index(check))
+                self.assertLess(answer.index(check), answer.index('if (!rtpengine_answer('))
+
+    def test_sbc_media_transport_never_null(self):
+        route = extract_route(SBC, 'SET_DST_MEDIA')
+        self.assertLess(route.index('if ($avp(src_media_tp) == $null) {'),
+                        route.index('$dlg_var(src_media_tp) = $avp(src_media_tp);'))
+
     def test_late_cancel_does_not_delete_media(self):
         # only a CANCEL with no INVITE transaction reaches the end of
         # HANDLE_CANCEL (RELAY exits): an answered call's media must stay
