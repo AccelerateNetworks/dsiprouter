@@ -44,7 +44,7 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from db import connection
+from .db import connection
 
 # Matches a JWT-shaped substring (three dot-separated base64url segments).
 # Used instead of a plain raw.split('.') because a small number of rows

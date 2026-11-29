@@ -1,10 +1,9 @@
-import os
 import sys
-# this package's own dir isn't on sys.path just because "modules.ocnfraud" was
-# imported (only the gui root is, per the sys.path.insert(0, '/etc/dsiprouter/gui')
-# convention used throughout this codebase) -- add it here, once, so every
-# submodule's bare sibling imports (from db import connection, etc.) resolve
-# regardless of whether they're run standalone or imported as modules.ocnfraud.x
-_pkg_dir = os.path.dirname(__file__)
-if _pkg_dir not in sys.path:
-    sys.path.insert(0, _pkg_dir)
+# Submodules import their siblings package-relative (from .db import ...).
+# Do not put this package's own dir on sys.path: ocnfraud and ai_screening
+# both have db.py and htable_reload.py, and bare imports of those resolved to
+# whichever package was imported first. Only the gui settings dir goes first,
+# the same convention as dsiprouter.py, so standalone runs find settings:
+#   cd /opt/dsiprouter/gui && /opt/dsiprouter/venv/bin/python -m modules.ocnfraud.<name>
+if sys.path[0] != '/etc/dsiprouter/gui':
+    sys.path.insert(0, '/etc/dsiprouter/gui')

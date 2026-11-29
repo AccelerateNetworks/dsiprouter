@@ -26,7 +26,7 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-from db import connection
+from .db import connection
 
 WINDOW_HOURS = 24 * 30
 LIST_LIMIT = 200

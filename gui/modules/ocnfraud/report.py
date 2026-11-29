@@ -28,11 +28,11 @@ import argparse
 import os
 from datetime import datetime
 
-from db import connection
-from detect import RULE67_TN
-from tn_mismatch import _normalize_tn_sql, format_tn10
-from email_template import render_email, render_mismatch_email, CC_ADDRESS
-from registry import EXEMPT_OCNS
+from .db import connection
+from .detect import RULE67_TN
+from .tn_mismatch import _normalize_tn_sql, format_tn10
+from .email_template import render_email, render_mismatch_email, CC_ADDRESS
+from .registry import EXEMPT_OCNS
 
 # Effectively "since data collection began" -- this system hasn't been
 # capturing STIR/SHAKEN traffic for anywhere near this long, so this is a

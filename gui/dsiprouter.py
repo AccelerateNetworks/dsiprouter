@@ -63,9 +63,6 @@ from modules.ocnfraud import registry as ocnfraud_registry, report as ocnfraud_r
     tn_mismatch as ocnfraud_tn_mismatch, cert_spc as ocnfraud_cert_spc, caller_block as ocnfraud_caller_block, \
     tn_spam as ocnfraud_tn_spam, call_flags as ocnfraud_call_flags, \
     did_reputation as ocnfraud_did_reputation
-# after the ocnfraud imports on purpose: modules/ai_screening/__init__.py puts
-# its own dir first on sys.path, and it has its own (different) db.py and
-# htable_reload.py -- ocnfraud's must already be imported/cached by then
 from modules.ai_screening import outcomes as ai_screening_outcomes
 import settings
 

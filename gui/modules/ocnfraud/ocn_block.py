@@ -15,9 +15,9 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 
 import argparse
 
-from db import connection
-import escalation
-from htable_reload import reload_htable
+from .db import connection
+from . import escalation
+from .htable_reload import reload_htable
 
 INSERT_SQL = """
     INSERT INTO ocn_blocklist (ocn_code, blocked_by, reason)

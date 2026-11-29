@@ -9,9 +9,9 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-import cert_spc
-import registry
-from db import connection
+from . import cert_spc
+from . import registry
+from .db import connection
 
 UNRESOLVED_X5U_SQL = "SELECT DISTINCT x5u FROM dsip_shaken_log WHERE ocn_code = '' AND x5u != ''"
 

@@ -41,8 +41,8 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 
 import requests
 
-from db import connection
-from htable_reload import set_htable_key
+from .db import connection
+from .htable_reload import set_htable_key
 
 POLL_INTERVAL_SECONDS = 5
 REQUEST_TIMEOUT_SECONDS = 3

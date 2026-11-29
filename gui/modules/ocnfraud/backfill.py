@@ -39,8 +39,8 @@ import gzip
 import json
 import re
 
-import enrich
-from db import connection
+from . import enrich
+from .db import connection
 
 LOG_GLOB_PLAIN = ['/var/log/kamailio.log', '/var/log/kamailio.log.1']
 LOG_GLOB_GZ = '/var/log/kamailio.log.*.gz'

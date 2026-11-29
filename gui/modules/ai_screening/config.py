@@ -7,8 +7,8 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-from db import connection
-from htable_reload import reload_htable
+from .db import connection
+from .htable_reload import reload_htable
 
 VALID_FILTER_MODES = {'none', 'all_unknown', 'caller_list'}
 VALID_LIST_TYPES = {'allow', 'deny'}
@@ -147,7 +147,7 @@ def set_setting(key, value):
     with connection() as conn:
         with conn.cursor() as cur:
             cur.execute(SET_SETTING_SQL, {'key': key, 'value': str(value)})
-    from htable_reload import set_htable_key
+    from .htable_reload import set_htable_key
     set_htable_key('ai_screening_settings', key, value)
 
 

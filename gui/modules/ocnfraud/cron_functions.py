@@ -50,21 +50,20 @@ from datetime import datetime, timedelta
 from shared import debugException
 from util.notifications import sendEmail
 
-from db import connection
-from htable_reload import reload_htable
-import attest_cache
-import cdr_cache
-import detect
-import did_reputation
-import enrich
-import escalation
-import ingest_shaken_log
-import lrn
-import rmd
-import signer_flip
-import tn_mismatch
-import tn_spam
-
+from .db import connection
+from .htable_reload import reload_htable
+from . import attest_cache
+from . import cdr_cache
+from . import detect
+from . import did_reputation
+from . import enrich
+from . import escalation
+from . import ingest_shaken_log
+from . import lrn
+from . import rmd
+from . import signer_flip
+from . import tn_mismatch
+from . import tn_spam
 INTERNAL_ALERT_RECIPIENTS = [a for a in os.environ.get('OCNFRAUD_ALERT_TO', '').split(',') if a]
 INTERNAL_ALERT_CC = [a for a in os.environ.get('OCNFRAUD_ALERT_CC', '').split(',') if a]
 

@@ -37,7 +37,7 @@ from urllib.parse import urlparse, parse_qs
 
 import requests
 
-from db import connection
+from .db import connection
 
 RMD_CSV_URL = "https://fccprod.servicenowservices.com/api/x_g_fmc_rmd/rmd/csv_download"
 RECORD_PAGE_URL = "https://fccprod.servicenowservices.com/api/now/sp/page"

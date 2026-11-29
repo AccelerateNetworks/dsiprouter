@@ -65,8 +65,8 @@ from datetime import datetime
 import requests
 import settings
 
-from db import connection
-from lrn import normalize_tn
+from .db import connection
+from .lrn import normalize_tn
 
 DEFAULT_API_URL = 'https://api.callerapi.com'
 FETCH_TIMEOUT_SECS = 10

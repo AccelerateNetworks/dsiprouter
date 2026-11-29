@@ -34,7 +34,7 @@ import requests
 from cryptography import x509
 from cryptography.x509.oid import NameOID, ObjectIdentifier
 
-from db import connection
+from .db import connection
 
 TN_AUTH_LIST_OID = ObjectIdentifier("1.3.6.1.5.5.7.1.26")
 FETCH_TIMEOUT_SECS = 5

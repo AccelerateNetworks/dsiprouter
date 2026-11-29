@@ -38,8 +38,8 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-from db import connection
-from tn_mismatch import _normalize_tn_sql
+from .db import connection
+from .tn_mismatch import _normalize_tn_sql
 
 SHORT_DURATION_SECS = 10
 MIN_CALLS = 5
