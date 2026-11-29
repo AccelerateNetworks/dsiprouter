@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS `dsip_call_recordings` (
   `direction` enum('outbound','inbound') NOT NULL,
   `matched_at` datetime NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`call_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Resolved link from a kamailio call_id to its FusionPBX (host.example.net)\n                 call recording in DigitalOcean Spaces, via fusionpbx_recording_match.py.\n                 Only ~30-40% of calls have a row -- recording is opt-in per user/extension\n                 on sfo, disclosed to both parties. Audio never touches this box; only the\n                 Spaces object key is stored, and presigned GET URLs are generated on demand.';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Resolved link from a kamailio call_id to its FusionPBX (host.example.net)\n                 call recording in DigitalOcean Spaces, via fusionpbx_recording_match.py.\n                 Only ~30-40% of calls have a row -- recording is opt-in per user/extension\n                 on pbx, disclosed to both parties. Audio never touches this box; only the\n                 Spaces object key is stored, and presigned GET URLs are generated on demand.';
 
 CREATE TABLE IF NOT EXISTS `dsip_carrier_billing_terms` (
 
@@ -191,9 +191,9 @@ CREATE TABLE IF NOT EXISTS `dsip_did_reputation_cache` (
   `orig_tn` varchar(16) NOT NULL COMMENT 'bare E164 with country code, no + -- same key as dsip_lrn_cache',
   `risk` varchar(16) NOT NULL DEFAULT '' COMMENT 'derived verdict: spam|caution|clean|unknown -- see did_reputation._risk()',
   `hiya_display_name` varchar(255) NOT NULL DEFAULT '' COMMENT 'what Hiya shows on a handset, e.g. "Scam Likely"',
-  `hiya_reputation_level` varchar(32) NOT NULL DEFAULT '' COMMENT 'Hiya reputationLevel, e.g. Example Carrier',
+  `hiya_reputation_level` varchar(32) NOT NULL DEFAULT '' COMMENT 'Hiya reputationLevel, e.g. SPAM',
   `hiya_profile_tag` varchar(64) NOT NULL DEFAULT '' COMMENT 'Hiya profileTag -- the primary reputation token',
-  `hiya_profile_icon` varchar(32) NOT NULL DEFAULT '' COMMENT 'e.g. Example Carrier',
+  `hiya_profile_icon` varchar(32) NOT NULL DEFAULT '' COMMENT 'e.g. WARN',
   `hiya_line_type` varchar(64) NOT NULL DEFAULT '',
   `hiya_entity_type` varchar(32) NOT NULL DEFAULT '' COMMENT 'PERSON|BUSINESS|...',
   `hiya_location` varchar(64) NOT NULL DEFAULT '',
@@ -811,61 +811,55 @@ CREATE TABLE IF NOT EXISTS `unassigned_numbers` (
   PRIMARY KEY (`e164`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
--- ------------------------------------------------- columns and indexes
-ALTER TABLE `carrier_call_media` ADD COLUMN IF NOT EXISTS `actual_rtp_ip` varchar(64) DEFAULT NULL, ALGORITHM=INSTANT;
+-- --------------------------------------------------------------- columns
+ALTER TABLE `carrier_call_media`
+  ADD COLUMN IF NOT EXISTS `actual_rtp_ip` varchar(64) DEFAULT NULL,
+  ALGORITHM=INSTANT;
 
-ALTER TABLE `dsip_lcr_carrier_quality` ADD COLUMN IF NOT EXISTS `media_ip` varchar(128) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `dsip_lcr_carrier_quality` ADD COLUMN IF NOT EXISTS `advertised_ip` varchar(255) DEFAULT NULL, ALGORITHM=INSTANT;
-ALTER TABLE `dsip_lcr_carrier_quality` ADD COLUMN IF NOT EXISTS `actual_ip` varchar(255) DEFAULT NULL, ALGORITHM=INSTANT;
-ALTER TABLE `dsip_lcr_carrier_quality` ADD UNIQUE INDEX IF NOT EXISTS `uq_quality_lrn_carrier_media` (`lrn`,`carrier_id`,`media_ip`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `dsip_lcr_carrier_quality` ADD UNIQUE INDEX IF NOT EXISTS `uq_quality_lrn_carrier` (`lrn`,`carrier_id`), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `dsip_lcr_carrier_quality`
+  ADD COLUMN IF NOT EXISTS `media_ip` varchar(128) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `advertised_ip` varchar(255) DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `actual_ip` varchar(255) DEFAULT NULL,
+  ALGORITHM=INSTANT;
 
-ALTER TABLE `dsip_lcr_lrn_cache` ADD COLUMN IF NOT EXISTS `spid` varchar(16) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
+ALTER TABLE `dsip_lcr_lrn_cache`
+  ADD COLUMN IF NOT EXISTS `spid` varchar(16) NOT NULL DEFAULT '',
+  ALGORITHM=INSTANT;
 
-ALTER TABLE `dsip_lcr_ratedeck` ADD INDEX IF NOT EXISTS `idx_lcr_rd_carrier` (`carrier_id`), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `acc`
+  ADD COLUMN IF NOT EXISTS `media_ip` varchar(255) DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `lrn` varchar(20) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lata` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lcr_carrier` varchar(64) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lcr_ocn` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `invite_ts` int(11) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS `ring_ts` int(11) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS `x_ai_call_id` varchar(64) DEFAULT NULL,
+  ALGORITHM=INSTANT;
 
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `media_ip` varchar(255) DEFAULT NULL, ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `lrn` varchar(20) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `lata` varchar(10) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `lcr_carrier` varchar(64) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `lcr_ocn` varchar(10) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `invite_ts` int(11) NOT NULL DEFAULT 0, ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `ring_ts` int(11) NOT NULL DEFAULT 0, ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD COLUMN IF NOT EXISTS `x_ai_call_id` varchar(64) DEFAULT NULL, ALGORITHM=INSTANT;
-ALTER TABLE `acc` ADD INDEX IF NOT EXISTS `idx_acc_lrn_ocn` (`lrn`,`lcr_ocn`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `acc` ADD INDEX IF NOT EXISTS `idx_acc_srcgwg_time` (`src_gwgroupid`,`time`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `acc` ADD INDEX IF NOT EXISTS `idx_acc_dstgwg_time` (`dst_gwgroupid`,`time`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `acc` ADD INDEX IF NOT EXISTS `idx_acc_src_user` (`src_user`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `acc` ADD INDEX IF NOT EXISTS `idx_acc_dst_user` (`dst_user`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `acc` ADD INDEX IF NOT EXISTS `acc_method_cdr_time` (`method`,`cdr_id`,`time`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `acc` ADD INDEX IF NOT EXISTS `acc_x_ai_call_id` (`x_ai_call_id`), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `cdrs`
+  ADD COLUMN IF NOT EXISTS `media_ip` varchar(255) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lrn` varchar(20) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lata` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lcr_carrier` varchar(64) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lcr_ocn` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `orig_dst_user` varchar(128) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `sip_code` char(3) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `pdd` smallint(5) unsigned NOT NULL DEFAULT 0,
+  ALGORITHM=INSTANT;
 
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `media_ip` varchar(255) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `lrn` varchar(20) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `lata` varchar(10) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `lcr_carrier` varchar(64) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `lcr_ocn` varchar(10) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `orig_dst_user` varchar(128) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `sip_code` char(3) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD COLUMN IF NOT EXISTS `pdd` smallint(5) unsigned NOT NULL DEFAULT 0, ALGORITHM=INSTANT;
-ALTER TABLE `cdrs` ADD INDEX IF NOT EXISTS `idx_lrn_start` (`lrn`,`call_start_time`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `cdrs` ADD INDEX IF NOT EXISTS `idx_cdrs_carrier_start` (`lcr_carrier`,`call_start_time`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `cdrs` ADD INDEX IF NOT EXISTS `idx_cdrs_srcgwg_start` (`src_gwgroupid`,`call_start_time`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `cdrs` ADD INDEX IF NOT EXISTS `idx_cdrs_dstgwg_start` (`dst_gwgroupid`,`call_start_time`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `cdrs` ADD INDEX IF NOT EXISTS `idx_cdrs_src_username` (`src_username`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `cdrs` ADD INDEX IF NOT EXISTS `idx_cdrs_dst_username` (`dst_username`), ALGORITHM=INPLACE, LOCK=NONE;
-ALTER TABLE `cdrs` ADD INDEX IF NOT EXISTS `cdrs_sip_call_id_idx` (`sip_call_id`), ALGORITHM=INPLACE, LOCK=NONE;
-
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `src_ip` varchar(64) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `dst_ouser` varchar(128) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `dst_user` varchar(128) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `dst_domain` varchar(255) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `src_user` varchar(128) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `src_domain` varchar(255) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `calltype` varchar(20) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `src_gwgroupid` varchar(10) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `dst_gwgroupid` varchar(10) NOT NULL DEFAULT '', ALGORITHM=INSTANT;
-ALTER TABLE `missed_calls` ADD COLUMN IF NOT EXISTS `x_ai_call_id` varchar(64) DEFAULT NULL, ALGORITHM=INSTANT;
+ALTER TABLE `missed_calls`
+  ADD COLUMN IF NOT EXISTS `src_ip` varchar(64) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_ouser` varchar(128) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_user` varchar(128) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_domain` varchar(255) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `src_user` varchar(128) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `src_domain` varchar(255) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `calltype` varchar(20) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `src_gwgroupid` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_gwgroupid` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `x_ai_call_id` varchar(64) DEFAULT NULL,
+  ALGORITHM=INSTANT;
 
 -- ----------------------------------------------------------------- views
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lrn_class_map` AS select `dsip_lrn_cache`.`orig_tn` AS `orig_tn`,case when `dsip_lrn_cache`.`lec_type` = 'IPES' then 'IPES' when `dsip_lrn_cache`.`ocn_code` = '' then 'UNALLOC' else `dsip_lrn_cache`.`lec_type` end AS `lrn_class` from `dsip_lrn_cache` where `dsip_lrn_cache`.`dip_error` = '';
@@ -890,6 +884,7 @@ CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `ocn_dedup_cdrs_full_live` AS sel
 DELIMITER ;;
 CREATE FUNCTION IF NOT EXISTS `ip_to_net_label`(ip VARCHAR(64)) RETURNS varchar(128) CHARSET utf8mb3 COLLATE utf8mb3_general_ci
     READS SQL DATA
+    SQL SECURITY INVOKER
 BEGIN
   DECLARE lbl VARCHAR(128);
   SELECT label INTO lbl FROM dsip_media_ip_labels
@@ -906,3 +901,29 @@ BEGIN
   RETURN COALESCE(lbl, ip);
 END ;;
 DELIMITER ;
+
+-- --------------------------------------------------------------- indexes
+ALTER TABLE `dsip_lcr_ratedeck`
+  ADD INDEX IF NOT EXISTS `idx_lcr_rd_carrier` (`carrier_id`),
+  ALGORITHM=INPLACE, LOCK=NONE;
+
+ALTER TABLE `acc`
+  ADD INDEX IF NOT EXISTS `idx_acc_lrn_ocn` (`lrn`,`lcr_ocn`),
+  ADD INDEX IF NOT EXISTS `idx_acc_srcgwg_time` (`src_gwgroupid`,`time`),
+  ADD INDEX IF NOT EXISTS `idx_acc_dstgwg_time` (`dst_gwgroupid`,`time`),
+  ADD INDEX IF NOT EXISTS `idx_acc_src_user` (`src_user`),
+  ADD INDEX IF NOT EXISTS `idx_acc_dst_user` (`dst_user`),
+  ADD INDEX IF NOT EXISTS `acc_method_cdr_time` (`method`,`cdr_id`,`time`),
+  ADD INDEX IF NOT EXISTS `acc_x_ai_call_id` (`x_ai_call_id`),
+  ALGORITHM=INPLACE, LOCK=NONE;
+
+ALTER TABLE `cdrs`
+  ADD INDEX IF NOT EXISTS `idx_lrn_start` (`lrn`,`call_start_time`),
+  ADD INDEX IF NOT EXISTS `idx_cdrs_carrier_start` (`lcr_carrier`,`call_start_time`),
+  ADD INDEX IF NOT EXISTS `idx_cdrs_srcgwg_start` (`src_gwgroupid`,`call_start_time`),
+  ADD INDEX IF NOT EXISTS `idx_cdrs_dstgwg_start` (`dst_gwgroupid`,`call_start_time`),
+  ADD INDEX IF NOT EXISTS `idx_cdrs_src_username` (`src_username`),
+  ADD INDEX IF NOT EXISTS `idx_cdrs_dst_username` (`dst_username`),
+  ADD INDEX IF NOT EXISTS `cdrs_sip_call_id_idx` (`sip_call_id`),
+  ALGORITHM=INPLACE, LOCK=NONE;
+
