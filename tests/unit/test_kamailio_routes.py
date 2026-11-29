@@ -43,12 +43,6 @@ def antiflood_block():
     return block[start:end]
 
 
-def pike_ban_statements():
-    """The statements REQINIT bans a flooding source with."""
-    return '\n'.join(l for l in antiflood_block().splitlines()
-                     if l.strip().startswith(('$sht(ipban=>', '$shtex(ipban=>')))
-
-
 def decline_block():
     """The real 603 reply code of failure_route[MANAGE_FAILURE], with
     $dlg_var swapped for $avp so it runs without a dialog."""
@@ -97,7 +91,7 @@ request_route {{
 		append_to_reply("X-Url: $var(lnp_url)\\r\\n");
 		break;
 	case "ipban":
-{pike_ban_statements()}
+		route(SET_IPBAN);
 		append_to_reply("X-Ban: [$sht(ipban=>$si)] [$shtex(ipban=>$si)]\\r\\n");
 		break;
 	case "stringcode":
@@ -117,6 +111,8 @@ request_route {{
 	sl_send_reply("200", "OK");
 	exit;
 }}
+
+{extract_route(LCR, 'SET_IPBAN')}
 
 {extract_route(LCR, 'AMRWB_BELOW_OPUS')}
 
@@ -317,7 +313,21 @@ class AntifloodExemption(unittest.TestCase):
 
     def test_antiflood_skips_allowed_sources(self):
         block = antiflood_block()
-        self.assertIn('if (!isflagset(FLT_SRC_ALLOWED)) {', block)
-        self.assertLess(block.index('if (!isflagset(FLT_SRC_ALLOWED)) {'), block.index('pike_check_req()'))
+        # existing bans hold for every source but ourselves
+        self.assertIn('if (!isbflagset(FLB_SRC_SELF)) {', block)
+        ban_check = block.index('if ($sht(ipban=>$si) != $null) {')
+        self.assertNotIn('FLT_SRC_ALLOWED', block[:ban_check])
+        # only pike is skipped for address-table sources
+        for m in re.finditer(r'pike_check_req\(\)', block):
+            line_start = block.rindex('\n', 0, m.start())
+            guard = block[block.rindex('\n', 0, line_start - 1):m.start()]
+            self.assertIn('!isflagset(FLT_SRC_ALLOWED)', guard)
+        self.assertIn('route(SET_IPBAN);', block)
+
+    def test_ipban_period_guarded(self):
+        route = extract_route(LCR, 'SET_IPBAN')
         # sht_setxi() ends the script on 5.8.3 (returns 0)
-        self.assertNotIn('sht_setxi("', block)
+        self.assertNotIn('sht_setxi(', route)
+        # an expiry of 0 would make the ban permanent
+        self.assertIn('if ($var(ipban_period) < 1) {', route)
+        self.assertLess(route.index('< 1'), route.index('$shtex(ipban=>$si)'))
