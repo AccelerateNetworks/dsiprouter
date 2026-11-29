@@ -88,7 +88,7 @@ class NoRoot(unittest.TestCase):
                      'enableRtpengineConfigAttrib', 'disableRtpengineConfigAttrib'):
             body = lib[lib.index(f'function {name}()'):]
             body = body[:body.index(f'export -f {name}')]
-            for line in body.splitlines():
+            for line in body.replace('\\\n', ' ').splitlines():
                 if re.search(r'\b(sed|perl)\b.*\s-\w*i', line):
                     self.assertIn('asFileDirOwner "$CONFIG_FILE"', line, name)
         for line in sh.splitlines():
@@ -110,6 +110,65 @@ class NoRoot(unittest.TestCase):
                             '_', os.path.join(REPO, 'dsiprouter', 'dsip_lib.sh'), py, cfg], check=True)
             self.assertEqual(open(py).read(), "DEBUG = True\nNAME = 'y'\n")
             self.assertEqual(open(cfg).read(), '#!define WITH_X\n')
+
+    def lib_run(self, script, *args):
+        return subprocess.run(['bash', '-c', 'source "$1" >/dev/null 2>&1; shift; ' + script, '_',
+                               os.path.join(REPO, 'dsiprouter', 'dsip_lib.sh'), *args],
+                              capture_output=True, text=True)
+
+    def test_config_values_are_data_not_code(self):
+        """Values from settings.py or the DB reach perl through the
+        environment: quotes, $, @{[ ]} and sed's e flag stay text."""
+        evil = "x'; system('touch PWNED'); '@{[system(\"touch PWNED\")]}|e%e~e"
+        with tempfile.TemporaryDirectory() as d:
+            py, cfg, rtp = (os.path.join(d, n) for n in ('settings.py', 'k.cfg', 'rtpengine.conf'))
+            open(py, 'w').write("NAME = 'a'\n")
+            open(cfg, 'w').write('#!define DBURL "mysql://a"\n#!substdef "!HOMER_ID!1!g"\n'
+                                 'server.role = "lcr" desc "role"\n')
+            open(rtp, 'w').write('homer = 1.2.3.4:9060\n')
+            p = self.lib_run('cd "$1" && setConfigAttrib NAME "$2" settings.py -q && '
+                             'setKamailioConfigDburl DBURL "$2" k.cfg && '
+                             'setKamailioConfigSubst HOMER_ID "$2" k.cfg && '
+                             'setKamailioConfigGlobal server.role "$2" k.cfg && '
+                             'setRtpengineConfigAttrib homer "$2" rtpengine.conf', d, evil)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, 'PWNED')))
+            self.assertEqual(open(py).read(), "NAME = '%s'\n" % evil)
+            k = open(cfg).read()
+            self.assertIn('#!define DBURL "%s"' % evil, k)
+            self.assertIn('#!substdef "!HOMER_ID!%s!g"' % evil, k)
+            self.assertIn('server.role = "%s" desc "role"' % evil, k)
+            self.assertEqual(open(rtp).read(), 'homer = %s\n' % evil)
+
+    def test_no_values_pasted_into_perl_code(self):
+        sh = open(os.path.join(REPO, 'dsiprouter.sh')).read()
+        lib = open(os.path.join(REPO, 'dsiprouter', 'dsip_lib.sh')).read()
+        for name, text in (('dsiprouter.sh', sh), ('dsip_lib.sh', lib)):
+            for line in text.splitlines():
+                if line.lstrip().startswith('#'):
+                    continue
+                m = re.search(r'perl[^|]*?-e "([^"]*)"', line)
+                if m:
+                    # only constants of the script itself are allowed there
+                    for var in re.findall(r'\$\{?([A-Z_]+)', m.group(1)):
+                        self.assertIn(var, ('HASHED_CREDS_ENCODED_MAX_LEN', 'AESCTR_CREDS_ENCODED_MAX_LEN', 'SERVICE'),
+                                      (name, line))
+        upd = sh[sh.index('function updateRtpengineConfig'):]
+        upd = upd[:upd.index('\n}\n')]
+        self.assertNotRegex(upd, r'(set|enable|disable)RtpengineConfigAttrib [^\n]*SYSTEM_RTPENGINE_CONFIG_FILE')
+        self.assertIn('if (( $(id -u) == 0 )) && [[ -L "$FILE" ]]; then', lib)
+        dns = sh[sh.index('function updateDnsConfig'):]
+        dns = dns[:dns.index('\n}\n')]
+        self.assertIn('ipv4Test "${INTERNAL_CLUSTER_HOSTS[$i]}"', dns)
+
+    def test_cert_and_settings_copies_never_follow_links(self):
+        sh = open(os.path.join(REPO, 'dsiprouter.sh')).read()
+        self.assertNotRegex(sh, r'cp -f [^\n]*(DSIP_SSL_|DSIP_CONFIG_FILE|DSIP_SYSTEM_CONFIG_DIR\}/rtpengine)')
+        self.assertNotRegex(sh, r'openssl req [^\n]*\$\{DSIP_SSL')
+        ca = sh[sh.index('function updateCACertsDir'):]
+        ca = ca[:ca.index('\n}\n')]
+        self.assertIn('asFileDirOwner "${DSIP_CERTS_DIR}/ca/." awk', ca)
+        self.assertNotIn('<${DSIP_SSL_CA}', ca)
 
     def test_ipv4_subnet_helper(self):
         def rc(ip, net):

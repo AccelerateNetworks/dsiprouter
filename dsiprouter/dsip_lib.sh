@@ -183,7 +183,10 @@ function setConfigAttrib() {
             VALUE="b'${VALUE}'"
         fi
     fi
-    asFileDirOwner "$CONFIG_FILE" sed -i -r -e "s|^$NAME[ \t]*=[ \t]*.*|$NAME = $VALUE|g" "$CONFIG_FILE"
+    # name and value reach perl as data (environment), never as code: a value
+    # read from a file another user writes can't add commands (sed's e flag)
+    asFileDirOwner "$CONFIG_FILE" env CFG_NAME="$NAME" CFG_VALUE="$VALUE" \
+        perl -i -pe 's|^\Q$ENV{CFG_NAME}\E[ \t]*=[ \t]*.*|$ENV{CFG_NAME} = $ENV{CFG_VALUE}|g' "$CONFIG_FILE"
 }
 export -f setConfigAttrib
 
@@ -326,11 +329,20 @@ function asFileDirOwner() {
         OWNER=$(stat -c '%U' "$(dirname "$FILE")" 2>/dev/null)
     fi
     if [[ -z "$OWNER" || "$OWNER" == "root" || "$OWNER" == "UNKNOWN" ]]; then
+        # root's own directory: a link there (e.g. /etc/rtpengine/rtpengine.conf) leads into
+        # a directory another user owns, the caller must name the file it points to instead
+        if (( $(id -u) == 0 )) && [[ -L "$FILE" ]]; then
+            printerr "refusing to edit ${FILE} through a link, edit $(readlink -f "$FILE") instead"
+            return 1
+        fi
         "$@"
         return $?
     fi
 
-    chown -h "$OWNER" "$FILE" 2>/dev/null
+    # never a second hard link: chown would hand over the other name's file too
+    if [[ -L "$FILE" || "$(stat -c '%h' "$FILE" 2>/dev/null)" == "1" ]]; then
+        chown -h "$OWNER" "$FILE" 2>/dev/null
+    fi
     runuser -u "$OWNER" -- "$@"
     return $?
 }
@@ -441,8 +453,9 @@ function setKamailioConfigDburl() {
     local VALUE="$2"
     local CONFIG_FILE="$3"
 
-    asFileDirOwner "$CONFIG_FILE" perl -e "\$dburl='${VALUE}';" \
-        -0777 -i -pe 's~(#!(define|trydef|redefine)\s+?'"${NAME}"'\s+)['"'"'"](?!cluster\:).*['"'"'"]~\1"${dburl}"~g' "$CONFIG_FILE"
+    # values as data (environment), never as perl code
+    asFileDirOwner "$CONFIG_FILE" env CFG_NAME="$NAME" CFG_VALUE="$VALUE" \
+        perl -0777 -i -pe 's~(#!(define|trydef|redefine)\s+?\Q$ENV{CFG_NAME}\E\s+)['"'"'"](?!cluster\:).*['"'"'"]~$1"$ENV{CFG_VALUE}"~g' "$CONFIG_FILE"
 }
 export -f setKamailioConfigDburl
 
@@ -454,8 +467,9 @@ function setKamailioConfigSubst() {
     local VALUE="$2"
     local CONFIG_FILE="$3"
 
-    asFileDirOwner "$CONFIG_FILE" perl -e "\$name='$NAME'; \$value='$VALUE';" \
-        -i -pe 's~(#!subst(?:def|defs)?.*!${name}!).*(!.*)~\1${value}\2~g' "$CONFIG_FILE"
+    # values as data (environment), never as perl code
+    asFileDirOwner "$CONFIG_FILE" env CFG_NAME="$NAME" CFG_VALUE="$VALUE" \
+        perl -i -pe 's~(#!subst(?:def|defs)?.*!\Q$ENV{CFG_NAME}\E!).*(!.*)~$1$ENV{CFG_VALUE}$2~g' "$CONFIG_FILE"
 }
 export -f setKamailioConfigSubst
 
@@ -466,10 +480,10 @@ function setKamailioConfigGlobal() {
     local NAME="$1"
     local VALUE="$2"
     local CONFIG_FILE="$3"
-    local REPLACE_TOKEN='__ABCDEFGHIJKLMNOPQRSTUVWXYZ__'
 
-    asFileDirOwner "$CONFIG_FILE" perl -pi -e "s~^(${NAME}\s?=\s?)(?:(\"|')(.*?)(\"|')|\d+)(\sdesc\s(?:\"|').*?(?:\"|'))?~\1\2${REPLACE_TOKEN}\4\5~g" "$CONFIG_FILE"
-    asFileDirOwner "$CONFIG_FILE" sed -i -e "s%${REPLACE_TOKEN}%${VALUE}%g" "$CONFIG_FILE"
+    # values as data (environment), never as perl or sed code
+    asFileDirOwner "$CONFIG_FILE" env CFG_NAME="$NAME" CFG_VALUE="$VALUE" \
+        perl -pi -e 's~^(\Q$ENV{CFG_NAME}\E\s?=\s?)(?:("|'"'"')(.*?)("|'"'"')|\d+)(\sdesc\s(?:"|'"'"').*?(?:"|'"'"'))?~$1$2$ENV{CFG_VALUE}$4$5~g' "$CONFIG_FILE"
 }
 export -f setKamailioConfigGlobal
 
@@ -511,8 +525,9 @@ function setRtpengineConfigAttrib() {
     local VALUE="$2"
     local CONFIG_FILE="$3"
 
-    perl -e "\$name='$NAME'; \$value='$VALUE';" \
-        -i -pe 's%^(?!#)(${name}[ \t]*=[ \t]*.*)%${name} = ${value}%g' ${CONFIG_FILE}
+    # values as data (environment), never as perl code
+    asFileDirOwner "$CONFIG_FILE" env CFG_NAME="$NAME" CFG_VALUE="$VALUE" \
+        perl -i -pe 's%^(?!#)(\Q$ENV{CFG_NAME}\E[ \t]*=[ \t]*.*)%$ENV{CFG_NAME} = $ENV{CFG_VALUE}%g' "$CONFIG_FILE"
 }
 export -f setRtpengineConfigAttrib
 
