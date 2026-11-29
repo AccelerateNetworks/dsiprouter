@@ -1,396 +1,64 @@
 /* =================================================================
-   dSIPRouter dark / light theme
-   Toggle by setting data-theme="dark" or data-theme="light" on <body>.
-   Default (no attribute) = light.
+   dSIPRouter dark / light theme, on top of Bootstrap 5.3 color modes.
+
+   fullwidth_layout.html sets data-bs-theme and data-theme ("dark" or
+   "light") on <html> and data-theme on <body>. Bootstrap styles its own
+   components (cards, modals, forms, tables, dropdowns, alerts) from
+   data-bs-theme. This file only covers what is not color-mode aware:
+   the layout colors hard-coded in main.css, DataTables highlights and
+   highlight.js code blocks.
    ================================================================= */
 
-/* ── Content area ────────────────────────────────────────────── */
-body[data-theme="dark"] .wrap .content .content-inner {
-  background: #1e1e1e;
-  color: #e0e0e0;
+/* ── Layout (main.css hard-codes light colors) ───────────────── */
+[data-theme="dark"] .wrap .content .content-inner {
+  background: var(--bs-body-bg);
+  color: var(--bs-body-color);
 }
 
-body[data-theme="dark"] .wrap .content .top-bar {
-  background: #2d2d2d;
-  border-color: #444;
+[data-theme="dark"] .wrap .content .top-bar {
+  background: var(--bs-tertiary-bg);
+  border-color: var(--bs-border-color);
 }
 
-body[data-theme="dark"] .wrap .content .top-bar .burger_inside {
-  background-color: #bbb;
+[data-theme="dark"] .wrap .content .top-bar .burger_inside {
+  background-color: var(--bs-secondary-color);
 }
 
-body[data-theme="dark"] .wrap .content .content-inner .content-header {
-  border-bottom-color: #444;
+[data-theme="dark"] .wrap .content .content-inner .content-header {
+  border-bottom-color: var(--bs-border-color);
 }
 
-/* ── Typography ───────────────────────────────────────────────── */
-body[data-theme="dark"],
-body[data-theme="dark"] h1, body[data-theme="dark"] h2,
-body[data-theme="dark"] h3, body[data-theme="dark"] h4,
-body[data-theme="dark"] h5, body[data-theme="dark"] h6,
-body[data-theme="dark"] p, body[data-theme="dark"] span,
-body[data-theme="dark"] label, body[data-theme="dark"] small,
-body[data-theme="dark"] td, body[data-theme="dark"] th {
-  color: #e0e0e0;
+/* ── Selected / highlighted table rows ───────────────────────── */
+[data-theme="dark"] .selected {
+  background-color: #35476b !important;
 }
 
-body[data-theme="dark"] a { color: #7ab4f5; }
-body[data-theme="dark"] a:hover { color: #a8d1ff; }
-body[data-theme="dark"] hr { border-color: #444; }
-
-/* ── Bootstrap tables ─────────────────────────────────────────── */
-body[data-theme="dark"] .table { color: #e0e0e0; }
-
-body[data-theme="dark"] .table > thead > tr > th,
-body[data-theme="dark"] .table > tbody > tr > td,
-body[data-theme="dark"] .table > tfoot > tr > td {
-  border-color: #444;
-  color: #e0e0e0;
+/* ── Code blocks (highlight.js github theme is light only) ───── */
+[data-theme="dark"] pre,
+[data-theme="dark"] pre code.hljs,
+[data-theme="dark"] .hljs {
+  background: var(--bs-tertiary-bg);
+  color: var(--bs-body-color);
 }
 
-body[data-theme="dark"] .table > thead > tr > th {
-  background-color: #2a2a2a;
-}
+/* ── Muted text helper used by fork pages ────────────────────── */
+.text-dim-dark { color: #6c757d; }
+[data-theme="dark"] .text-dim-dark { color: #9aa4ad; }
 
-body[data-theme="dark"] .table-striped > tbody > tr:nth-of-type(odd) {
-  background-color: #252525;
-}
-
-body[data-theme="dark"] .table-striped > tbody > tr:nth-of-type(even) {
-  background-color: #1e1e1e;
-}
-
-body[data-theme="dark"] .table-hover > tbody > tr:hover {
-  background-color: #333;
-}
-
-/* ── Bootstrap panels / wells ─────────────────────────────────── */
-body[data-theme="dark"] .panel {
-  background-color: #252525;
-  border-color: #444;
-}
-
-body[data-theme="dark"] .panel-default > .panel-heading {
-  background-color: #2d2d2d;
-  border-color: #444;
-  color: #e0e0e0;
-}
-
-body[data-theme="dark"] .panel-body { color: #e0e0e0; }
-
-body[data-theme="dark"] .well {
-  background-color: #252525;
-  border-color: #444;
-  color: #e0e0e0;
-}
-
-/* ── Forms ────────────────────────────────────────────────────── */
-body[data-theme="dark"] .form-control,
-body[data-theme="dark"] input[type="text"],
-body[data-theme="dark"] input[type="email"],
-body[data-theme="dark"] input[type="password"],
-body[data-theme="dark"] input[type="number"],
-body[data-theme="dark"] input[type="search"],
-body[data-theme="dark"] textarea,
-body[data-theme="dark"] select {
-  background-color: #2d2d2d;
-  border-color: #555;
-  color: #e0e0e0;
-}
-
-body[data-theme="dark"] .form-control:focus {
-  background-color: #333;
-  border-color: #6395c8;
-  color: #e0e0e0;
-  box-shadow: inset 0 1px 1px rgba(0,0,0,.4), 0 0 6px rgba(100,149,237,.4);
-}
-
-body[data-theme="dark"] select.btn-primary,
-body[data-theme="dark"] select.btn-default {
-  background-color: #2d2d2d;
-  border-color: #555;
-  color: #e0e0e0;
-}
-
-/* ── Buttons ──────────────────────────────────────────────────── */
-body[data-theme="dark"] .btn-default {
-  background-color: #3a3a3a;
-  border-color: #555;
-  color: #e0e0e0;
-}
-
-body[data-theme="dark"] .btn-default:hover,
-body[data-theme="dark"] .btn-default:focus {
-  background-color: #4a4a4a;
-  border-color: #666;
-  color: #fff;
-}
-
-/* ── Modals ───────────────────────────────────────────────────── */
-body[data-theme="dark"] .modal-content {
-  background-color: #1e1e1e;
-  border-color: #444;
-}
-
-body[data-theme="dark"] .modal-header {
-  border-bottom-color: #444;
-}
-
-body[data-theme="dark"] .modal-footer {
-  border-top-color: #444;
-  background-color: #252525;
-}
-
-body[data-theme="dark"] .modal-title { color: #e0e0e0; }
-
-/* ── Popovers ─────────────────────────────────────────────────── */
-body[data-theme="dark"] .popover {
-  background-color: #1e1e1e;
-  border-color: #444;
-  color: #ccc;
-}
-body[data-theme="dark"] .popover-title {
-  background-color: #252525;
-  border-bottom-color: #444;
-  color: #e0e0e0;
-}
-body[data-theme="dark"] .popover .text-muted { color: #999; }
-/* Arrow: outer triangle matches the border, inner triangle matches the background. */
-body[data-theme="dark"] .popover.top    > .arrow        { border-top-color: #444; }
-body[data-theme="dark"] .popover.top    > .arrow::after  { border-top-color: #1e1e1e; }
-body[data-theme="dark"] .popover.bottom > .arrow        { border-bottom-color: #444; }
-body[data-theme="dark"] .popover.bottom > .arrow::after  { border-bottom-color: #1e1e1e; }
-body[data-theme="dark"] .popover.left   > .arrow        { border-left-color: #444; }
-body[data-theme="dark"] .popover.left   > .arrow::after  { border-left-color: #1e1e1e; }
-body[data-theme="dark"] .popover.right  > .arrow        { border-right-color: #444; }
-body[data-theme="dark"] .popover.right  > .arrow::after  { border-right-color: #1e1e1e; }
-
-/* ── Dropdowns ────────────────────────────────────────────────── */
-body[data-theme="dark"] .dropdown-menu {
-  background-color: #2d2d2d;
-  border-color: #444;
-}
-
-body[data-theme="dark"] .dropdown-menu > li > a {
-  color: #e0e0e0;
-}
-
-body[data-theme="dark"] .dropdown-menu > li > a:hover,
-body[data-theme="dark"] .dropdown-menu > li > a:focus {
-  background-color: #3a3a3a;
-  color: #fff;
-}
-
-body[data-theme="dark"] .dropdown-menu .divider {
-  background-color: #444;
-}
-
-/* ── Alerts ───────────────────────────────────────────────────── */
-body[data-theme="dark"] .alert-info {
-  background-color: #1a3a4a;
-  border-color: #2a6080;
-  color: #a8d8f0;
-}
-
-body[data-theme="dark"] .alert-success {
-  background-color: #1a3a1a;
-  border-color: #2a602a;
-  color: #a8f0a8;
-}
-
-body[data-theme="dark"] .alert-warning {
-  background-color: #3a2a00;
-  border-color: #806020;
-  color: #f0d080;
-}
-
-body[data-theme="dark"] .alert-danger {
-  background-color: #3a1a1a;
-  border-color: #802020;
-  color: #f0a8a8;
-}
-
-/* ── DataTables ───────────────────────────────────────────────── */
-body[data-theme="dark"] .dataTables_wrapper .dataTables_filter input,
-body[data-theme="dark"] .dataTables_wrapper .dataTables_length select {
-  background-color: #2d2d2d;
-  border-color: #555;
-  color: #e0e0e0;
-}
-
-body[data-theme="dark"] .dataTables_wrapper .dataTables_info,
-body[data-theme="dark"] .dataTables_wrapper .dataTables_length,
-body[data-theme="dark"] .dataTables_wrapper .dataTables_filter {
-  color: #c0c0c0;
-}
-
-body[data-theme="dark"] .dataTables_wrapper .dataTables_paginate .paginate_button {
-  color: #c0c0c0 !important;
-  background: transparent !important;
-  border-color: transparent !important;
-}
-
-body[data-theme="dark"] .dataTables_wrapper .dataTables_paginate .paginate_button:hover {
-  background: #3a3a3a !important;
-  border-color: #555 !important;
-  color: #fff !important;
-}
-
-body[data-theme="dark"] .dataTables_wrapper .dataTables_paginate .paginate_button.current,
-body[data-theme="dark"] .dataTables_wrapper .dataTables_paginate .paginate_button.current:hover {
-  background: #2a5298 !important;
-  border-color: #2a5298 !important;
-  color: #fff !important;
-}
-
-body[data-theme="dark"] .dataTables_wrapper .dataTables_paginate .paginate_button.disabled,
-body[data-theme="dark"] .dataTables_wrapper .dataTables_paginate .paginate_button.disabled:hover {
-  color: #555 !important;
-}
-
-/* DataTables sort arrows */
-body[data-theme="dark"] table.dataTable thead .sorting:after,
-body[data-theme="dark"] table.dataTable thead .sorting_asc:after,
-body[data-theme="dark"] table.dataTable thead .sorting_desc:after {
-  color: #888;
-}
-
-/* ── Labels / badges ──────────────────────────────────────────── */
-body[data-theme="dark"] .label-default { background-color: #555; }
-
-/* ── Selected rows ────────────────────────────────────────────── */
-body[data-theme="dark"] .selected {
-  background-color: #1e3a70 !important;
-}
-
-/* ── Scrollbar (webkit) ───────────────────────────────────────── */
-body[data-theme="dark"] ::-webkit-scrollbar { width: 8px; height: 8px; }
-body[data-theme="dark"] ::-webkit-scrollbar-track { background: #1a1a1a; }
-body[data-theme="dark"] ::-webkit-scrollbar-thumb {
-  background: #555;
-  border-radius: 4px;
-}
-body[data-theme="dark"] ::-webkit-scrollbar-thumb:hover { background: #777; }
-
-/* ── Dim class for secondary identifier columns (LRN, Call UUID) ─ */
-body[data-theme="dark"] .text-dim-dark {
-  color: #999 !important;
-}
-
-/* ── Media IP Labels button ───────────────────────────────────── */
-/* Keep consistent with other btn-default overrides but ensure     */
-/* Bootstrap base styles don't leak through in dark mode.          */
-body[data-theme="dark"] #manageLabelsBtn.btn-default {
-  background-color: #3a3a3a;
-  background-image: none;
-  border-color: #555;
-  color: #e0e0e0;
-  box-shadow: none;
-}
-body[data-theme="dark"] #manageLabelsBtn.btn-default:hover,
-body[data-theme="dark"] #manageLabelsBtn.btn-default:focus {
-  background-color: #4a4a4a;
-  border-color: #666;
-  color: #fff;
-}
-
-/* ── STIR/SHAKEN ASN Overrides button ─────────────────────────── */
-/* Same fix as #manageLabelsBtn above -- same oversight, added later. */
-body[data-theme="dark"] #manageAsnOverridesBtn.btn-default {
-  background-color: #3a3a3a;
-  background-image: none;
-  border-color: #555;
-  color: #e0e0e0;
-  box-shadow: none;
-}
-body[data-theme="dark"] #manageAsnOverridesBtn.btn-default:hover,
-body[data-theme="dark"] #manageAsnOverridesBtn.btn-default:focus {
-  background-color: #4a4a4a;
-  border-color: #666;
-  color: #fff;
-}
-
-/* ── Unlabeled-IP quick-pick buttons (Media Labels / ASN Overrides modals) ── */
-body[data-theme="dark"] #unlabeledIpsList .btn-default,
-body[data-theme="dark"] #unlabeledFetchIpsList .btn-default {
-  background-color: #3a3a3a;
-  background-image: none;
-  border-color: #555;
-  color: #e0e0e0;
-  box-shadow: none;
-}
-body[data-theme="dark"] #unlabeledIpsList .btn-default:hover,
-body[data-theme="dark"] #unlabeledIpsList .btn-default:focus,
-body[data-theme="dark"] #unlabeledFetchIpsList .btn-default:hover,
-body[data-theme="dark"] #unlabeledFetchIpsList .btn-default:focus {
-  background-color: #4a4a4a;
-  border-color: #666;
-  color: #fff;
-}
-
-/* ── labels table inside modal (group headers) ────────────────── */
-body[data-theme="dark"] #labelsTableBody td[colspan] {
-  background: #2d2d2d !important;
-  color: #ccc;
-}
-
-/* ── Theme toggle button ──────────────────────────────────────── */
+/* ── Theme toggle button in the top bar ──────────────────────── */
 #theme-toggle {
   background: transparent;
-  border: 1px solid rgba(255,255,255,0.3);
-  border-radius: 4px;
-  color: #ddd;
-  cursor: pointer;
-  font-size: 16px;
-  line-height: 1;
-  margin-top: 0.4em;
+  border: 0;
+  color: #9d9d9d;
+  font-size: 1.25rem;
   margin-right: 0.5em;
-  padding: 5px 9px;
-  vertical-align: middle;
+  padding: 0 0.25em;
 }
 
 #theme-toggle:hover {
-  background: rgba(255,255,255,0.1);
   color: #fff;
 }
 
-/* ── Nav tabs (Bootstrap defaults the active tab to a white box   ── */
-/* to blend with a white .tab-content -- used on Carrier Groups,     */
-/* Endpoint Groups, Backup & Restore, Carrier Stats, LCR)             */
-body[data-theme="dark"] .nav-tabs { border-bottom-color: #444; }
-body[data-theme="dark"] .nav-tabs > li > a {
-  color: #ccc;
-}
-body[data-theme="dark"] .nav-tabs > li > a:hover {
-  background-color: #2a2a2a;
-  border-color: #444 #444 #444;
-}
-body[data-theme="dark"] .nav-tabs > li.active > a,
-body[data-theme="dark"] .nav-tabs > li.active > a:focus,
-body[data-theme="dark"] .nav-tabs > li.active > a:hover {
-  background-color: #2a2a2a;
-  color: #e0e0e0;
-  border-color: #444 #444 transparent;
-}
-
-/* ── <pre> / <code> blocks (Bootstrap defaults both to light) ──── */
-body[data-theme="dark"] pre {
-  background-color: #2a2a2a;
-  border-color: #444;
-  color: #e0e0e0;
-}
-body[data-theme="dark"] code {
-  background-color: #3a2530;
-  color: #ff7aa8;
-}
-body[data-theme="dark"] pre code {
-  background-color: transparent;
-  color: inherit;
-}
-
-/* ── List group (e.g. MS Teams connectivity checklist) ──────────── */
-body[data-theme="dark"] .list-group-item {
-  background-color: #252525;
-  border-color: #444;
-  color: #e0e0e0;
-}
+/* ── Bootstrap 3 compatibility ───────────────────────────────── */
+/* Bootstrap 5 dropped .hide; some table cells and JS still use it */
+.hide { display: none !important; }

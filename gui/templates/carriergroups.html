@@ -12,8 +12,8 @@
   </div>
 
   <div class="tableAddButton">
-    <button id='open-CarrierGroupAdd' class='btn btn-success btn-md' data-title="Add" data-toggle="modal"
-            data-target="#add-group"> Add
+    <button id='open-CarrierGroupAdd' class='btn btn-success btn-md' data-title="Add" data-bs-toggle="modal"
+            data-bs-target="#add-group"> Add
     </button>
   </div>
 {% endblock %}
@@ -21,20 +21,20 @@
 
 {% block table %}
   <!-- carrier-groups table -->
-  <table id="carrier-groups" class="table table-striped table-centered">
+  <table id="carrier-groups" class="table table-striped table-centered" style="width: 100%;">
     <thead>
     <tr class='element-row'>
       <th><input type="checkbox" class="checkall"/></th>
       <th data-field="gwgroup">ID</th>
       <th data-field="name">Name</th>
       <th data-field="gwlist">Carriers</th>
-      <th class="hidden"></th>
-      <th class="hidden"></th>
-      <th class="hidden"></th>
-      <th class="hidden"></th>
-      <th class="hidden"></th>
-      <th class="hidden"></th>
-      <th class="hidden"></th>
+      <th class="d-none"></th>
+      <th class="d-none"></th>
+      <th class="d-none"></th>
+      <th class="d-none"></th>
+      <th class="d-none"></th>
+      <th class="d-none"></th>
+      <th class="d-none"></th>
       <th></th>
       <th></th>
     </tr>
@@ -46,24 +46,24 @@
         <td class='gwgroup'>{{ row.id|noneFilter() }}</td>
         <td class='name'>{{ row.description|attrFilter('name')|noneFilter() }}</td>
         <td class='gwlist'>{{ row.gwlist|noneFilter() }}</td>
-        <td class='authtype hide'>{{ row.r_username|noneFilter() }}</td>
-        <td class='r_username hide'>{{ row.r_username|noneFilter() }}</td>
+        <td class='authtype d-none'>{{ row.r_username|noneFilter() }}</td>
+        <td class='r_username d-none'>{{ row.r_username|noneFilter() }}</td>
         {# carriergroups.js reads these cells by position: keep the cell, empty it for non-admins #}
-        <td class='auth_password hide'>{% if 'dsip_admin' in user_groups %}{{ row.auth_password|noneFilter() }}{% endif %}</td>
-        <td class='auth_domain hide'>{{ row.r_domain|noneFilter() }}</td>
-        <td class='auth_username hide'>{{ row.auth_username|noneFilter() }}</td>
-        <td class='auth_proxy hide'>{{ row.auth_proxy|noneFilter() }}</td>
-        <td class='lb_enabled hide'>{{ row.lb_enabled|noneFilter() }}</td>
+        <td class='auth_password d-none'>{% if 'dsip_admin' in user_groups %}{{ row.auth_password|noneFilter() }}{% endif %}</td>
+        <td class='auth_domain d-none'>{{ row.r_domain|noneFilter() }}</td>
+        <td class='auth_username d-none'>{{ row.auth_username|noneFilter() }}</td>
+        <td class='auth_proxy d-none'>{{ row.auth_proxy|noneFilter() }}</td>
+        <td class='lb_enabled d-none'>{{ row.lb_enabled|noneFilter() }}</td>
         <td>
-          <p data-placement="top" data-toggle="tooltip" title="Edit">
-            <button id="open-Update" class="open-Update btn btn-primary btn-xs" data-title="Edit" data-toggle="modal"
-                    data-target="#edit-group"><span class="glyphicon glyphicon-pencil"></span></button>
+          <p data-bs-placement="top" data-bs-toggle="tooltip" title="Edit">
+            <button id="open-Update" class="open-Update btn btn-primary btn-sm" data-title="Edit" data-bs-toggle="modal"
+                    data-bs-target="#edit-group"><i class="ti ti-pencil"></i></button>
           </p>
         </td>
         <td>
-          <p data-placement="top" data-toggle="tooltip" title="Delete">
-            <button id="open-Delete" class="open-Delete btn btn-danger btn-xs" data-title="Delete" data-toggle="modal"
-                    data-target="#delete-group"><span class="glyphicon glyphicon-trash"></span></button>
+          <p data-bs-placement="top" data-bs-toggle="tooltip" title="Delete">
+            <button id="open-Delete" class="open-Delete btn btn-danger btn-sm" data-title="Delete" data-bs-toggle="modal"
+                    data-bs-target="#delete-group"><i class="ti ti-trash"></i></button>
           </p>
         </td>
       </tr>
@@ -76,8 +76,8 @@
 {% block edit_modal %}
   <!-- edit-endpoint modal -->
   <div class="modal-header">
-    <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-        class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
+    <button type="button" class="close" data-bs-dismiss="modal" aria-hidden="true"><i
+        class="ti ti-x" aria-hidden="true"></i></button>
     <h4 class="modal-title custom_align" id="Heading">Edit Your Carrier Detail</h4>
   </div>
 
@@ -109,15 +109,15 @@
                placeholder="The amount of traffic allocated to the carrier endpoint (outbound calls)">
       </div>
       <div class="form-group">
-        <select class="form-control media" name="media">
+        <select class="form-select media" name="media">
           <option value="proxy">Proxy (RTPEngine)</option>
           <option value="direct">Direct (Media Bypass)</option>
         </select>
       </div>
 
       <div class="modal-footer ">
-        <button type="submit" id="updateButton" class="btn btn-warning btn-lg" style="width: 100%;"><span
-            class="glyphicon glyphicon-ok-sign"></span> Update
+        <button type="submit" id="updateButton" class="btn btn-warning btn-lg" style="width: 100%;"><i
+            class="ti ti-circle-check"></i> Update
         </button>
       </div>
     </form>
@@ -128,8 +128,8 @@
 {% block add_modal %}
   <!-- add-endpoint modal -->
   <div class="modal-header">
-    <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-        class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
+    <button type="button" class="close" data-bs-dismiss="modal" aria-hidden="true"><i
+        class="ti ti-x" aria-hidden="true"></i></button>
     <h4 class="modal-title custom_align" id="Heading">Add New Carrier Detail</h4>
   </div>
 
@@ -160,15 +160,15 @@
                placeholder="The amount of traffic allocated to the carrier endpoint (outbound calls)">
       </div>
       <div class="form-group">
-        <select class="form-control media" name="media">
+        <select class="form-select media" name="media">
           <option value="proxy">Proxy (RTPEngine)</option>
           <option value="direct">Direct (Media Bypass)</option>
         </select>
       </div>
 
       <div class="modal-footer ">
-        <button type="submit" class="btn btn-success btn-lg" style="width: 100%;"><span
-            class="glyphicon glyphicon-ok-sign"></span> Add
+        <button type="submit" class="btn btn-success btn-lg" style="width: 100%;"><i
+            class="ti ti-circle-check"></i> Add
         </button>
       </div>
     </form>
@@ -179,8 +179,8 @@
 {% block delete_modal %}
   <!-- delete-endpoint modal -->
   <div class="modal-header">
-    <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-        class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
+    <button type="button" class="close" data-bs-dismiss="modal" aria-hidden="true"><i
+        class="ti ti-x" aria-hidden="true"></i></button>
     <h4 class="modal-title custom_align" id="Heading">Delete this entry</h4>
   </div>
 
@@ -193,14 +193,14 @@
       <input type="hidden" class="gwgroup" name="gwgroup" value="{{ gwgroup|noneFilter() }}">
       <input type="hidden" class="related_rules" name="related_rules">
 
-      <div class="alert alert-danger"><span class="glyphicon glyphicon-warning-sign"></span> Are you sure you want
+      <div class="alert alert-danger"><i class="ti ti-alert-triangle"></i> Are you sure you want
         to delete this Record?
       </div>
 
       <div class="modal-footer ">
-        <button type="submit" class="btn btn-success"><span class="glyphicon glyphicon-ok-sign"></span> Yes</button>
-        <button type="button" class="btn btn-default" data-dismiss="modal"><span
-            class="glyphicon glyphicon-remove"></span> No
+        <button type="submit" class="btn btn-success"><i class="ti ti-circle-check"></i> Yes</button>
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i
+            class="ti ti-x"></i> No
         </button>
       </div>
     </form>
@@ -215,8 +215,8 @@
       <div class="modal-content">
 
         <div class="modal-header">
-          <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-              class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
+          <button type="button" class="close" data-bs-dismiss="modal" aria-hidden="true"><i
+              class="ti ti-x" aria-hidden="true"></i></button>
           <h4 class="modal-title custom_align" id="Heading">Edit Your Carrier Group</h4>
         </div>
 
@@ -226,23 +226,23 @@
             <!-- nav tabs -->
             <div id="carrier-nav" class="navbar">
               <ul class="nav nav-tabs">
-                <li role="presentation" class="nav-item">
+                <li role="presentation" class="nav-item nav-item">
                   <a href="#" name="auth-toggle" data-type="toggle" class="nav-link">Auth</a>
                 </li>
-                <li role="presentation" class="nav-item">
+                <li role="presentation" class="nav-item nav-item">
                   <a href="#" name="config-toggle" data-type="toggle" class="nav-link">Config</a>
                 </li>
-                <li role="presentation" class="nav-item">
+                <li role="presentation" class="nav-item nav-item">
                   <a href="#" name="carriers-toggle" data-type="toggle" class="nav-link">Endpoints</a>
                 </li>
-                {#              <li role="presentation" class="nav-item">#}
+                {#              <li role="presentation" class="nav-item nav-item">#}
                 {#                <a href="/carriers" name="carriers-link" data-type="link" class="nav-link">Endpoints</a>#}
                 {#              </li>#}
               </ul>
             </div>
 
             <!-- config form -->
-            <div class="hidden" name="config-toggle" style="padding-top: 15px;">
+            <div class="d-none" name="config-toggle" style="padding-top: 15px;">
 
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
               <input type="hidden" class="gwgroup" name="gwgroup">
@@ -255,36 +255,37 @@
               </div>
 
               <div class="form-group">
+                <!-- no wrapping <label> (double-toggles) and no data-toggle="toggle"
+                     (auto-init throws while hidden); carriergroups.js initializes
+                     this toggle when the Config tab is shown -->
                 <div class="checkbox">
-                  <label class="label-toggle">
-                    <input class="toggle-loadbalancing" type="checkbox" data-toggle="toggle" value="1"
-                           data-on="<span class='icon-load_balance'></span> Enabled"
-                           data-off="<span class='icon-load_balance'></span> Disabled"
-                           data-width="125px">
-                    Load Balancing
-                  </label>
+                  <input class="toggle-loadbalancing" type="checkbox" value="1"
+                         data-on="<span class='icon-load_balance'></span> Enabled"
+                         data-off="<span class='icon-load_balance'></span> Disabled"
+                         data-width="125px">
+                  <span class="label-toggle ms-2">Load Balancing</span>
                 </div>
                 <input class="lb_enabled" type="hidden" name="lb_enabled" value="0">
               </div>
             </div>
 
             <!-- auth form -->
-            <div class="hidden" name="auth-toggle">
+            <div class="d-none" name="auth-toggle">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
               <input type="hidden" class="gwgroup" name="gwgroup">
               <input type="hidden" class="name" name="name">
               <input type="hidden" class="gwlist" name="gwlist">
 
-              <div class="form-group">
+              <div class="form-group" style="padding-top: 15px;">
                 <div class="authoptions radio">
                   <label><input type="radio" data-toggle="ip_enabled" class="authtype" name="authtype" value="ip"
-                                checked>IP Auth</label>
+                                checked>&nbsp;IP Auth</label>
                   <label><input type="radio" data-toggle="userpwd_enabled" class="authtype" name="authtype"
-                                value="userpwd">Username/Password Auth</label>
+                                value="userpwd">&nbsp;Username/Password Auth</label>
                 </div>
               </div>
 
-              <div class="form-group hidden" id="userpwd_enabled" name="userpwd_enabled" value="0">
+              <div class="form-group d-none" id="userpwd_enabled" name="userpwd_enabled" value="0">
                 <p>Please enter the registration username and password provided by the carrier.</p>
                 <div class="form-group">
                   <input class="form-control r_username" type="text" name="r_username"
@@ -314,12 +315,12 @@
               </div>
             </div>
             <!-- carriers table -->
-            <div class="hidden" name="carriers-toggle">
+            <div class="d-none" name="carriers-toggle">
               <div class="wrapper-horizontal edge-centered">
 
                 <div class="tableAddButton">
-                  <button id='open-CarrierAdd' class='btn btn-success btn-md' data-title="Add" data-toggle="modal"
-                          data-target="#add"> Add
+                  <button id='open-CarrierAdd' class='btn btn-success btn-md' data-title="Add" data-bs-toggle="modal"
+                          data-bs-target="#add"> Add
                   </button>
                 </div>
 
@@ -327,16 +328,16 @@
                 </div>
               </div>
 
-              <div id="carriers-table" class="table-responsive">
-                <div id="carriers-loading wrapper-vertical centered">
+              <div id="carriers-table" class="table-responsive w-100">
+                <div id="carriers-loading" class="wrapper-vertical centered">
                   <div class="spinner spinner-circle"></div>
                   <h5>Loading Your Carriers..</h5>
                 </div>
               </div>
             </div>
             <div class="modal-footer ">
-              <button type="submit" id="updateGroupButton" class="btn btn-warning btn-lg" style="width: 100%;"><span
-                  class="glyphicon glyphicon-ok-sign"></span> Update
+              <button type="submit" id="updateGroupButton" class="btn btn-warning btn-lg" style="width: 100%;"><i
+                  class="ti ti-circle-check"></i> Update
               </button>
             </div>
           </form>
@@ -353,8 +354,8 @@
       <div class="modal-content">
 
         <div class="modal-header">
-          <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-              class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
+          <button type="button" class="close" data-bs-dismiss="modal" aria-hidden="true"><i
+              class="ti ti-x" aria-hidden="true"></i></button>
           <h4 class="modal-title custom_align" id="Heading">Add New Carrier Group</h4>
         </div>
 
@@ -370,14 +371,15 @@
             </div>
 
             <div class="form-group">
+              <!-- no wrapping <label> (double-toggles) and no data-toggle="toggle"
+                   (auto-init throws while hidden); carriergroups.js initializes
+                   this toggle when the Config tab is shown -->
               <div class="checkbox">
-                <label class="label-toggle">
-                  <input class="toggle-loadbalancing" type="checkbox" data-toggle="toggle" value="1"
-                         data-on="<span class='icon-load_balance'></span> Enabled"
-                         data-off="<span class='icon-load_balance'></span> Disabled"
-                         data-width="125px">
-                  Load Balancing
-                </label>
+                <input class="toggle-loadbalancing" type="checkbox" value="1"
+                       data-on="<span class='icon-load_balance'></span> Enabled"
+                       data-off="<span class='icon-load_balance'></span> Disabled"
+                       data-width="125px">
+                <span class="label-toggle ms-2">Load Balancing</span>
               </div>
               <input class="lb_enabled" type="hidden" name="lb_enabled" value="0">
             </div>
@@ -389,7 +391,7 @@
               </select>
             </div>
 
-            <div class="form-group plugin_creds hidden" id="plugin_creds" name="plugin_creds" value="0">
+            <div class="form-group plugin_creds d-none" id="plugin_creds" name="plugin_creds" value="0">
               <p>Please enter the plugin credentials.</p>
               <div class="form-group">
                 <input class="form-control plugin_account_sid" id="plugin_account_sid" type="text"
@@ -405,14 +407,14 @@
 
             <div class="form-group">
               <div class="authoptions radio">
-                <label><input type="radio" data-toggle="ip_enabled" class="authtype" name="authtype" value="ip" checked>IP
+                <label><input type="radio" data-toggle="ip_enabled" class="authtype" name="authtype" value="ip" checked>&nbsp;IP
                   Auth</label>
                 <label><input type="radio" data-toggle="userpwd_enabled" class="authtype" name="authtype"
-                              value="userpwd">Username/Password Auth</label>
+                              value="userpwd">&nbsp;Username/Password Auth</label>
               </div>
             </div>
 
-            <div class="form-group hidden" id="userpwd_enabled" name="userpwd_enabled" value="0">
+            <div class="form-group d-none" id="userpwd_enabled" name="userpwd_enabled" value="0">
               <p>Please enter the registration username and password provided by the carrier.</p>
               <div class="form-group">
                 <input class="form-control r_username" type="text" name="r_username"
@@ -442,8 +444,8 @@
             </div>
 
             <div class="modal-footer ">
-              <button type="submit" id="addButton" class="btn btn-lg btn-primary" style="width: 100%;"><span
-                  class="glyphicon glyphicon-ok-sign"></span> Add
+              <button type="submit" id="addButton" class="btn btn-lg btn-success" style="width: 100%;"><i
+                  class="ti ti-circle-check"></i> Add
               </button>
             </div>
           </form>
@@ -460,8 +462,8 @@
       <div class="modal-content">
 
         <div class="modal-header">
-          <button type="button" class="close" data-dismiss="modal" aria-hidden="true"><span
-              class="glyphicon glyphicon-remove" aria-hidden="true"></span></button>
+          <button type="button" class="close" data-bs-dismiss="modal" aria-hidden="true"><i
+              class="ti ti-x" aria-hidden="true"></i></button>
           <h4 class="modal-title custom_align" id="Heading">Delete this entry</h4>
         </div>
 
@@ -472,15 +474,15 @@
             <input type="hidden" class="name" name="name">
             <input type="hidden" class="gwlist" name="gwlist">
 
-            <div class="alert alert-danger"><span class="glyphicon glyphicon-warning-sign"></span> Are you sure you want
+            <div class="alert alert-danger"><i class="ti ti-alert-triangle"></i> Are you sure you want
               to delete all endpoints in this group?
             </div>
 
             <div class="modal-footer ">
-              <button type="submit" class="btn btn-success"><span class="glyphicon glyphicon-ok-sign"></span> Yes
+              <button type="submit" class="btn btn-success"><i class="ti ti-circle-check"></i> Yes
               </button>
-              <button type="button" class="btn btn-default" data-dismiss="modal"><span
-                  class="glyphicon glyphicon-remove"></span> No
+              <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i
+                  class="ti ti-x"></i> No
               </button>
             </div>
           </form>
