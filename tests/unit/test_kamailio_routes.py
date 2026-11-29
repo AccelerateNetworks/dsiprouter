@@ -517,6 +517,9 @@ class MediaAndRouting(unittest.TestCase):
                 answer = extract_route(text, 'RTPENGINEANSWER')
                 self.assertLess(answer.index(RTPE_GATE), answer.index(check))
                 self.assertLess(answer.index(check), answer.index('if (!rtpengine_answer('))
+                delete = extract_route(text, 'RTPENGINEDELETE')
+                self.assertLess(delete.index(RTPE_GATE), delete.index(check))
+                self.assertLess(delete.index(check), delete.index('rtpengine_delete('))
 
     def test_sbc_media_transport_never_null(self):
         route = extract_route(SBC, 'SET_DST_MEDIA')

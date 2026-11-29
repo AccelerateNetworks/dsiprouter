@@ -73,13 +73,13 @@ if compgen -G "$PATCHES/*.patch" >/dev/null; then
     done
     if [[ -n "$patch_lines" ]]; then
         if (( $# > 0 )); then
-            DIFF=$(git log --format= -p -U0 "$1" -- . "$SELF")
+            DIFF=$(git log --format= -p -U0 --src-prefix=a/ --dst-prefix=b/ "$1" -- . "$SELF")
         else
-            DIFF=$(git diff --cached -U0 -- . "$SELF")
+            DIFF=$(git diff --cached -U0 --src-prefix=a/ --dst-prefix=b/ -- . "$SELF")
         fi
         # added lines, trimmed like the patch lines, as "file<TAB>line"
         by_file=$(printf '%s\n' "$DIFF" | awk '
-            /^\+\+\+ / { f = substr($0, 7); next }
+            /^\+\+\+ (b\/|\/dev\/null)/ { f = substr($0, 7); next }
             /^\+/ { l = substr($0, 2); sub(/^[[:space:]]+/, "", l); sub(/[[:space:]]+$/, "", l); print f "\t" l }')
         hits=$(awk 'NR == FNR { p[$0] = 1; next }
                     { i = index($0, "\t"); if (substr($0, i + 1) in p) print substr($0, 1, i - 1) }' \
