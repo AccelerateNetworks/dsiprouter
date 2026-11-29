@@ -27,12 +27,14 @@ function install() {
     systemctl unmask dnsmasq.service
 
     # configure dnsmasq systemd service
+    mkdir -p /etc/systemd/system/dnsmasq.service.d/
     if (( ${DISTRO_VER} > 7 )); then
-        cp -f ${DSIP_PROJECT_DIR}/dnsmasq/systemd/dnsmasq-v2.service /lib/systemd/system/dnsmasq.service
+        cp -f ${DSIP_PROJECT_DIR}/dnsmasq/systemd/dnsmasq-v2.service /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
     else
-        cp -f ${DSIP_PROJECT_DIR}/dnsmasq/systemd/dnsmasq-v3.service /lib/systemd/system/dnsmasq.service
+        cp -f ${DSIP_PROJECT_DIR}/dnsmasq/systemd/dnsmasq-v3.service /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
     fi
-    chmod 644 /lib/systemd/system/dnsmasq.service
+    chmod 755 /etc/systemd/system/dnsmasq.service.d/
+    chmod 644 /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
     systemctl daemon-reload
     systemctl enable dnsmasq
 
@@ -77,7 +79,9 @@ function uninstall {
     fi
 
     # remove systemd service configs
-    rm -rf /etc/systemd/system/dnsmasq.service.d/
+    rm -f /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
+    rmdir --ignore-fail-on-non-empty /etc/systemd/system/dnsmasq.service.d/ 2>/dev/null
+    systemctl daemon-reload
 
     # remove our NetworkManager configurations
     rm -f /etc/NetworkManager/conf.d/99-dsiprouter.conf

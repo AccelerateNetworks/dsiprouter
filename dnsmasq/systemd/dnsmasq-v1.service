@@ -1,12 +1,8 @@
 [Unit]
 Description=dnsmasq - A lightweight DHCP and caching DNS server
-Requires=
 Requires=basic.target network.target
-After=
 After=network.target network-online.target basic.target
-Wants=
 Wants=nss-lookup.target
-Before=
 Before=nss-lookup.target
 DefaultDependencies=no
 
@@ -37,5 +33,4 @@ ExecReload=
 ExecReload=/bin/kill -HUP $MAINPID
 
 [Install]
-WantedBy=
 WantedBy=multi-user.target

@@ -1,11 +1,8 @@
 [Unit]
 Description=Kamailio - the Open Source SIP Server
-Requires=
 Requires=basic.target network.target
-After=
 After=network.target network-online.target systemd-journald.socket basic.target
 After=rsyslog.service dnsmasq.service mariadb.service rtpengine.service
-Wants=
 Wants=mariadb.service
 DefaultDependencies=no
 
@@ -36,5 +33,4 @@ RuntimeDirectoryMode=0770
 AmbientCapabilities=
 
 [Install]
-WantedBy=
 WantedBy=multi-user.target

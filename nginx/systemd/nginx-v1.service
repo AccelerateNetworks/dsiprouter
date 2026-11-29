@@ -4,11 +4,8 @@
 [Unit]
 Description=A high performance web server and a reverse proxy server
 Documentation=man:nginx(8)
-Requires=
 Requires=basic.target network.target
-Wants=
 Wants=nginx-watcher.path
-After=
 After=network.target network-online.target basic.target nss-lookup.target remote-fs.target
 DefaultDependencies=no
 
@@ -29,5 +26,4 @@ KillMode=mixed
 Restart=on-failure
 
 [Install]
-WantedBy=
 WantedBy=multi-user.target

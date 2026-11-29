@@ -29,9 +29,9 @@ function install() {
 
     # configure dnsmasq systemd service
     mkdir -p /etc/systemd/system/dnsmasq.service.d/
-    cp -f ${DSIP_PROJECT_DIR}/dnsmasq/systemd/dnsmasq-v1.service /etc/systemd/system/dnsmasq.service.d/override.conf
+    cp -f ${DSIP_PROJECT_DIR}/dnsmasq/systemd/dnsmasq-v1.service /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
     chmod 755 /etc/systemd/system/dnsmasq.service.d/
-    chmod 644 /etc/systemd/system/dnsmasq.service.d/override.conf
+    chmod 644 /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
     systemctl daemon-reload
     systemctl enable dnsmasq
 
@@ -84,7 +84,9 @@ function uninstall() {
     apt-get remove -y --purge dnsmasq
 
     # remove systemd service configs
-    rm -rf /etc/systemd/system/dnsmasq.service.d/
+    rm -f /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
+    rmdir --ignore-fail-on-non-empty /etc/systemd/system/dnsmasq.service.d/ 2>/dev/null
+    systemctl daemon-reload
 
     # remove our systemd-resolved configurations
     rm -f /etc/systemd/resolved.conf.d/99-dsiprouter.conf
