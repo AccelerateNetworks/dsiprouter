@@ -58,5 +58,16 @@ class UacTargetChanges(unittest.TestCase):
         self.assertIn('http_exceptions.Forbidden(', block)
 
 
+class ApiCallersGetTheError(unittest.TestCase):
+
+    def test_errors_raised_for_api_callers(self):
+        """PUT /api/v1/carriergroups passes data: a 403 must reach showApiError,
+        not come back as an HTML error page used as the new group id."""
+        src = open(os.path.join(GUI, 'modules', 'api', 'carriergroups', 'functions.py')).read()
+        body = src[src.index('def addUpdateCarrierGroups'):src.index('def displayCarriers')]
+        handlers = body[body.index('except sql_exceptions.SQLAlchemyError'):]
+        self.assertEqual(handlers.count('if data is not None:\n            raise'), 3)
+
+
 if __name__ == '__main__':
     unittest.main()
