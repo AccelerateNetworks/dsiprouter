@@ -144,9 +144,9 @@ EOF
 
     # Configure Kamailio systemd service
     mkdir -p /etc/systemd/system/kamailio.service.d/
-    cp -f ${DSIP_PROJECT_DIR}/kamailio/systemd/kamailio-v2.service /etc/systemd/system/kamailio.service.d/override.conf
+    cp -f ${DSIP_PROJECT_DIR}/kamailio/systemd/kamailio-v2.service /etc/systemd/system/kamailio.service.d/00-dsiprouter.conf
     chmod 755 /etc/systemd/system/kamailio.service.d/
-    chmod 644 /etc/systemd/system/kamailio.service.d/override.conf
+    chmod 644 /etc/systemd/system/kamailio.service.d/00-dsiprouter.conf
     systemctl daemon-reload
     systemctl enable kamailio
 
@@ -277,7 +277,9 @@ function uninstall() {
     firewall-cmd --reload
 
     # Remove systemd service files
-    rm -rf /etc/systemd/system/kamailio.service.d/
+    rm -f /etc/systemd/system/kamailio.service.d/00-dsiprouter.conf
+    rmdir --ignore-fail-on-non-empty /etc/systemd/system/kamailio.service.d/ 2>/dev/null
+    systemctl daemon-reload
 
     # Remove kamailio Logging
     rm -f /etc/rsyslog.d/kamailio.conf

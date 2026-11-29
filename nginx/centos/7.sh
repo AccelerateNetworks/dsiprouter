@@ -121,13 +121,13 @@ function install {
     # configure nginx systemd service
     mkdir -p /etc/systemd/system/nginx.service.d/
     cp -f ${DSIP_PROJECT_DIR}/nginx/systemd/nginx-stop.sh /usr/sbin/nginx-stop
-    cp -f ${DSIP_PROJECT_DIR}/nginx/systemd/nginx-v1.service /etc/systemd/system/nginx.service.d/override.conf
+    cp -f ${DSIP_PROJECT_DIR}/nginx/systemd/nginx-v1.service /etc/systemd/system/nginx.service.d/00-dsiprouter.conf
     cp -f ${DSIP_PROJECT_DIR}/nginx/systemd/nginx-watcher-v1.service /lib/systemd/system/nginx-watcher.service
     perl -p \
         -e "s%PathChanged\=.*%PathChanged=${DSIP_CERTS_DIR}/%;" \
         ${DSIP_PROJECT_DIR}/nginx/systemd/nginx-watcher.path >/lib/systemd/system/nginx-watcher.path
     chmod 755 /etc/systemd/system/nginx.service.d/
-    chmod 644 /etc/systemd/system/nginx.service.d/override.conf
+    chmod 644 /etc/systemd/system/nginx.service.d/00-dsiprouter.conf
     chmod 644 /lib/systemd/system/nginx-watcher.service
     chmod 644 /lib/systemd/system/nginx-watcher.path
     systemctl daemon-reload
@@ -144,7 +144,8 @@ function uninstall() {
 
     # remove nginx systemd service
     rm -f /usr/sbin/nginx-stop
-    rm -rf /etc/systemd/system/nginx.service.d/
+    rm -f /etc/systemd/system/nginx.service.d/00-dsiprouter.conf
+    rmdir --ignore-fail-on-non-empty /etc/systemd/system/nginx.service.d/ 2>/dev/null
     rm -f /lib/systemd/system/nginx-watcher.service
     rm -f /lib/systemd/system/nginx-watcher.path
     systemctl daemon-reload
