@@ -256,17 +256,24 @@ def addUpdateCarrierGroups(data=None):
         error = "db"
         db.rollback()
         db.flush()
+        # an API caller (data given) answers with its own error response
+        if data is not None:
+            raise
         return showError(type=error)
     except http_exceptions.HTTPException as ex:
         debugException(ex)
         db.rollback()
         db.flush()
+        if data is not None:
+            raise
         return showError(type='http', code=ex.code, msg=ex.description)
     except Exception as ex:
         debugException(ex)
         error = "server"
         db.rollback()
         db.flush()
+        if data is not None:
+            raise
         return showError(type=error)
     finally:
         db.close()
