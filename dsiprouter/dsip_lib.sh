@@ -728,15 +728,18 @@ function ipv4AddrInSubnet() {
     if ! ipv4Test "$IP_ADDR" || ! ipv4Test "$NETWORK"; then
         return 2
     fi
-    if (( $PREFIX < 0 || $PREFIX > 32 )); then
+    # digits only: anything else would be evaluated by bash arithmetic below
+    if ! [[ "$PREFIX" =~ ^[0-9]{1,2}$ ]] || (( 10#$PREFIX > 32 )); then
         return 2
     fi
+    PREFIX=$((10#$PREFIX))
 
-    # convert IP addresses to integers
+    # convert IP addresses to integers (10#: ipv4Test allows leading zeros, e.g. 08)
+    local OCT1 OCT2 OCT3 OCT4
     IFS='.' read -r OCT1 OCT2 OCT3 OCT4 <<<"$IP_ADDR"
-    local IP_INT=$(((OCT1 << 24) + (OCT2 << 16) + (OCT3 << 8) + OCT4))
+    local IP_INT=$(((10#$OCT1 << 24) + (10#$OCT2 << 16) + (10#$OCT3 << 8) + 10#$OCT4))
     IFS='.' read -r OCT1 OCT2 OCT3 OCT4 <<<"$NETWORK"
-    local NET_INT=$(((OCT1 << 24) + (OCT2 << 16) + (OCT3 << 8) + OCT4))
+    local NET_INT=$(((10#$OCT1 << 24) + (10#$OCT2 << 16) + (10#$OCT3 << 8) + 10#$OCT4))
 
     # check if conversion was successful
     if [[ -z "$IP_INT" || -z "$NET_INT" ]]; then
@@ -774,7 +777,7 @@ export -f getPhysicalIfaces
 #       this will fail if the internal IP is not assigned to the default interface/default route
 #       not sure what networking scenarios that would be useful for, the community should provide us feedback on this
 function getInternalIP() {
-    local INTERNAL_IP=""
+    local INTERNAL_IP="" INTERFACE=""
 
     case "$1" in
         -4)
@@ -797,20 +800,26 @@ function getInternalIP() {
 		INTERFACE=$(ip -4 route show default | head -1 | awk '{print $5}')
     fi
 
+    # no default interface: print nothing (ip addr show "" would list every
+    # interface and could return 127.0.0.1 from lo)
+    if [[ -z "$INTERFACE" ]]; then
+        return 0
+    fi
+
     # Get the ip address without depending on DNS
     if (( ${IPV4_ENABLED} == 1 )); then
         # use the source address for routes out of the default interface, it may have multiple addresses
         # this is a routing table lookup only, no packets are sent
-        INTERNAL_IP=$(ip -4 route get $GOOGLE_DNS_IPV4 oif $INTERFACE 2>/dev/null | head -1 | grep -oP 'src \K([^\s]+)')
+        INTERNAL_IP=$(ip -4 route get $GOOGLE_DNS_IPV4 oif "$INTERFACE" 2>/dev/null | head -1 | grep -oP 'src \K([^\s]+)')
         if [[ -z "$INTERNAL_IP" ]]; then
-            INTERNAL_IP=$(ip addr show $INTERFACE | grep 'inet ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
+            INTERNAL_IP=$(ip -4 addr show "$INTERFACE" | grep 'inet ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
         fi
     fi
 
     if (( ${IPV6_ENABLED} == 1 )) && [[ -z "$INTERNAL_IP" ]]; then
         # Marked for removal because it depends on DNS
         #INTERNAL_IP=$(ip -6 route get $GOOGLE_DNS_IPV6 2>/dev/null | head -1 | grep -oP 'src \K([^\s]+)')
-		INTERNAL_IP=$(ip addr show $INTERFACE | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
+		INTERNAL_IP=$(ip -6 addr show "$INTERFACE" scope global | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
     fi
 
     printf '%s' "$INTERNAL_IP"
@@ -823,7 +832,7 @@ export -f getInternalIP
 # notes: prints ip, or empty string if not available
 # notes: tries ipv4 first then ipv6
 function getIP() {
-    local IP=""
+    local IP="" INTERFACE=""
 
     case "$1" in
         -4)
@@ -851,11 +860,11 @@ function getIP() {
 
     # Get the ip address without depending on DNS
     if (( ${IPV4_ENABLED} == 1 )); then
-		IP=$(ip -4 address show $INTERFACE | grep 'inet ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
+		IP=$(ip -4 address show "$INTERFACE" | grep 'inet ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
     fi
 
     if (( ${IPV6_ENABLED} == 1 )) && [[ -z "$IP" ]]; then
-		IP=$(ip -6 address show $INTERFACE scope global | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
+		IP=$(ip -6 address show "$INTERFACE" scope global | grep 'inet6 ' | awk '{print $2}' | cut -f1 -d'/' | head -1)
     fi
 
     echo "$IP"
@@ -993,11 +1002,11 @@ function getInternalCIDR() {
     if (( ${IPV4_ENABLED} == 1 )); then
         # use the default IPv4 interface if not given
         if [[ -z "$INTERFACE" ]]; then
-            INTERFACE=$(ip -4 route list scope global 2>/dev/null | perl -e 'while (<>) { if (s%^(?:0\.0\.0\.0|default).*dev (\w+).*$%\1%) { print; exit; } }')
+            INTERFACE=$(ip -4 route list scope global 2>/dev/null | perl -e 'while (<>) { if (s%^(?:0\.0\.0\.0|default).*dev (\S+).*$%\1%) { print; exit; } }')
             INT_IP=$(getInternalIP -4)
         fi
         # select the subnet of the internal IP if the interface has multiple addresses, otherwise the first one
-        CIDR=$(ip -4 address show "$INTERFACE" | awk -v ip="$INT_IP" '$1 == "inet" { if (first == "") first = $2; if (index($2, ip "/") == 1) { print $2; found = 1; exit } } END { if (!found) print first }')
+        [[ -n "$INTERFACE" ]] && CIDR=$(ip -4 address show "$INTERFACE" | awk -v ip="$INT_IP" '$1 == "inet" { if (first == "") first = $2; if (index($2, ip "/") == 1) { print $2; found = 1; exit } } END { if (!found) print first }')
         if [[ -n "$CIDR" ]]; then
             INT_IP=$(cut -s -d'/' -f1 <<<"$CIDR")
             # some administrators will manage network routes external to the system and assign a /32 address to the interface
@@ -1017,7 +1026,7 @@ function getInternalCIDR() {
     if (( ${IPV6_ENABLED} == 1 )) && [[ -z "$CIDR" ]]; then
         # use the default IPv6 interface if not given
         if [[ -z "$INTERFACE" ]]; then
-            INTERFACE=$(ip -6 route list scope global 2>/dev/null | perl -e 'while (<>) { if (s%^(?:::/0|default).*dev (\w+).*$%\1%) { print; exit; } }')
+            INTERFACE=$(ip -6 route list scope global 2>/dev/null | perl -e 'while (<>) { if (s%^(?:::/0|default).*dev (\S+).*$%\1%) { print; exit; } }')
         fi
         # TODO: check for /128 addresses (similar to above for ipv4 addresses)
         if [[ -n "$INTERFACE" ]]; then
