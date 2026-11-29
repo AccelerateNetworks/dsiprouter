@@ -92,6 +92,8 @@ function setStaticScriptSettings() {
     DSIP_PRIV_KEY="${DSIP_SYSTEM_CONFIG_DIR}/privkey"
     export DSIP_KAMAILIO_CONFIG_FILE="${DSIP_SYSTEM_CONFIG_DIR}/kamailio/kamailio.cfg"
     export DSIP_KAMAILIO_TLS_CONFIG_FILE="${DSIP_SYSTEM_CONFIG_DIR}/kamailio/tls.cfg"
+    # the file /etc/rtpengine/rtpengine.conf links to: edits go to it, not through the link
+    export DSIP_RTPENGINE_CONFIG_FILE="${DSIP_SYSTEM_CONFIG_DIR}/rtpengine/rtpengine.conf"
     export DSIP_CONFIG_FILE="${DSIP_SYSTEM_CONFIG_DIR}/gui/settings.py"
     # upgrades are run as root from these settings, they are kept apart from the config the dsiprouter user owns
     export DSIP_UPGRADE_CONFIG_FILE="${DSIP_SYSTEM_CONFIG_DIR}/upgrade_settings.py"
@@ -866,18 +868,16 @@ function renewSSLCert() {
                 fi
 
                 rm -f ${DSIP_CERTS_DIR}/dsiprouter*
-                cp -f /etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem ${DSIP_SSL_CERT}
-                cp -f /etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem ${DSIP_SSL_KEY}
+                # --remove-destination: never through a link put there since the rm (the dsiprouter user owns the dir)
+                cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem ${DSIP_SSL_CERT}
+                cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem ${DSIP_SSL_KEY}
             else
                 printerr "Failed renewing certificate for ${EXTERNAL_FQDN} using LetsEncrypt"
                 return 1
             fi
             ;;
         dSIPRouter)
-            openssl req -new -newkey rsa:4096 -x509 -sha256 -days 365 -nodes \
-                -out ${DSIP_SSL_CERT} \
-                -keyout ${DSIP_SSL_KEY} \
-                -subj "/C=US/ST=MI/L=Detroit/O=dSIPRouter/CN=${EXTERNAL_FQDN}"
+            createSelfSignedCert
             if (( $? != 0 )); then
                 printerr "Failed renewing self-signed certificate for ${EXTERNAL_FQDN}"
                 return 1
@@ -894,6 +894,24 @@ function renewSSLCert() {
     kamcmd tls.reload &&
     return 0 ||
     return 1
+}
+
+# usage:    createSelfSignedCert
+# notes:    the certs dir is owned by the dsiprouter user: openssl writes in a directory only root
+#           can use, the files are then copied in without following a link left in the certs dir
+function createSelfSignedCert() {
+    local TMP_DIR RET
+
+    TMP_DIR=$(mktemp -d) || return 1
+    openssl req -new -newkey rsa:4096 -x509 -sha256 -days 365 -nodes \
+        -out "${TMP_DIR}/cert.pem" \
+        -keyout "${TMP_DIR}/key.pem" \
+        -subj "/C=US/ST=MI/L=Detroit/O=dSIPRouter/CN=${EXTERNAL_FQDN}" &&
+    cp --remove-destination "${TMP_DIR}/cert.pem" "${DSIP_SSL_CERT}" &&
+    cp --remove-destination "${TMP_DIR}/key.pem" "${DSIP_SSL_KEY}"
+    RET=$?
+    rm -rf "$TMP_DIR"
+    return $RET
 }
 
 function configureSSL() {
@@ -923,14 +941,15 @@ function configureSSL() {
         --server https://acme-v02.api.letsencrypt.org/directory --force-renewal --preferred-chain "ISRG Root X1"
     if (( $? == 0 )); then
         rm -f ${DSIP_CERTS_DIR}/dsiprouter*
-        cp -f /etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem ${DSIP_SSL_CERT}
-        cp -f /etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem ${DSIP_SSL_KEY}
+        # --remove-destination: never through a link put there since the rm (the dsiprouter user owns the dir)
+        cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/fullchain.pem ${DSIP_SSL_CERT}
+        cp --remove-destination /etc/letsencrypt/live/${EXTERNAL_FQDN}/privkey.pem ${DSIP_SSL_KEY}
     else
         printwarn "Failed Generating Certs for ${EXTERNAL_FQDN} using LetsEncrypt"
 
         # Worst case, generate a Self-Signed Certificate
         printdbg "Generating dSIPRouter Self-Signed Certificates"
-        openssl req -new -newkey rsa:4096 -x509 -sha256 -days 365 -nodes -out ${DSIP_SSL_CERT} -keyout ${DSIP_SSL_KEY} -subj "/C=US/ST=MI/L=Detroit/O=dSIPRouter/CN=${EXTERNAL_FQDN}"
+        createSelfSignedCert
     fi
 
     # Add Nightly Cronjob to renew certs if not already there
@@ -1086,14 +1105,18 @@ function updateKamailioConfig() {
 
         local i=1
         for NODE in $KAM_DB_CLUSTER_NODES; do
-            KAM_DB_CLUSTER_CONNS+="modparam('db_cluster', 'connection', 'c${i}=>${KAM_DB_TYPE}://${KAM_DB_USER}:${KAM_DB_PASS}\\@${NODE}:${KAM_DB_PORT}/${KAM_DB_NAME}')\n"
+            KAM_DB_CLUSTER_CONNS+="modparam('db_cluster', 'connection', 'c${i}=>${KAM_DB_TYPE}://${KAM_DB_USER}:${KAM_DB_PASS}@${NODE}:${KAM_DB_PORT}/${KAM_DB_NAME}')"$'\n'
             KAM_DB_CLUSTER_MODES+="c${i}=9r9r;"
             i=$((i+1))
         done
         KAM_DB_CLUSTER_MODES="modparam('db_cluster', 'cluster', 'dbcluster=>${KAM_DB_CLUSTER_MODES}')"
 
-        perl -e "\$dbcluster='${KAM_DB_CLUSTER_CONNS}${KAM_DB_CLUSTER_MODES}';" \
-            -0777 -i -pe 's~(modparam\("db_cluster", "connection".*\s)+(modparam\("db_cluster", "cluster".*)~${dbcluster}~gm' ${DSIP_KAMAILIO_CONFIG_FILE}
+        # the DB settings come from settings.py, which the dsiprouter user can
+        # write: they reach perl as data (environment), never as code. (They
+        # were pasted into a single-quoted perl string before, which also left
+        # a literal \n and \@ in the config.)
+        asFileDirOwner "$DSIP_KAMAILIO_CONFIG_FILE" env DBCLUSTER="${KAM_DB_CLUSTER_CONNS}${KAM_DB_CLUSTER_MODES}" \
+            perl -0777 -i -pe 's~(modparam\("db_cluster", "connection".*\s)+(modparam\("db_cluster", "cluster".*)~$ENV{DBCLUSTER}~gm' "$DSIP_KAMAILIO_CONFIG_FILE"
     else
         local DBURL="${KAM_DB_TYPE}://${KAM_DB_USER}:${KAM_DB_PASS}@${KAM_DB_HOST}:${KAM_DB_PORT}/${KAM_DB_NAME}"
         setKamailioConfigDburl "DBURL" "${DBURL}" ${DSIP_KAMAILIO_CONFIG_FILE}
@@ -1122,6 +1145,9 @@ function updateKamailioConfig() {
 #            ${DSIP_KAMAILIO_TLS_CONFIG_FILE}
 #    fi
 
+
+    # the edits above ran as the owner of the config dir: put the kamailio group and modes back
+    updatePermissions -kamailio
     return 0
 }
 
@@ -1141,7 +1167,8 @@ function updateKamailioStartup {
 function generateRtpengineConfig() {
     mkdir -p ${BACKUPS_DIR}/rtpengine/
     cp -af ${DSIP_SYSTEM_CONFIG_DIR}/rtpengine/. ${BACKUPS_DIR}/rtpengine/ 2>/dev/null
-    cp -f ${DSIP_PROJECT_DIR}/rtpengine/configs/rtpengine.conf ${DSIP_SYSTEM_CONFIG_DIR}/rtpengine/
+    # --remove-destination: cp -f would write through a link the dsiprouter user left in its directory
+    cp --remove-destination ${DSIP_PROJECT_DIR}/rtpengine/configs/rtpengine.conf ${DSIP_SYSTEM_CONFIG_DIR}/rtpengine/
     ln -sft ${SYSTEM_RTPENGINE_CONFIG_DIR}/ ${DSIP_SYSTEM_CONFIG_DIR}/rtpengine/*
 }
 
@@ -1173,25 +1200,28 @@ function updateRtpengineConfig() {
         fi
     fi
 
-    setRtpengineConfigAttrib 'interface' "$INTERFACE" ${SYSTEM_RTPENGINE_CONFIG_FILE}
-    setRtpengineConfigAttrib 'port-min' "$RTP_PORT_MIN" ${SYSTEM_RTPENGINE_CONFIG_FILE}
-    setRtpengineConfigAttrib 'port-max' "$RTP_PORT_MAX" ${SYSTEM_RTPENGINE_CONFIG_FILE}
-    setRtpengineConfigAttrib 'homer' "${HOMER_HEP_HOST}:${HOMER_HEP_PORT}" ${SYSTEM_RTPENGINE_CONFIG_FILE}
+    setRtpengineConfigAttrib 'interface' "$INTERFACE" "$DSIP_RTPENGINE_CONFIG_FILE"
+    setRtpengineConfigAttrib 'port-min' "$RTP_PORT_MIN" "$DSIP_RTPENGINE_CONFIG_FILE"
+    setRtpengineConfigAttrib 'port-max' "$RTP_PORT_MAX" "$DSIP_RTPENGINE_CONFIG_FILE"
+    setRtpengineConfigAttrib 'homer' "${HOMER_HEP_HOST}:${HOMER_HEP_PORT}" "$DSIP_RTPENGINE_CONFIG_FILE"
 
     if [[ -n "$HOMER_ID" && "$HOMER_ID" != "None" ]]; then
-        setRtpengineConfigAttrib 'homer-id' "$HOMER_ID" ${SYSTEM_RTPENGINE_CONFIG_FILE}
+        setRtpengineConfigAttrib 'homer-id' "$HOMER_ID" "$DSIP_RTPENGINE_CONFIG_FILE"
     fi
 
     if [[ -n "$HOMER_HEP_HOST" && -n "$HOMER_HEP_PORT" ]]; then
-        enableRtpengineConfigAttrib 'homer' ${SYSTEM_RTPENGINE_CONFIG_FILE}
-        enableRtpengineConfigAttrib 'homer-protocol' ${SYSTEM_RTPENGINE_CONFIG_FILE}
-        enableRtpengineConfigAttrib 'homer-id' ${SYSTEM_RTPENGINE_CONFIG_FILE}
+        enableRtpengineConfigAttrib 'homer' "$DSIP_RTPENGINE_CONFIG_FILE"
+        enableRtpengineConfigAttrib 'homer-protocol' "$DSIP_RTPENGINE_CONFIG_FILE"
+        enableRtpengineConfigAttrib 'homer-id' "$DSIP_RTPENGINE_CONFIG_FILE"
     else
-        disableRtpengineConfigAttrib 'homer' ${SYSTEM_RTPENGINE_CONFIG_FILE}
-        disableRtpengineConfigAttrib 'homer-protocol' ${SYSTEM_RTPENGINE_CONFIG_FILE}
-        disableRtpengineConfigAttrib 'homer-id' ${SYSTEM_RTPENGINE_CONFIG_FILE}
+        disableRtpengineConfigAttrib 'homer' "$DSIP_RTPENGINE_CONFIG_FILE"
+        disableRtpengineConfigAttrib 'homer-protocol' "$DSIP_RTPENGINE_CONFIG_FILE"
+        disableRtpengineConfigAttrib 'homer-id' "$DSIP_RTPENGINE_CONFIG_FILE"
     fi
 
+
+    # the edits above ran as the owner of the config dir: put the rtpengine group and modes back
+    updatePermissions -rtpengine
     return 0
 }
 
@@ -1225,6 +1255,9 @@ function updateDnsConfig() {
     local DSIP_CLUSTER_ID=${DSIP_CLUSTER_ID:-$(getConfigAttrib 'DSIP_CLUSTER_ID' ${DSIP_CONFIG_FILE})}
     local DNS_CONFIG=""
 
+    # read from a file the dsiprouter user owns, used in SQL below
+    [[ "$DSIP_CLUSTER_ID" =~ ^[0-9]+$ ]] || DSIP_CLUSTER_ID=0
+
     # grab hosts from db
     # NOTE: we don't add IPV6 addresses here as it is not needed and would only add more traffic to DMQ replication
     local INTERNAL_CLUSTER_HOSTS=(
@@ -1236,26 +1269,28 @@ function updateDnsConfig() {
             -e "SELECT EXTERNAL_IP_ADDR FROM dsip_settings WHERE DSIP_CLUSTER_ID = ${DSIP_CLUSTER_ID};" 2>/dev/null)
     )
     local NUM_HOSTS=${#INTERNAL_CLUSTER_HOSTS[@]}
+    local i
 
     # only search through cluster hosts if we got results
     if (( ${NUM_HOSTS} > 0 )); then
         # find valid connections on dmq port:
         # try internal ip first and then external ip
         for i in $(seq 0 $((${NUM_HOSTS}-1))); do
-            if checkConn ${INTERNAL_CLUSTER_HOSTS[$i]} ${KAM_DMQ_PORT}; then
-                DNS_CONFIG+="${INTERNAL_CLUSTER_HOSTS[$i]} local.cluster\n"
-            elif checkConn ${EXTERNAL_CLUSTER_HOSTS[$i]} ${KAM_DMQ_PORT}; then
-                DNS_CONFIG+="${EXTERNAL_CLUSTER_HOSTS[$i]} local.cluster\n"
+            # the DB rows are written through the GUI: only IPv4 addresses reach /etc/hosts
+            if ipv4Test "${INTERNAL_CLUSTER_HOSTS[$i]}" && checkConn ${INTERNAL_CLUSTER_HOSTS[$i]} ${KAM_DMQ_PORT}; then
+                DNS_CONFIG+="${INTERNAL_CLUSTER_HOSTS[$i]} local.cluster"$'\n'
+            elif ipv4Test "${EXTERNAL_CLUSTER_HOSTS[$i]}" && checkConn ${EXTERNAL_CLUSTER_HOSTS[$i]} ${KAM_DMQ_PORT}; then
+                DNS_CONFIG+="${EXTERNAL_CLUSTER_HOSTS[$i]} local.cluster"$'\n'
             fi
         done
     # otherwise make sure local node is resolvable when querying cluster
     else
-        DNS_CONFIG+="${INTERNAL_IP_ADDR} local.cluster\n"
+        ipv4Test "$INTERNAL_IP_ADDR" && DNS_CONFIG+="${INTERNAL_IP_ADDR} local.cluster"$'\n'
     fi
 
-    # update hosts file
-    perl -e "\$cluster_hosts=\"${DNS_CONFIG}\";" \
-        -0777 -i -pe 's|(#+DSIP_CONFIG_START).*?(#+DSIP_CONFIG_END)|\1\n${cluster_hosts}\2|gms' /etc/hosts
+    # update hosts file (the hosts as data, never as perl code: they came from the DB)
+    CLUSTER_HOSTS="$DNS_CONFIG" \
+        perl -0777 -i -pe 's|(#+DSIP_CONFIG_START).*?(#+DSIP_CONFIG_END)|$1\n$ENV{CLUSTER_HOSTS}$2|gms' /etc/hosts
 
     # tell dnsmasq to reload configs
     if [ -f /run/dnsmasq/dnsmasq.pid ]; then
@@ -1270,12 +1305,14 @@ function updateDnsConfig() {
 }
 
 function updateCACertsDir() {
-    awk -v dsip_certs_dir="${DSIP_CERTS_DIR}" \
+    # the CA list and the ca dir are the dsiprouter user's: read, split and
+    # hashed as the owner of the ca dir, so root follows no link there
+    asFileDirOwner "${DSIP_CERTS_DIR}/ca/." awk -v dsip_certs_dir="${DSIP_CERTS_DIR}" \
         'BEGIN {c=0;}
         /BEGIN CERT/{c++} {
             print > dsip_certs_dir "/ca/cert." c ".pem"
-        }' <${DSIP_SSL_CA} &&
-    openssl rehash ${DSIP_CERTS_DIR}/ca/ &&
+        }' "${DSIP_SSL_CA}" &&
+    asFileDirOwner "${DSIP_CERTS_DIR}/ca/." openssl rehash ${DSIP_CERTS_DIR}/ca/ &&
     updatePermissions -certs &&
     return 0 ||
     return 1
@@ -1535,7 +1572,8 @@ function setupScriptRequiredFiles() {
     # only copy the template file over to the DSIP_CONFIG_FILE if it doesn't already exist
     if [[ ! -f "${DSIP_CONFIG_FILE}" ]]; then
         # copy over the template settings.py to be worked on (used throughout this script as well)
-        cp -f ${DSIP_PROJECT_DIR}/gui/settings.py ${DSIP_CONFIG_FILE}
+        # --remove-destination: a dangling link the dsiprouter user left there is replaced, not followed
+        cp --remove-destination ${DSIP_PROJECT_DIR}/gui/settings.py ${DSIP_CONFIG_FILE}
     fi
 }
 
@@ -2721,8 +2759,9 @@ function installDnsmasq() {
     # setup hosts in cluster node is resolvable
     # cron and kam service will configure these dynamically
     if grep -q 'DSIP_CONFIG_START' /etc/hosts 2>/dev/null; then
-        perl -e "\$int_ip='${INTERNAL_IP_ADDR}'; \$ext_ip='${EXTERNAL_IP_ADDR}'; \$int_fqdn='${INTERNAL_FQDN}'; \$ext_fqdn='${EXTERNAL_FQDN}';" \
-            -0777 -i -pe 's|(#+DSIP_CONFIG_START).*?(#+DSIP_CONFIG_END)|\1\n${int_ip} ${int_fqdn} local.cluster\n${ext_ip} ${ext_fqdn} local.cluster\n\2|gms' /etc/hosts
+        # as data, never as perl code: the FQDNs can come from settings.py
+        HOSTS_INT_IP="$INTERNAL_IP_ADDR" HOSTS_EXT_IP="$EXTERNAL_IP_ADDR" HOSTS_INT_FQDN="$INTERNAL_FQDN" HOSTS_EXT_FQDN="$EXTERNAL_FQDN" \
+            perl -0777 -i -pe 's|(#+DSIP_CONFIG_START).*?(#+DSIP_CONFIG_END)|$1\n$ENV{HOSTS_INT_IP} $ENV{HOSTS_INT_FQDN} local.cluster\n$ENV{HOSTS_EXT_IP} $ENV{HOSTS_EXT_FQDN} local.cluster\n$2|gms' /etc/hosts
     else
         printf '\n%s\n%s\n%s\n%s\n' \
             '#####DSIP_CONFIG_START' \
@@ -4080,6 +4119,7 @@ function updatePermissions() {
         # the nginx master process runs as root, only root can change the sites it loads
         chown -R root:root /etc/nginx/sites-enabled/ /etc/nginx/sites-available/
         chmod 755 /etc/nginx/sites-enabled/ /etc/nginx/sites-available/
+        find /etc/nginx/sites-enabled/ /etc/nginx/sites-available/ -mindepth 1 -type d -exec chmod 755 {} +
         find /etc/nginx/sites-enabled/ /etc/nginx/sites-available/ -type f -exec chmod 644 {} +
         # links left from when the dsiprouter user could write here: only links
         # to a root-only file under /etc/nginx stay, chown -R did not follow them
