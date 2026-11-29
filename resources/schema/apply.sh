@@ -78,8 +78,9 @@ err() { printf '\033[0;31m%s\033[0m\n' "$*" >&2; }
 warn() { printf '\033[0;33m%s\033[0m\n' "$*" >&2; }
 info() { printf '\033[0;32m%s\033[0m\n' "$*" >&2; }
 
-if ! [[ "$LOCK_WAIT" =~ ^[0-9]+$ && "$WIDEN_MAX_ROWS" =~ ^[0-9]+$ ]]; then
-    err 'LOCK_WAIT and WIDEN_MAX_ROWS must be whole numbers'
+# no leading zeros (bash reads them as octal); MariaDB refuses a 0 lock wait
+if ! [[ "$LOCK_WAIT" =~ ^[1-9][0-9]{0,7}$ && "$WIDEN_MAX_ROWS" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
+    err 'LOCK_WAIT must be a whole number of seconds from 1, WIDEN_MAX_ROWS a whole number'
     exit 1
 fi
 SESSION="SET SESSION sql_log_bin = 0; SET SESSION lock_wait_timeout = ${LOCK_WAIT}; SET SESSION innodb_lock_wait_timeout = ${LOCK_WAIT};"
@@ -138,12 +139,28 @@ if [[ -f "${DSIP_SYSTEM_CONFIG_DIR}/gui/settings.py" && -f "${PROJECT_DIR}/dsipr
 fi
 KAM_DB_NAME=${KAM_DB_NAME:-kamailio}
 
+# settings.py is writable by the dsiprouter user and this runs as root: a
+# line break in a value would add options of its own to the defaults file
+# below (option files are read line by line)
+for V in "$ROOT_DB_USER" "$ROOT_DB_PASS" "$ROOT_DB_HOST" "$ROOT_DB_PORT" "$KAM_DB_NAME"; do
+    if [[ "$V" == *[$'\n\r']* ]]; then
+        err 'a DB connection setting holds a line break; refusing to use it'
+        exit 1
+    fi
+done
+if [[ -n "$ROOT_DB_PORT" ]] && ! [[ "$ROOT_DB_PORT" =~ ^[1-9][0-9]{0,4}$ ]]; then
+    err "invalid ROOT_DB_PORT: ${ROOT_DB_PORT}"
+    exit 1
+fi
+
 # an option-file value, quoted: # starts a comment, \ and " are escapes
 opt_val() {
     local V=${1//\\/\\\\}
     printf '"%s"' "${V//\"/\\\"}"
 }
-# the password goes in a defaults file on a pipe, not on the command line (ps)
+# the password goes in a defaults file on a pipe, not on the command line (ps).
+# --local-infile=0: the server named in settings.py can not make this root
+# client send it a local file
 db() {
     mysql --defaults-extra-file=<(
         echo '[client]'
@@ -151,7 +168,7 @@ db() {
         [[ -n "$ROOT_DB_PASS" ]] && echo "password=$(opt_val "$ROOT_DB_PASS")"
         [[ -n "$ROOT_DB_HOST" ]] && echo "host=$(opt_val "$ROOT_DB_HOST")"
         [[ -n "$ROOT_DB_PORT" ]] && echo "port=$(opt_val "$ROOT_DB_PORT")"
-    ) --database="$KAM_DB_NAME" "$@"
+    ) --local-infile=0 --database="$KAM_DB_NAME" "$@"
 }
 query() { db -N -B -e "$1"; }
 
@@ -180,17 +197,23 @@ for W in "${WIDEN[@]}"; do
     fi
     [[ -z "$CUR" ]] && continue
     read -r CUR_TYPE CUR_LEN <<<"$CUR"
-    # TEXT holds more than any VARCHAR here; a wider VARCHAR is left alone
-    if [[ "$CUR_TYPE" == *text ]] || { (( WANT > 0 )) && (( CUR_LEN >= WANT )); }; then
+    # what the DB server sent goes into arithmetic below: numbers only
+    if ! [[ "$CUR_TYPE" =~ ^[a-z]+$ && "$CUR_LEN" =~ ^[0-9]{1,12}$ ]]; then
+        err "unexpected type for ${T}.${C} from the DB server"
+        exit 1
+    fi
+    # TEXT holds more than any VARCHAR here (TINYTEXT does not); a wider
+    # VARCHAR is left alone
+    if [[ "$CUR_TYPE" =~ ^(text|mediumtext|longtext)$ ]] || { (( WANT > 0 )) && (( 10#$CUR_LEN >= WANT )); }; then
         continue
     fi
     # bounded: stops counting past the limit instead of scanning a big table
     if ! ROWS=$(query "SELECT COUNT(*) FROM (SELECT 1 FROM \`${T}\` LIMIT $((WIDEN_MAX_ROWS + 1))) AS t") ||
-       ! [[ "$ROWS" =~ ^[0-9]+$ ]]; then
+       ! [[ "$ROWS" =~ ^[0-9]{1,12}$ ]]; then
         err "could not count the rows of ${T}"
         exit 1
     fi
-    if (( ROWS > WIDEN_MAX_ROWS )); then
+    if (( 10#$ROWS > WIDEN_MAX_ROWS )); then
         warn "${T}.${C} is ${CUR_TYPE}(${CUR_LEN}), narrower than on other hosts; ${T} has more than ${WIDEN_MAX_ROWS} rows."
         warn "Widen it in a quiet window (it may copy the table): ${SESSION} ALTER TABLE \`${T}\` MODIFY \`${C}\` ${TYPE};"
         continue

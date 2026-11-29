@@ -58,7 +58,8 @@ SKIP = re.compile(r'_(backup_)?\d{8}$|_false_\d{8}$')
 FORK_FUNCTIONS = ('ip_to_net_label',)
 # role names used openly in the code; other host labels are sanitized
 ROLE_LABELS = {'lcr', 'sbc', 'www', 'api'}
-VENDOR_DOMAINS = re.compile(r'(ip-api\.com|telcodata\.us|example\.[a-z]+)$', re.I)
+VENDOR_DOMAINS = re.compile(r'(?:^|\.)(ip-api\.com|telcodata\.us|example\.[a-z]+)$', re.I)
+SQL_SECURITY = re.compile(r'\n[ \t]*SQL SECURITY (?:DEFINER|INVOKER)[ \t]*(?=\n)', re.I)
 DOMAIN = re.compile(r'\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|us|co|biz|info|chat)\b', re.I)
 
 # Real data the hosts' comments and view bodies carry (carrier names and
@@ -121,7 +122,9 @@ def make_sanitize(labels):
     if labels:
         alt = '|'.join(map(re.escape, sorted(labels)))
         rules.append((re.compile(r"'(%s) FusionPBX " % alt), "'pbx FusionPBX "))
-        rules.append((re.compile(r'\b(%s)\b' % alt), 'pbx'))
+        # not inside a `quoted` identifier, so a label equal to a column or table
+        # name only changes text around it
+        rules.append((re.compile(r'(?<![\w`])(%s)(?![\w`])' % alt), 'pbx'))
 
     def sanitize(text):
         for pat, repl in rules:
@@ -249,6 +252,9 @@ def generate(paths):
         if body is None:
             warn(f'function {f} is in no dump: not generated')
             continue
+        # a dump from a host that already ran fork_schema.sql has the clause:
+        # drop any there is, then add one (two is a syntax error)
+        body = SQL_SECURITY.sub('', body)
         body = body.replace('\nBEGIN', '\n    SQL SECURITY INVOKER\nBEGIN', 1)
         out.append(f'CREATE FUNCTION IF NOT EXISTS `{f}`{sanitize(body)} ;;')
     out.append('DELIMITER ;\n')
