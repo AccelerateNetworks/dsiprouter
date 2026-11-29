@@ -19,6 +19,7 @@ from _helpers import GUI, load_functions, stub_module
 NETWORKING = os.path.join(GUI, 'util', 'networking.py')
 LETSENCRYPT = os.path.join(GUI, 'util', 'letsencrypt.py')
 KAMTLS = os.path.join(GUI, 'util', 'kamtls.py')
+API_ROUTES = os.path.join(GUI, 'modules', 'api', 'api_routes.py')
 
 _net = load_functions(NETWORKING, ['RFC1123_LABEL_REGEX', 'isValidHostname'], {'re': re})
 isValidHostname = _net.isValidHostname
@@ -73,6 +74,32 @@ def _load_kamtls(tlscfg_path, certs_dir):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class CertRoutes(unittest.TestCase):
+    """The create and upload routes around the guard above."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(API_ROUTES) as f:
+            cls.src = f.read()
+
+    def body(self, name):
+        start = self.src.index('def ' + name + '(')
+        end = self.src.find('\n@api.route', start)
+        return self.src[start:end if end >= 0 else len(self.src)]
+
+    def test_create_checks_reserved_names_even_for_the_default_cert(self):
+        body = self.body('createCertificate')
+        self.assertIn('letsencrypt.domainCertDir(domain)', body)
+        self.assertNotIn('if replace_default_cert != True:\n                letsencrypt.domainCertDir', body)
+
+    def test_upload_reads_the_form_flag_as_a_string(self):
+        """The form sends "true"/"false": "false" is truthy, so a domain cert
+        upload used to skip its TLS profile."""
+        body = self.body('uploadCertificates')
+        self.assertNotIn('if not replace_default_cert:', body)
+        self.assertIn('if replace_default_cert != "true":', body)
 
 
 class KamTls(unittest.TestCase):

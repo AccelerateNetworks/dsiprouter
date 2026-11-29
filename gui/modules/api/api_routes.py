@@ -15,7 +15,7 @@ from werkzeug.utils import secure_filename
 from database import startSession, DummySession, Address, dSIPNotification, dSIPMultiDomainMapping, Gateways, \
     GatewayGroups, Subscribers, dSIPLeases, dSIPMaintModes, dSIPCallSettings, InboundMapping, dSIPCDRInfo, \
     dSIPCertificates, Dispatcher, dSIPDNIDEnrichment
-from shared import sessionHasRole, ADMIN_ROLES
+from shared import sessionHasRole, ADMIN_ROLES, WRITE_ROLES
 from shared import allowed_file, dictToStrFields, isCertValid, rowToDict, debugEndpoint, StatusCodes, \
     strFieldsToDict, getRequestData, IO
 from util.sysrequests import fileRequest, isRequestOngoing
@@ -2568,20 +2568,29 @@ def fetchNumberEnrichment(request_payload=None):
 # selecting them there fails with "Unknown column". Absent ones are selected
 # as NULL so the row layout, search and ORDER BY whitelist stay the same.
 LCR_CDR_COLUMNS = ('media_ip', 'lrn', 'lcr_carrier', 'lcr_ocn')
+# What a host's schema has is cached per process. A complete answer stays
+# cached; a missing column or table is checked again after this many
+# seconds, so "dsiprouter schema" on a running host shows up without a
+# GUI restart.
+SCHEMA_RECHECK_SECS = 120
 _lcr_cdr_columns_present = {}
 
 
 def lcrCdrColumnsSql(db, table, alias):
     """'alias.col' for each LCR column the table has, 'NULL AS col' otherwise."""
-    if table not in _lcr_cdr_columns_present:
+    cached = _lcr_cdr_columns_present.get(table)
+    if cached is None or (cached[1] is not None and time.monotonic() >= cached[1]):
         rows = db.execute(
             text("SELECT column_name FROM information_schema.columns "
                  "WHERE table_schema = DATABASE() AND table_name = :table AND column_name IN :cols")
             .bindparams(bindparam('cols', expanding=True)),
             {'table': table, 'cols': list(LCR_CDR_COLUMNS)}
         ).all()
-        _lcr_cdr_columns_present[table] = {str(r[0]).lower() for r in rows}
-    present = _lcr_cdr_columns_present[table]
+        found = {str(r[0]).lower() for r in rows}
+        complete = found >= set(LCR_CDR_COLUMNS)
+        cached = (found, None if complete else time.monotonic() + SCHEMA_RECHECK_SECS)
+        _lcr_cdr_columns_present[table] = cached
+    present = cached[0]
     return ', '.join(f'{alias}.{c}' if c in present else f'NULL AS {c}' for c in LCR_CDR_COLUMNS)
 
 
@@ -2589,14 +2598,18 @@ _tables_present = {}
 
 
 def tableExists(db, table):
-    """Cached per process: rate tables of the LCR fork are not on every host."""
-    if table not in _tables_present:
-        _tables_present[table] = db.execute(
+    """Cached per process: rate tables of the LCR fork are not on every host.
+    A missing table is checked again after SCHEMA_RECHECK_SECS."""
+    cached = _tables_present.get(table)
+    if cached is None or (cached[1] is not None and time.monotonic() >= cached[1]):
+        exists = bool(db.execute(
             text("SELECT COUNT(*) FROM information_schema.tables "
                  "WHERE table_schema = DATABASE() AND table_name = :table"),
             {'table': table}
-        ).scalar() > 0
-    return _tables_present[table]
+        ).scalar())
+        cached = (exists, None if exists else time.monotonic() + SCHEMA_RECHECK_SECS)
+        _tables_present[table] = cached
+    return cached[0]
 
 
 def generateCDRS(
@@ -2803,6 +2816,10 @@ def generateCDRS(
             sql_params['page_len'] = filter_params['page_len']
             sql = sql + ' LIMIT :page_len OFFSET :page_start'
         sql = text(sql)
+        if 'cdrfilter' in sql_params:
+            # IN :cdrfilter: one bound value per id
+            sql = sql.bindparams(bindparam('cdrfilter', expanding=True))
+            sql_params['cdrfilter'] = list(sql_params['cdrfilter'])
 
         rows = db.execute(sql, sql_params).all()
         total_rows = db.execute(text('SELECT FOUND_ROWS()')).scalar()
@@ -2967,6 +2984,10 @@ def getGatewayGroupCDRS(gwgroupid=None):
         args = parseCdrRequestArgs(request.args)
     except (ValueError, TypeError, KeyError) as ex:
         return showApiError(http_exceptions.BadRequest(str(ex)))
+    # emailing the report sends mail out: a write role for GUI sessions
+    # (this is a GET, so the role hooks treat it as a read)
+    if args['send_email'] and session.get('logged_in') and not sessionHasRole(WRITE_ROLES):
+        return showApiError(http_exceptions.Forbidden('your role can not email CDR reports'))
 
     return generateCDRS(gwgroupid, args['report_type'], args['send_email'], args['dt_from'], args['dt_to'],
                         args['cdrfilter'], args['nonCompletedCalls'], filter_params=args['filter_params'])
@@ -3429,8 +3450,10 @@ def createCertificate():
         # DB commit, leaving a row with no TLS profile behind.
         try:
             kamtls.normalizeDomainProfile(domain, ip, port, server_name_mode)
-            if replace_default_cert != True:
-                letsencrypt.domainCertDir(domain)
+            # also when replacing the default cert: the TLS profile below is
+            # written for this domain's dir, so a reserved name (ca, stirshaken,
+            # ...) must never get one
+            letsencrypt.domainCertDir(domain)
         except (ValueError, TypeError):
             raise http_exceptions.BadRequest("Request Arguments for the certificate are Not Valid")
         cert = request_payload['cert'] if 'cert' in request_payload else None
@@ -3621,8 +3644,9 @@ def uploadCertificates(domain=None):
         certificate = dSIPCertificates(domain, "uploaded", None, cert_base64, key_base64)
         db.add(certificate)
 
-        if not replace_default_cert:
+        if replace_default_cert != "true":
             # Write the Kamailio TLS Configuration if it's not the default
+            # (the form sends the strings "true"/"false")
             if not kamtls.addCustomTLSConfig(domain, ip, port, server_name_mode):
                 raise Exception('Failed to add Certificate to Kamailio')
 

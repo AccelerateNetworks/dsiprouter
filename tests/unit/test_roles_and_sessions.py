@@ -14,6 +14,8 @@ from _helpers import GUI, load_functions
 
 AUTH_FUNCS = os.path.join(GUI, 'modules', 'api', 'auth', 'functions.py')
 DSIPROUTER = os.path.join(GUI, 'dsiprouter.py')
+SHARED = os.path.join(GUI, 'shared.py')
+API_AUTH_ROUTES = os.path.join(GUI, 'modules', 'api', 'auth', 'routes.py')
 
 try:
     import flask
@@ -107,10 +109,10 @@ class LoginThrottle(unittest.TestCase):
     def setUp(self):
         import threading
         self.app = flask.Flask(__name__)
-        self.ns = load_functions(DSIPROUTER, [
+        self.ns = load_functions(SHARED, [
             '_LOGIN_FAIL_WINDOW', '_LOGIN_FAIL_MAX_USER', '_LOGIN_FAIL_MAX_IP', '_LOGIN_FAIL_MAX_KEYS',
-            '_login_fails', '_login_fails_lock', '_loginKeys', '_pruneLoginFails', '_loginThrottled',
-            '_loginFailed'],
+            '_login_fails', '_login_fails_lock', '_loginKeys', '_pruneLoginFails', 'loginThrottled',
+            'loginFailed', 'loginFailsClear'],
             {'threading': threading, 'time': time, 'request': flask.request})
 
     def call(self, fn, user, ip='192.0.2.1'):
@@ -121,11 +123,11 @@ class LoginThrottle(unittest.TestCase):
         """A scanner guessing the admin's name must not lock the admin out
         from everywhere."""
         for _ in range(5):
-            self.assertFalse(self.call(self.ns._loginThrottled, 'alice'))
-            self.call(self.ns._loginFailed, 'alice')
-        self.assertTrue(self.call(self.ns._loginThrottled, 'alice'))
-        self.assertTrue(self.call(self.ns._loginThrottled, 'ALICE'))
-        self.assertFalse(self.call(self.ns._loginThrottled, 'alice', ip='192.0.2.99'))
+            self.assertFalse(self.call(self.ns.loginThrottled, 'alice'))
+            self.call(self.ns.loginFailed, 'alice')
+        self.assertTrue(self.call(self.ns.loginThrottled, 'alice'))
+        self.assertTrue(self.call(self.ns.loginThrottled, 'ALICE'))
+        self.assertFalse(self.call(self.ns.loginThrottled, 'alice', ip='192.0.2.99'))
 
     def test_expired_entries_are_pruned(self):
         self.ns._login_fails['ip:198.51.100.1'] = [time.monotonic() - 10 * 3600]
@@ -136,9 +138,45 @@ class LoginThrottle(unittest.TestCase):
 
     def test_twenty_failures_lock_the_ip(self):
         for i in range(20):
-            self.call(self.ns._loginFailed, f'user{i}')
-        self.assertTrue(self.call(self.ns._loginThrottled, 'fresh'))
-        self.assertFalse(self.call(self.ns._loginThrottled, 'fresh', ip='192.0.2.2'))
+            self.call(self.ns.loginFailed, f'user{i}')
+        self.assertTrue(self.call(self.ns.loginThrottled, 'fresh'))
+        self.assertFalse(self.call(self.ns.loginThrottled, 'fresh', ip='192.0.2.2'))
+
+    def test_success_clears_the_user_count(self):
+        for _ in range(4):
+            self.call(self.ns.loginFailed, 'alice')
+        self.call(self.ns.loginFailsClear, 'alice')
+        self.call(self.ns.loginFailed, 'alice')
+        self.assertFalse(self.call(self.ns.loginThrottled, 'alice'))
+
+
+class LoginCallers(unittest.TestCase):
+    """Both logins share one throttle, and neither lets a near-miss of the
+    settings admin's name or an over-long password escape it."""
+
+    def setUp(self):
+        with open(DSIPROUTER) as f:
+            self.gui = f.read()
+        with open(API_AUTH_ROUTES) as f:
+            self.api = f.read()
+
+    def test_api_login_is_throttled(self):
+        self.assertIn('loginThrottled(username)', self.api)
+        self.assertIn('HTTP_TOO_MANY_REQUESTS', self.api)
+        self.assertIn('loginFailed(username)', self.api)
+
+    def test_gui_login_uses_the_shared_throttle(self):
+        self.assertNotIn('_login_fails = {}', self.gui)
+        self.assertIn('loginThrottled(form', self.gui)
+
+    def test_settings_admin_name_is_reserved_case_insensitively(self):
+        self.assertIn("form['username'].lower() == str(settings.DSIP_USERNAME).strip().lower()", self.gui)
+        self.assertIn("matched and form['username'] == settings.DSIP_USERNAME", self.gui)
+
+    def test_long_password_is_a_failed_login(self):
+        start = self.gui.index("def login():")
+        body = self.gui[start:self.gui.index("def logout():")]
+        self.assertIn('except (ValueError, TypeError):', body)
 
 
 if __name__ == '__main__':

@@ -29,6 +29,20 @@
 }
 
 /* ── Selected / highlighted table rows ───────────────────────── */
+/* DataTables 2 paints selected rows with an inset box-shadow in
+   --dt-row-selected (an "r, g, b" triplet) and white text: use the same
+   tint as below, with readable text */
+:root {
+  --dt-row-selected: 172, 186, 212;
+  --dt-row-selected-text: 33, 37, 41;
+  --dt-row-selected-link: 10, 88, 202;
+}
+:root[data-theme="dark"] {
+  --dt-row-selected: 53, 71, 107;
+  --dt-row-selected-text: 222, 226, 230;
+  --dt-row-selected-link: 110, 168, 254;
+}
+
 [data-theme="dark"] .selected {
   background-color: #35476b !important;
 }

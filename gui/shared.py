@@ -3,7 +3,7 @@ import sys
 if sys.path[0] != '/etc/dsiprouter/gui':
     sys.path.insert(0, '/etc/dsiprouter/gui')
 
-import os, re, json, socket, logging, traceback, inspect, ssl
+import os, re, json, socket, logging, traceback, inspect, ssl, threading, time
 from calendar import monthrange
 from importlib import reload
 from flask import request, render_template, make_response, session, jsonify
@@ -351,6 +351,20 @@ def debugException(ex=None, log_ex=True, print_ex=True, showstack=True):
     if print_ex:
         IO.printerr(text)
 
+# request fields never written to the debug log: passwords, API keys and
+# tokens, auth headers and cookies
+_SECRET_KEY_RE = re.compile(r'pass|secret|token|key|authorization|cookie|credential', re.IGNORECASE)
+
+
+def redactSecrets(data):
+    """A copy of dicts/lists with the values of secret-looking keys replaced."""
+    if isinstance(data, dict):
+        return {k: '<redacted>' if _SECRET_KEY_RE.search(str(k)) else redactSecrets(v) for k, v in data.items()}
+    if isinstance(data, (list, tuple)):
+        return [redactSecrets(v) for v in data]
+    return data
+
+
 def debugEndpoint(log_out=True, print_out=True, **kwargs):
     """
     Debug an endpoint\n
@@ -388,8 +402,8 @@ def debugEndpoint(log_out=True, print_out=True, **kwargs):
         '{}: {}'.format('access_control_request_headers', str(request.access_control_request_headers).strip()),
         '{}: {}'.format('access_control_request_method', str(request.access_control_request_method).strip()),
         '{}: {}'.format('access_route', str(request.access_route).strip()),
-        '{}: {}'.format('args', str(request.args).strip()),
-        '{}: {}'.format('authorization', str(request.authorization).strip()),
+        '{}: {}'.format('args', str(redactSecrets(request.args.to_dict(flat=False))).strip()),
+        '{}: {}'.format('authorization', '<redacted>' if request.authorization else 'None'),
         '{}: {}'.format('base_url', str(request.base_url).strip()),
         '{}: {}'.format('blueprint', str(request.blueprint).strip()),
         '{}: {}'.format('cache_control', str(request.cache_control).strip()),
@@ -398,24 +412,24 @@ def debugEndpoint(log_out=True, print_out=True, **kwargs):
         '{}: {}'.format('content_length', str(request.content_length).strip()),
         '{}: {}'.format('content_md5', str(request.content_md5).strip()),
         '{}: {}'.format('content_type', str(request.content_type).strip()),
-        '{}: {}'.format('cookies', str(request.cookies).strip()),
+        '{}: {}'.format('cookies', str(sorted(request.cookies.keys())).strip()),
         '{}: {}'.format('files', str(request.files).strip()),
-        '{}: {}'.format('form', str(request.form).strip()),
-        '{}: {}'.format('headers', str(request.headers).strip()),
-        '{}: {}'.format('json', str(request.get_json(force=True, silent=True)).strip()),
+        '{}: {}'.format('form', str(redactSecrets(request.form.to_dict(flat=False))).strip()),
+        '{}: {}'.format('headers', str(redactSecrets(dict(request.headers))).strip()),
+        '{}: {}'.format('json', str(redactSecrets(request.get_json(force=True, silent=True))).strip()),
         '{}: {}'.format('method', str(request.method).strip()),
-        '{}: {}'.format('query_string', str(request.query_string).strip()),
+        '{}: {}'.format('query_string', '(see args)'),
         '{}: {}'.format('referrer', str(request.referrer).strip()),
         '{}: {}'.format('remote_addr', str(request.remote_addr).strip()),
         '{}: {}'.format('remote_user', str(request.remote_user).strip()),
-        '{}: {}'.format('url', str(request.url).strip()),
+        '{}: {}'.format('url', str(request.base_url).strip()),
         '{}: {}'.format('user_agent', str(request.user_agent).strip()),
-        '{}: {}'.format('values', str(request.values).strip()),
+        '{}: {}'.format('values', str(redactSecrets(request.values.to_dict(flat=False))).strip()),
         '{}: {}'.format('view_args', str(request.view_args).strip()),
     ))
 
     if len(kwargs) > 0:
-        for k, v in sorted(kwargs):
+        for k, v in sorted(redactSecrets(kwargs).items()):
             text += "{}: {}\n".format(k, str(v).strip())
 
     if log_out:
@@ -423,6 +437,64 @@ def debugEndpoint(log_out=True, print_out=True, **kwargs):
 
     if print_out:
         IO.printdbg(text)
+
+# ── failed-login throttle ────────────────────────────────────────────────────
+# Failed logins (GUI /login and /api/v1/auth/login) kept in memory (the GUI
+# runs as one bjoern process):
+# 5 per (client IP, username) or 20 per client IP in 15 minutes. Keyed by
+# IP so a scanner can't lock the settings admin out from everywhere.
+_LOGIN_FAIL_WINDOW = 15 * 60
+_LOGIN_FAIL_MAX_USER = 5
+_LOGIN_FAIL_MAX_IP = 20
+_LOGIN_FAIL_MAX_KEYS = 10000
+_login_fails = {}
+_login_fails_lock = threading.Lock()
+
+
+def _loginKeys(username):
+    ip = str(request.remote_addr)
+    return ('user:' + ip + ':' + str(username).lower(), 'ip:' + ip)
+
+
+def _pruneLoginFails(now):
+    """Drop expired entries so a username/IP spray can't grow memory forever."""
+    for key in list(_login_fails):
+        recent = [t for t in _login_fails[key] if now - t < _LOGIN_FAIL_WINDOW]
+        if recent:
+            _login_fails[key] = recent
+        else:
+            del _login_fails[key]
+
+
+def loginThrottled(username):
+    now = time.monotonic()
+    with _login_fails_lock:
+        if len(_login_fails) > _LOGIN_FAIL_MAX_KEYS:
+            _pruneLoginFails(now)
+        user_key, ip_key = _loginKeys(username)
+        counts = []
+        for key in (user_key, ip_key):
+            recent = [t for t in _login_fails.get(key, []) if now - t < _LOGIN_FAIL_WINDOW]
+            if recent:
+                _login_fails[key] = recent
+            else:
+                _login_fails.pop(key, None)
+            counts.append(len(recent))
+    return counts[0] >= _LOGIN_FAIL_MAX_USER or counts[1] >= _LOGIN_FAIL_MAX_IP
+
+
+def loginFailed(username):
+    now = time.monotonic()
+    with _login_fails_lock:
+        for key in _loginKeys(username):
+            _login_fails.setdefault(key, []).append(now)
+
+
+def loginFailsClear(username):
+    """A successful login clears that (client IP, username) count."""
+    with _login_fails_lock:
+        _login_fails.pop(_loginKeys(username)[0], None)
+
 
 def allowed_file(filename, ALLOWED_EXTENSIONS={'csv', 'txt', 'pdf', 'png', 'jpg', 'jpeg', 'gif'}):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS

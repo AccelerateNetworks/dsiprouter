@@ -8,7 +8,7 @@ import datetime, hashlib, hmac, uuid
 from functools import wraps
 from flask import Blueprint, jsonify, session
 from util.security import AES_CTR
-from shared import debugEndpoint, StatusCodes, getRequestData
+from shared import debugEndpoint, StatusCodes, getRequestData, loginThrottled, loginFailed, loginFailsClear
 from database import DummySession, startSession, dSIPUser
 from modules.api.api_functions import showApiError, createApiResponse, api_security
 from modules.api.auth.functions import addDSIPUser, formatRoleString, formatDomainString, getUserRoles, \
@@ -101,12 +101,22 @@ def login():
                 or not isinstance(request_data.get('password'), str):
             return jsonify(invalid[0]), invalid[1]
 
+        # same failed-login throttle as the GUI /login (same dsip_user passwords)
+        username = request_data['username']
+        if loginThrottled(username):
+            return jsonify({'message': 'Too many failed logins, try again later'}), \
+                StatusCodes.HTTP_TOO_MANY_REQUESTS
+
+        def failed():
+            loginFailed(username)
+            return jsonify(invalid[0]), invalid[1]
+
         db = startSession()
 
         # Check for existing user
-        existing_user = db.query(dSIPUser).filter(dSIPUser.username == request_data['username']).first()
+        existing_user = db.query(dSIPUser).filter(dSIPUser.username == username).first()
         if not existing_user or not existing_user.password:
-            return jsonify(invalid[0]), invalid[1]
+            return failed()
 
         # Never log the stored, decrypted or provided password: stdout goes
         # to the dsiprouter journal. A corrupt or foreign-key ciphertext must
@@ -118,10 +128,11 @@ def login():
             # inside the try too: a lone surrogate ("\ud800") fails to encode
             provided_hash = hashlib.sha256(request_data['password'].encode('utf-8')).digest()
         except Exception:
-            return jsonify(invalid[0]), invalid[1]
+            return failed()
         stored_hash = hashlib.sha256(stored).digest()
         if not hmac.compare_digest(provided_hash, stored_hash):
-            return jsonify(invalid[0]), invalid[1]
+            return failed()
+        loginFailsClear(username)
 
         if (not existing_user.token) or (datetime.datetime.now() > existing_user.token_expiration):
             existing_user.token = uuid.uuid4()

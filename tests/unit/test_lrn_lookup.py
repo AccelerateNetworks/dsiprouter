@@ -17,19 +17,38 @@ class FakeResponse:
         return {'lrn': '+12065550199'}
 
 
+class RequestException(IOError):
+    pass
+
+
+class HTTPError(RequestException):
+    def __init__(self, msg, response=None):
+        super().__init__(msg)
+        self.response = response
+
+
 class FakeRequests:
-    def __init__(self):
+    RequestException = RequestException
+    HTTPError = HTTPError
+
+    def __init__(self, fail=None):
         self.calls = []
+        self.fail = fail
+
     def get(self, url, params=None, **kw):
         self.calls.append((url, params, kw))
+        if self.fail is not None:
+            raise self.fail
         return FakeResponse(url)
 
 
-def load():
-    req = FakeRequests()
-    fns = load_functions(os.path.join(GUI, 'modules', 'lcr', 'routes.py'),
-                         ['_https_url', '_lrn_lookup'], {'requests': req})
+def load(fail=None):
+    req = FakeRequests(fail)
+    fns = load_functions(ROUTES, ['LrnApiError', '_https_url', '_lrn_lookup'], {'requests': req})
     return fns, req
+
+
+ROUTES = os.path.join(GUI, 'modules', 'lcr', 'routes.py')
 
 
 class HttpsUrl(unittest.TestCase):
@@ -76,6 +95,51 @@ class LrnLookup(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertNotIn(bad, url)
                 self.assertEqual(params, {'id': 'KEY', 'did': bad, 'ani': bad, 'format': 'json'})
+
+
+class LrnErrors(unittest.TestCase):
+    """requests exceptions print the full URL, API key included: the
+    dsip_engineer-visible error must hold the HTTP status only."""
+
+    KEY = 'not-a-real-key-0123'
+
+    def lookup(self, fail):
+        f, _ = load(fail)
+        with self.assertRaises(f.LrnApiError) as cm:
+            f._lrn_lookup('+12065550100', '+12065550100', 'https://lrn.example.net/', self.KEY)
+        msg = str(cm.exception)
+        self.assertNotIn(self.KEY, msg)
+        self.assertNotIn('lrn.example.net', msg)
+        # raise ... from None: a logged traceback doesn't show the original either
+        self.assertTrue(cm.exception.__suppress_context__)
+        self.assertIsNone(cm.exception.__cause__)
+        return msg
+
+    def test_http_error(self):
+        url = f'https://lrn.example.net/?id={self.KEY}&did=%2B12065550100'
+        resp = type('R', (), {'status_code': 403})()
+        msg = self.lookup(HTTPError(f'403 Client Error: Forbidden for url: {url}', response=resp))
+        self.assertEqual(msg, 'LRN API returned HTTP 403')
+
+    def test_connection_error(self):
+        msg = self.lookup(RequestException(f'Max retries exceeded with url: /?id={self.KEY}'))
+        self.assertEqual(msg, 'LRN API request failed (RequestException)')
+
+    def test_bad_json(self):
+        class Bad(FakeResponse):
+            def json(self):
+                raise ValueError('Expecting value')
+        f, req = load()
+        req.get = lambda url, params=None, **kw: Bad(url)
+        with self.assertRaises(f.LrnApiError):
+            f._lrn_lookup('+12065550100', '+12065550100', 'https://lrn.example.net/', self.KEY)
+
+    def test_route_never_formats_a_requests_exception(self):
+        src = open(ROUTES).read()
+        body = src[src.index('def lrn_lookup():'):]
+        body = body[:body.index('\n# ──')]
+        self.assertNotIn('requests.RequestException', body)
+        self.assertIn('except LrnApiError as ex:', body)
 
 
 if __name__ == '__main__':
