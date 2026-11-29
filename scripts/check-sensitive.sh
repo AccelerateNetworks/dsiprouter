@@ -17,10 +17,10 @@ set -u
 # This script holds the patterns themselves, so it is not scanned.
 SELF=':(exclude)scripts/check-sensitive.sh'
 if (( $# > 0 )); then
-    NAMES=$(git log --format= --name-only --diff-filter=AM "$1" -- . "$SELF" | sort -u)
+    NAMES=$(git log --format= --name-only --diff-filter=AMCR "$1" -- . "$SELF" | sort -u)
     ADDED=$(git log --format= -p -U0 "$1" -- . "$SELF" | grep -E '^\+[^+]')
 else
-    NAMES=$(git diff --cached --name-only --diff-filter=AM -- . "$SELF")
+    NAMES=$(git diff --cached --name-only --diff-filter=AMCR -- . "$SELF")
     ADDED=$(git diff --cached -U0 -- . "$SELF" | grep -E '^\+[^+]')
 fi
 
@@ -58,15 +58,39 @@ hits=$(printf '%s\n' "$ADDED" | grep -iE "(api_?key|api_?id|token|secret|passw(o
 #    ~/dsiprouter-local/patches/*.patch) must never reach the repo either:
 #    any added line equal to one their patches add is blocked. Their lines
 #    are read at check time, so this script never contains them.
-md=$(printf '%s\n' "$NAMES" | grep -E '\.md$')
+md=$(printf '%s\n' "$NAMES" | grep -iE '\.md$')
 [[ -n "$md" ]] && report "our .md notes stay untracked (upstream .md in a merge: review, then --no-verify)" "$md"
-PATCHES=${CHECK_SENSITIVE_PATCH_DIR:-$HOME/dsiprouter-local/patches}
+#    A hit names the files it is in, never the line.
+PATCHES=${CHECK_SENSITIVE_PATCH_DIR:-${HOME:-}/dsiprouter-local/patches}
 if compgen -G "$PATCHES/*.patch" >/dev/null; then
     trim() { sed -E 's/^\+[[:space:]]*//; s/[[:space:]]*$//'; }
-    patch_lines=$(cat "$PATCHES"/*.patch | grep -E '^\+[^+]' | trim | awk 'length($0) >= 12' | sort -u)
+    # each file on its own (grep -h): cat would join a last line without a
+    # newline to the next file's first line
+    patch_lines=$(grep -h -E '^\+' "$PATCHES"/*.patch | grep -vE '^\+\+\+ ' | trim |
+                  awk 'length($0) >= 12' | sort -u)
+    for f in "$PATCHES"/*.patch; do
+        [[ -r "$f" ]] || report "can not read the out-of-tree patch $f" "fix its permissions"
+    done
     if [[ -n "$patch_lines" ]]; then
-        n=$(printf '%s\n' "$ADDED" | trim | grep -cFxf <(printf '%s\n' "$patch_lines"))
-        (( n > 0 )) && report "lines from an out-of-tree patch ($PATCHES), not shown" "$n line(s)"
+        if (( $# > 0 )); then
+            DIFF=$(git log --format= -p -U0 "$1" -- . "$SELF")
+        else
+            DIFF=$(git diff --cached -U0 -- . "$SELF")
+        fi
+        # added lines, trimmed like the patch lines, as "file<TAB>line"
+        by_file=$(printf '%s\n' "$DIFF" | awk '
+            /^\+\+\+ / { f = substr($0, 7); next }
+            /^\+/ { l = substr($0, 2); sub(/^[[:space:]]+/, "", l); sub(/[[:space:]]+$/, "", l); print f "\t" l }')
+        hits=$(awk 'NR == FNR { p[$0] = 1; next }
+                    { i = index($0, "\t"); if (substr($0, i + 1) in p) print substr($0, 1, i - 1) }' \
+                   <(printf '%s\n' "$patch_lines") <(printf '%s\n' "$by_file"))
+        rc=$?
+        # fail closed: a comparison that did not run blocks the commit
+        if (( rc != 0 )); then
+            report "could not compare with the out-of-tree patches ($PATCHES)" "awk exit $rc"
+        elif [[ -n "$hits" ]]; then
+            report "lines from an out-of-tree patch ($PATCHES), lines not shown" "$(printf '%s\n' "$hits" | sort | uniq -c)"
+        fi
     fi
 fi
 
@@ -90,7 +114,7 @@ hits=$(printf '%s\n' "$ADDED" | grep -E '\b[0-9a-fA-F]{32,}\b' | grep -v 'gist.g
 
 # 7. Site-specific deny list kept outside the repo (one fixed string per line):
 #    hostnames, customer names, emails, public IPs of our own hosts.
-DENY=${CHECK_SENSITIVE_DENYLIST:-$HOME/.config/dsiprouter/denylist.txt}
+DENY=${CHECK_SENSITIVE_DENYLIST:-${HOME:-}/.config/dsiprouter/denylist.txt}
 if [[ -r "$DENY" ]]; then
     hits=$(printf '%s\n' "$ADDED" | grep -iFf "$DENY")
     [[ -n "$hits" ]] && report "deny-listed value ($DENY)" "$hits"
