@@ -87,8 +87,8 @@ class NoHostData(unittest.TestCase):
     def assert_clean(self, text):
         self.assertEqual(re.findall(r'[\w.%+-]+@(?!carrier\.example)[\w-]+(?:\.[\w-]+)+', text), [])
         self.assertEqual([ip for ip in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', text) if ip != '192.0.2.0'], [])
-        numbers = re.findall(r'\+?\b1?[2-9]\d{2}[-. ]?[2-9]\d{2}[-. ]?\d{4}\b', text)
-        self.assertEqual([n for n in numbers if not re.search(r'206[-. ]?555[-. ]?01\d\d$', n)], [])
+        numbers = re.findall(r'\+?\b1?[2-9]\d{2}[-. ]?[2-9]\d{2}[-. ]?\d{4}\b|\([2-9]\d{2}\) ?[2-9]\d{2}-\d{4}', text)
+        self.assertEqual([n for n in numbers if not re.search(r'206\)?[-. ]?555[-. ]?01\d\d$', n)], [])
         hosts = generate.DOMAIN.findall(text)
         self.assertEqual([h for h in hosts if not generate.VENDOR_DOMAINS.search(h)], [])
 
