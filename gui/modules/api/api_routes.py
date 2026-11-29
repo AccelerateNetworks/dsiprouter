@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import datetime
 from flask import Blueprint, jsonify, request, send_file, g, session
 from sqlalchemy import exc as sql_exceptions, and_, or_
-from sqlalchemy.sql import text
+from sqlalchemy.sql import text, bindparam
 from werkzeug import exceptions as http_exceptions
 from werkzeug.utils import secure_filename
 from database import startSession, DummySession, Address, dSIPNotification, dSIPMultiDomainMapping, Gateways, \
@@ -2563,6 +2563,42 @@ def fetchNumberEnrichment(request_payload=None):
 # TODO: standardize response payload (use data param)
 # TODO: stop shadowing builtin functions -> type == builtin
 # TODO: too manu use cases in this one function, split it up into constituent pieces
+# LCR fork columns on cdrs/acc. The lcr host has them (its kamailio_cdrs
+# procedure fills them); a host on the stock schema (sbc) does not, and
+# selecting them there fails with "Unknown column". Absent ones are selected
+# as NULL so the row layout, search and ORDER BY whitelist stay the same.
+LCR_CDR_COLUMNS = ('media_ip', 'lrn', 'lcr_carrier', 'lcr_ocn')
+_lcr_cdr_columns_present = {}
+
+
+def lcrCdrColumnsSql(db, table, alias):
+    """'alias.col' for each LCR column the table has, 'NULL AS col' otherwise."""
+    if table not in _lcr_cdr_columns_present:
+        rows = db.execute(
+            text("SELECT column_name FROM information_schema.columns "
+                 "WHERE table_schema = DATABASE() AND table_name = :table AND column_name IN :cols")
+            .bindparams(bindparam('cols', expanding=True)),
+            {'table': table, 'cols': list(LCR_CDR_COLUMNS)}
+        ).all()
+        _lcr_cdr_columns_present[table] = {str(r[0]).lower() for r in rows}
+    present = _lcr_cdr_columns_present[table]
+    return ', '.join(f'{alias}.{c}' if c in present else f'NULL AS {c}' for c in LCR_CDR_COLUMNS)
+
+
+_tables_present = {}
+
+
+def tableExists(db, table):
+    """Cached per process: rate tables of the LCR fork are not on every host."""
+    if table not in _tables_present:
+        _tables_present[table] = db.execute(
+            text("SELECT COUNT(*) FROM information_schema.tables "
+                 "WHERE table_schema = DATABASE() AND table_name = :table"),
+            {'table': table}
+        ).scalar() > 0
+    return _tables_present[table]
+
+
 def generateCDRS(
     gwgroupid,
     report_type=None,
@@ -2657,7 +2693,7 @@ def generateCDRS(
                           t2.id AS src_gwgroupid, substring_index(substring_index(t2.description, 'name:', -1), ',', 1) AS src_gwgroupname,
                           t3.id AS dst_gwgroupid, substring_index(substring_index(t3.description, 'name:', -1), ',', 1) AS dst_gwgroupname,
                           t1.src_username, t1.dst_username, t1.src_ip AS src_address, t1.dst_domain AS dst_address, t1.sip_call_id AS call_id,
-                          t1.media_ip, t1.lrn, t1.lcr_carrier, t1.lcr_ocn
+                          {t1_lcr_cols}
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
@@ -2673,7 +2709,7 @@ def generateCDRS(
                           t2.id AS src_gwgroupid, substring_index(substring_index(t2.description, 'name:', -1), ',', 1) AS src_gwgroupname,
                           t3.id AS dst_gwgroupid, substring_index(substring_index(t3.description, 'name:', -1), ',', 1) AS dst_gwgroupname,
                           t1.src_username, t1.dst_username, t1.src_ip AS src_address, t1.dst_domain AS dst_address, t1.sip_call_id AS call_id,
-                          t1.media_ip, t1.lrn, t1.lcr_carrier, t1.lcr_ocn
+                          {t1_lcr_cols}
                 FROM cdrs t1
                 JOIN dr_gw_lists t2 ON (t1.src_gwgroupid = t2.id)
                 JOIN dr_gw_lists t3 ON (t1.dst_gwgroupid = t3.id)
@@ -2685,6 +2721,7 @@ def generateCDRS(
         else:
             t1_window = 't1.call_start_time >= :dt_from AND t1.call_start_time <= :dt_to'
         query1 = query1.replace('{t1_window}', t1_window)
+        query1 = query1.replace('{t1_lcr_cols}', lcrCdrColumnsSql(db, 'cdrs', 't1'))
 
         # acc rows (calls not folded into a CDR yet) only for a call-time window
         # without an id filter: the id filter names CDRs, and a 'created' window
@@ -2698,13 +2735,13 @@ def generateCDRS(
                 acc.src_gwgroupid, SUBSTRING_INDEX(SUBSTRING_INDEX(t2.description, 'name:', -1), ',', 1) AS src_gwgroupname,
                 acc.dst_gwgroupid, SUBSTRING_INDEX(SUBSTRING_INDEX(t3.description, 'name:', -1), ',', 1) AS dst_gwgroupname,
                 acc.src_user, acc.dst_user, acc.src_ip, acc.dst_domain, acc.callid,
-                acc.media_ip, acc.lrn, acc.lcr_carrier, acc.lcr_ocn
+                {acc_lcr_cols}
                 FROM acc
                 JOIN dr_gw_lists t2 ON (acc.src_gwgroupid = t2.id)
                 LEFT JOIN dr_gw_lists t3 ON (acc.dst_gwgroupid = t3.id)
                 WHERE (t2.id = :gwgroupid OR t3.id = :gwgroupid) AND acc.time >= :dt_from AND acc.time <= :dt_to
                   AND acc.cdr_id = 0 AND acc.method = 'INVITE'"""
-            )
+            ).replace('{acc_lcr_cols}', lcrCdrColumnsSql(db, 'acc', 'acc'))
             sql = f'SELECT SQL_CALC_FOUND_ROWS * FROM (({query1}) UNION ALL ({query2})) t_all'
         else:
             sql = f'SELECT SQL_CALC_FOUND_ROWS * FROM ({query1}) t_all'
@@ -2776,12 +2813,13 @@ def generateCDRS(
 
         # Pre-fetch rate deck: carrier -> {dest_code: rate} for NPANXX prefix match.
         # Pre-fetch OCN overrides: carrier -> {ocn: rate} checked before prefix match.
+        # (a host without the LCR rate tables lists every call at 0 cost)
         ratedeck_rows = db.execute(text(
             "SELECT lc.name, rd.dest_code, rd.inter_rate "
             "FROM dsip_lcr_ratedeck rd "
             "JOIN dsip_lcr_carriers lc ON rd.carrier_id = lc.id "
             "WHERE rd.enabled = 1"
-        )).all()
+        )).all() if tableExists(db, 'dsip_lcr_ratedeck') and tableExists(db, 'dsip_lcr_carriers') else []
         rate_lookup = {}  # carrier -> {dest_code: rate}
         for rr in ratedeck_rows:
             rate_lookup.setdefault(rr[0], {})[rr[1]] = float(rr[2])
@@ -2791,7 +2829,7 @@ def generateCDRS(
             "FROM dsip_lcr_ocn_rates o "
             "JOIN dsip_lcr_carriers lc ON o.carrier_id = lc.id "
             "WHERE o.enabled = 1 AND o.match_type = 'ocn'"
-        )).all()
+        )).all() if tableExists(db, 'dsip_lcr_ocn_rates') and tableExists(db, 'dsip_lcr_carriers') else []
         ocn_rate_lookup = {}  # carrier -> {ocn: rate}
         for rr in ocn_rows:
             ocn_rate_lookup.setdefault(rr[0], {})[rr[1]] = float(rr[2])

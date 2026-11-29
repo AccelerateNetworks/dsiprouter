@@ -54,8 +54,15 @@ def _select_aliases(select_sql):
     return names
 
 
+LCR_COLS = ast.literal_eval(re.search(r'^LCR_CDR_COLUMNS = (\(.*?\))$', SRC, re.M).group(1))
+
+
 def _queries(name):
-    return [m.group(1) for m in re.finditer(name + r' = \(\s*"""(.*?)"""', GEN, re.S)]
+    """The SELECT text, with the LCR column placeholder expanded (the lcr
+    schema; on another schema the same positions hold NULL AS <col>)."""
+    lcr = ', '.join(LCR_COLS)
+    return [m.group(1).replace('{t1_lcr_cols}', lcr).replace('{acc_lcr_cols}', lcr)
+            for m in re.finditer(name + r' = \(\s*"""(.*?)"""', GEN, re.S)]
 
 
 class CdrSort(unittest.TestCase):
@@ -81,6 +88,50 @@ class CdrSort(unittest.TestCase):
         self.assertEqual(len(re.findall(r"sql = sql \+ f?' ORDER BY", GEN)), 2)
         for q in _queries('query1') + _queries('query2'):
             self.assertNotIn('ORDER BY', q)
+
+
+class LcrColumns(unittest.TestCase):
+    """sbc's cdrs/acc have none of the LCR fork columns: select NULL there."""
+
+    class FakeDb:
+        def __init__(self, present):
+            self.present, self.calls = present, 0
+
+        def execute(self, stmt, params):
+            self.calls += 1
+            return type('R', (), {'all': lambda _s: [(c,) for c in params['cols'] if c in self.present]})()
+
+    def helper(self):
+        from _helpers import load_functions
+        import sqlalchemy.sql as sql
+        return load_functions(API_ROUTES, ['LCR_CDR_COLUMNS', '_lcr_cdr_columns_present', 'lcrCdrColumnsSql'],
+                              inject={'text': sql.text, 'bindparam': sql.bindparam})
+
+    def test_whitelist_order_matches(self):
+        self.assertEqual(list(LCR_COLS), _whitelist()[-4:])
+
+    def test_missing_columns_become_null(self):
+        try:
+            h = self.helper()
+        except ImportError:
+            self.skipTest('sqlalchemy not installed')
+        db = self.FakeDb({'media_ip'})
+        self.assertEqual(h.lcrCdrColumnsSql(db, 'acc', 'acc'),
+                         'acc.media_ip, NULL AS lrn, NULL AS lcr_carrier, NULL AS lcr_ocn')
+        h.lcrCdrColumnsSql(db, 'acc', 'acc')
+        self.assertEqual(db.calls, 1)  # cached per table
+        self.assertEqual(h.lcrCdrColumnsSql(self.FakeDb(set(LCR_COLS)), 'cdrs', 't1'),
+                         't1.media_ip, t1.lrn, t1.lcr_carrier, t1.lcr_ocn')
+
+    def test_rate_tables_are_optional(self):
+        for table in ('dsip_lcr_ratedeck', 'dsip_lcr_ocn_rates'):
+            with self.subTest(table=table):
+                i = GEN.index('FROM ' + table)
+                self.assertIn(f"if tableExists(db, '{table}')", GEN[i:i + 400])
+
+    def test_both_halves_use_the_helper(self):
+        self.assertIn("lcrCdrColumnsSql(db, 'cdrs', 't1')", GEN)
+        self.assertIn("lcrCdrColumnsSql(db, 'acc', 'acc')", GEN)
 
 
 class CdrFilters(unittest.TestCase):
