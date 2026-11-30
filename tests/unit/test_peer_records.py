@@ -726,7 +726,8 @@ exit 0
             self.assertNotIn('kamailio', calls.replace('replicate', ''), text)
 
     def test_long_queries_ignore_replication_and_daemon_threads(self):
-        src = open(os.path.join(REPO, 'resources', 'peer', 'replication.sh')).read()
+        with open(os.path.join(REPO, 'resources', 'peer', 'replication.sh')) as fh:
+            src = fh.read()
         self.assertIn("COMMAND IN ('Query', 'Execute')", src)
         self.assertNotIn("COMMAND <> 'Sleep'", src)
 
