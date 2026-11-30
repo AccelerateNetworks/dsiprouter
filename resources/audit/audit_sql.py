@@ -31,6 +31,8 @@ Subcommands (all print SQL or a query on stdout):
                             follow, see drop_stale_sql)
     grants --user NAME      GRANT SELECT ON dsip_audit.*, INSERT on gui_requests (stdin: the
                             user<TAB>host rows of that account in mysql.user)
+    revokes --user NAME     REVOKE TRIGGER statements (stdin: the rows of the trigger-grant
+                            query, as `mysql -N -B` prints them: kind, GRANTEE, schema, table)
     remove                  DROP the audit triggers (stdin: existing names)
     stale-query             the query listing audit triggers in this DB
 
@@ -85,14 +87,15 @@ AUDITED_TABLES = (
 #             (setting_key, template_key, record_key, lookup_key), key_type
 #             or keyword. keepalive has no "key" in it.
 #   also      pwd, pw, psk, credential(s), otp, cookie(s), jwt, salt, hash as
-#             whole words of the name (hash_id and the like are hidden too).
+#             whole words of the name, separated by _ . or - (smtp-pwd,
+#             api.jwt; hash_id and the like are hidden too).
 # Free-text columns (dr_gateways.attrs, dsip_notification.value) are logged
 # as they are: a secret typed into one of those is not caught by its name.
 SENSITIVE_WORDS = (
     r'(?<!by)pass(?!thr|iv)',
     r'secret', r'token', r'cert_data', r'pem',
-    r'(?:^|_)(?:pwd|pw|psk|otp|jwt|salt|cookies?|credentials?|hash)(?:$|_)',
-    r'(?:^|_)ha1',
+    r'(?:^|[_.-])(?:pwd|pw|psk|otp|jwt|salt|cookies?|credentials?|hash)(?:$|[_.-])',
+    r'(?:^|[_.-])ha1',
     r'priv(?!ileg|ate_(?:ip|addr|net))',
     r'(?<!setting_)(?<!template_)(?<!record_)(?<!lookup_)key(?!_type(?:$|_)|word)',
 )
@@ -434,6 +437,60 @@ def grants_sql(user, lines):
     return '\n'.join(out) + '\n'
 
 
+# `mysql -B` (batch mode) writes \0 \n \t \\ as escapes; nothing else
+_BATCH_ESC = {'0': '\0', 'n': '\n', 't': '\t', '\\': '\\'}
+GRANTEE = re.compile(r"^'([^']*)'@'([^']*)'$")
+# a schema grant may be a pattern: % wildcard, \_ and \% escaped
+GRANT_SCHEMA = re.compile(r'^(?:[A-Za-z0-9_$%-]|\\[_%]){1,128}$')
+GRANT_TABLE = re.compile(r'^[A-Za-z0-9_$]{1,64}$')
+
+
+def unescape_batch(field):
+    out = []
+    i = 0
+    while i < len(field):
+        c = field[i]
+        if c != '\\':
+            out.append(c)
+            i += 1
+            continue
+        nxt = field[i + 1:i + 2]
+        if nxt not in _BATCH_ESC:
+            raise ValueError(f'unexpected escape in a DB reply: {field[:80]!r}')
+        out.append(_BATCH_ESC[nxt])
+        i += 2
+    return ''.join(out)
+
+
+def quote_ident(name):
+    return '`' + name.replace('`', '``') + '`'
+
+
+def revokes_sql(user, lines):
+    """REVOKE TRIGGER for each schema- or table-level grant row of the account.
+    lines: kind<TAB>GRANTEE<TAB>schema<TAB>table rows as `mysql -N -B` prints
+    them (the client escapes a backslash, so an escaped-underscore schema
+    grant arrives doubled). Global grants are not handled here."""
+    if not NAME_USER.match(user or ''):
+        raise ValueError(f'invalid DB user name: {user!r}')
+    out = []
+    for line in lines:
+        line = line.rstrip('\n')
+        if not line:
+            continue
+        parts = line.split('\t')
+        if len(parts) != 4:
+            raise ValueError(f'unexpected TRIGGER grant row: {line[:80]!r}')
+        kind, grantee, schema, table = (unescape_batch(p) for p in parts)
+        m = GRANTEE.match(grantee)
+        if kind not in ('schema', 'table') or not m or m.group(1) != user or not HOST.match(m.group(2)) \
+                or not GRANT_SCHEMA.match(schema) \
+                or (kind == 'table' and not GRANT_TABLE.match(table)) or (kind == 'schema' and table):
+            raise ValueError(f'unexpected TRIGGER grant, revoke it by hand: {line[:80]!r}')
+        target = quote_ident(schema) + ('.' + quote_ident(table) if kind == 'table' else '.*')
+        out.append(f'REVOKE TRIGGER ON {target} FROM {sql_str(user)}@{sql_str(m.group(2))};')
+    return '\n'.join(out) + '\n' if out else ''
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
@@ -446,6 +503,8 @@ def main(argv=None):
     p = sub.add_parser('triggers')
     p.add_argument('--stale', default='', help='file with existing audit trigger names')
     p = sub.add_parser('grants')
+    p.add_argument('--user', required=True)
+    p = sub.add_parser('revokes')
     p.add_argument('--user', required=True)
     sub.add_parser('remove')
     args = ap.parse_args(argv)
@@ -466,6 +525,8 @@ def main(argv=None):
             sys.stdout.write(triggers_sql(parse_columns(sys.stdin), existing))
         elif args.cmd == 'grants':
             sys.stdout.write(grants_sql(args.user, sys.stdin))
+        elif args.cmd == 'revokes':
+            sys.stdout.write(revokes_sql(args.user, sys.stdin))
         elif args.cmd == 'remove':
             sys.stdout.write(remove_sql(parse_names(sys.stdin)))
     except ValueError as ex:
