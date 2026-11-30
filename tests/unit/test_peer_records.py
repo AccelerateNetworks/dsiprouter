@@ -164,31 +164,31 @@ class Pull(unittest.TestCase):
 
     def test_id_table_rereads_overlap_and_writes_idempotently(self):
         db = FakeDB({'cdr_id', 'created'}, local_max=5000)
-        asked = self.run_pull('cdrs', db, [[{'cols': ['cdr_id', 'created']}, [4001, 'x'], [5001, 'y']]])
+        asked = self.run_pull('cdrs', db, [[{'tz': pr.local_tz(), 'cols': ['cdr_id', 'created']}, [4001, 'x'], [5001, 'y']]])
         self.assertEqual(asked, ['rows cdrs id %d %d' % (5000 - pr.OVERLAP_IDS, pr.PAGE)])
         self.assertIn('ON DUPLICATE KEY UPDATE', db.written[0][0])
 
     def test_first_copy_asks_peer_for_start(self):
         db = FakeDB({'cdr_id'}, local_max=None)
-        asked = self.run_pull('cdrs', db, [[{'after': 41}], [{'cols': ['cdr_id']}]])
+        asked = self.run_pull('cdrs', db, [[{'after': 41}], [{'tz': pr.local_tz(), 'cols': ['cdr_id']}]])
         self.assertEqual(asked, ['start cdrs', 'rows cdrs id 41 %d' % pr.PAGE])
 
     def test_ids_must_increase_past_position(self):
         for page in ([[3]], [[50], [49]], [['7']]):
             db = FakeDB({'cdr_id'}, local_max=None)
             with self.assertRaises(RuntimeError):
-                self.run_pull('cdrs', db, [[{'after': 10}], [{'cols': ['cdr_id']}] + page])
+                self.run_pull('cdrs', db, [[{'after': 10}], [{'tz': pr.local_tz(), 'cols': ['cdr_id']}] + page])
             self.assertEqual(db.written, [])
 
     def test_ts_table_overlap_and_future_refused(self):
         last = datetime.datetime(2026, 1, 10, 11, 0, 0)
         db = FakeDB({'id', 'updated_at'}, local_max=last)
-        asked = self.run_pull('dsip_decline_log', db, [[{'cols': ['id', 'updated_at']}, [1, '2026-01-10 10:55:00']]])
+        asked = self.run_pull('dsip_decline_log', db, [[{'tz': pr.local_tz(), 'cols': ['id', 'updated_at']}, [1, '2026-01-10 10:55:00']]])
         self.assertIn("'2026-01-10 10:50:00'", asked[0])
         self.assertTrue(db.written[0][0].startswith('REPLACE INTO'))
         db = FakeDB({'id', 'updated_at'}, local_max=last)
         with self.assertRaises(RuntimeError):
-            self.run_pull('dsip_decline_log', db, [[{'cols': ['id', 'updated_at']}, [1, '2027-01-01 00:00:00']]])
+            self.run_pull('dsip_decline_log', db, [[{'tz': pr.local_tz(), 'cols': ['id', 'updated_at']}, [1, '2027-01-01 00:00:00']]])
         self.assertEqual(db.written, [])
 
     def test_ts_table_without_key_refused(self):
@@ -200,12 +200,18 @@ class Pull(unittest.TestCase):
         db = FakeDB({'cdr_id'}, local_max=None)
         rows = [[i] for i in range(11, 11 + pr.PAGE + 1)]
         with self.assertRaises(RuntimeError):
-            self.run_pull('cdrs', db, [[{'after': 10}], [{'cols': ['cdr_id']}] + rows])
+            self.run_pull('cdrs', db, [[{'after': 10}], [{'tz': pr.local_tz(), 'cols': ['cdr_id']}] + rows])
 
     def test_target_must_be_dsippeer_host(self):
         for t in ('-oProxyCommand=x', 'root@peer', 'dsippeer@-x', ''):
             with self.assertRaises(RuntimeError):
                 pr.ask(t, 'start cdrs')
+
+    def test_other_time_zone_refused(self):
+        db = FakeDB({'cdr_id'}, local_max=None)
+        with self.assertRaises(RuntimeError):
+            self.run_pull('cdrs', db, [[{'after': 10}], [{'tz': '+1400', 'cols': ['cdr_id']}, [11]]])
+        self.assertEqual(db.written, [])
 
     def test_non_finite_rejected(self):
         with self.assertRaises(ValueError):

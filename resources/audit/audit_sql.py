@@ -78,14 +78,14 @@ AUDITED_TABLES = (
 #             secret_key, key_pem; not the lookup keys of the fork's tables
 #             (setting_key, template_key, record_key, lookup_key), key_type
 #             or keyword. keepalive has no "key" in it.
-#   also      pwd, pw, psk, credential(s), otp, cookie, jwt, salt, hash.
+#   also      pwd, pw, psk, credential(s), otp, cookie(s), jwt, salt, hash as
+#             whole words of the name (hash_id and the like are hidden too).
 # Free-text columns (dr_gateways.attrs, dsip_notification.value) are logged
 # as they are: a secret typed into one of those is not caught by its name.
 SENSITIVE_COLUMN = re.compile(r'''
       (?<!by)pass(?!thr|iv)
     | secret | token | cert_data | pem
-    | pwd | (?:^|_)pw(?:$|_) | psk | credential | (?:^|_)otp(?:$|_) | cookie | jwt | salt
-    | (?:^|_)hash(?:$|_)
+    | (?:^|_)(?:pwd|pw|psk|otp|jwt|salt|cookies?|credentials?|hash)(?:$|_)
     | (?:^|_)ha1
     | priv(?!ileg|ate_(?:ip|addr|net))
     | (?<!setting_)(?<!template_)(?<!record_)(?<!lookup_)key(?!_type(?:$|_)|word)

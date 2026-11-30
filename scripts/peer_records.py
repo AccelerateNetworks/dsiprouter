@@ -216,12 +216,18 @@ def export(line, out=sys.stdout):
             cur.execute('SELECT * FROM %s WHERE %s >= %%s ORDER BY %s, %s LIMIT %%s OFFSET %%s'
                         % (q(table), q(tcol), q(tcol), order),
                         (req['since'], req['limit'], req['offset']))
-        out.write(json.dumps({'cols': [d[0] for d in cur.description]}) + '\n')
+        out.write(json.dumps({'cols': [d[0] for d in cur.description], 'tz': local_tz()}) + '\n')
         for row in cur:
             out.write(json.dumps([encode(v) for v in row]) + '\n')
     finally:
         db.rollback()
         db.close()
+
+
+def local_tz():
+    """This host's UTC offset now, e.g. '-0800'."""
+    import time
+    return time.strftime('%z')
 
 
 def pk_order(cur, table):
@@ -247,6 +253,7 @@ def ask(target, request, key=None):
     if not TARGET.fullmatch(target or ''):
         raise RuntimeError('target must be dsippeer@<host>')
     cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+           '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
            '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15']
     if key:
         cmd += ['-i', key, '-o', 'IdentitiesOnly=yes']
@@ -257,21 +264,23 @@ def ask(target, request, key=None):
     # timer kills a stalled child, which ends the stdout read
     with tempfile.TemporaryFile() as errf, \
             subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL) as p:
-        timer = threading.Timer(REPLY_DEADLINE, p.kill)
-        timer.start()
+        # the read runs in a thread with its own deadline: a pipe held open
+        # by anything else would never reach EOF
+        box = {}
+        reader = threading.Thread(target=lambda: box.setdefault('data', p.stdout.read(MAX_REPLY + 1)),
+                                  daemon=True)
+        reader.start()
         try:
-            data = p.stdout.read(MAX_REPLY + 1)
-            if len(data) > MAX_REPLY:
-                p.kill()
-                raise RuntimeError('peer reply too large')
-            rc = p.wait(timeout=REPLY_DEADLINE)
-            if not timer.is_alive():
+            reader.join(REPLY_DEADLINE)
+            if reader.is_alive():
                 raise RuntimeError('peer did not answer in %d s' % REPLY_DEADLINE)
+            data = box.get('data', b'')
+            if len(data) > MAX_REPLY:
+                raise RuntimeError('peer reply too large')
+            rc = p.wait(timeout=30)
         except BaseException:
             p.kill()
             raise
-        finally:
-            timer.cancel()
         errf.seek(0)
         err = errf.read(4096)
     if rc != 0:
@@ -379,6 +388,11 @@ def pull_table(target, key, db, table, log, now=None):
         if not lines or not isinstance(lines[0], dict) or not isinstance(lines[0].get('cols'), list):
             raise RuntimeError('%s: bad reply' % table)
         cols = lines[0]['cols']
+        if lines[0].get('tz') != local_tz():
+            # DATETIME columns hold each host's wall time: a different zone
+            # would shift the overlap and trip the future-time check
+            raise RuntimeError('%s: peer time zone %r differs from ours %r'
+                               % (table, lines[0].get('tz'), local_tz()))
         if not all(isinstance(r, list) for r in lines[1:]):
             raise RuntimeError('%s: malformed rows' % table)
         rows = [[decode(v) for v in r] for r in lines[1:]]
