@@ -50,8 +50,9 @@ app_db_user() {
 # belong to the user. Safe to re-run: it also migrates an older layout.
 ssh_dir_init() {
     local f
-    [[ -L $HOME_DIR/.ssh ]] && die "$HOME_DIR/.ssh is a symlink"
+    [[ -L $HOME_DIR ]] && die "$HOME_DIR is a symlink"
     chown "root:$USR" "$HOME_DIR"; chmod 750 "$HOME_DIR"
+    [[ -L $HOME_DIR/.ssh ]] && die "$HOME_DIR/.ssh is a symlink"
     install -d -o root -g "$USR" -m 750 "$HOME_DIR/.ssh"
     for f in authorized_keys known_hosts; do
         [[ -L $HOME_DIR/.ssh/$f ]] && rm -f "$HOME_DIR/.ssh/$f"
@@ -77,11 +78,13 @@ ssh_dir_init() {
 # directory, so there is no symlink to follow.
 put_ssh_file() {
     local name=$1 tmp
-    [[ $(stat -c %U "$HOME_DIR/.ssh") == root ]] || die "$HOME_DIR/.ssh is not root-owned: run init first"
-    tmp=$(mktemp "$HOME_DIR/.ssh/.$name.XXXXXX")
-    cat > "$tmp"
-    chown "root:$USR" "$tmp"; chmod 640 "$tmp"
-    mv -f "$tmp" "$HOME_DIR/.ssh/$name"
+    [[ -d $HOME_DIR/.ssh && ! -L $HOME_DIR/.ssh && $(stat -c %U "$HOME_DIR/.ssh") == root ]] \
+        || die "$HOME_DIR/.ssh is missing, a symlink or not root-owned: run init first"
+    tmp=$(mktemp "$HOME_DIR/.ssh/.$name.XXXXXX") || die "cannot create a temp file"
+    if ! { cat > "$tmp" && chown "root:$USR" "$tmp" && chmod 640 "$tmp" && mv -f "$tmp" "$HOME_DIR/.ssh/$name"; }; then
+        rm -f "$tmp"
+        die "could not write $HOME_DIR/.ssh/$name"
+    fi
 }
 
 cmd_init() {

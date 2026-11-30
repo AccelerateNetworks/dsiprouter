@@ -515,8 +515,6 @@ def pull_table(target, key, db, table, log, now=None):
 
     total = 0
     for _ in range(MAX_PAGES):
-        # recomputed per page: a run can take minutes
-        limit = (now or clock(local_types.get(tcol))) + MAX_SKEW
         if idcol:
             req = 'rows %s id %d %d' % (table, pos['after'], PAGE)
         else:
@@ -545,6 +543,9 @@ def pull_table(target, key, db, table, log, now=None):
                         or any(b <= a for a, b in zip(ids, ids[1:])):
                     raise RuntimeError('%s: ids out of order from peer' % table)
             else:
+                # taken after the reply: a slow request must not make the
+                # peer's newest rows look like the future
+                limit = (now or clock(local_types.get(tcol))) + MAX_SKEW
                 ts = [as_time(r[cols.index(tcol)]) for r in rows]
                 if ts[0] < as_time(pos['since']) or any(b < a for a, b in zip(ts, ts[1:])) or ts[-1] > limit:
                     raise RuntimeError('%s: timestamps out of order or in the future from peer' % table)
@@ -595,9 +596,10 @@ def pull(target, key=None, tables=None, log=print):
         lockf.close()
         log('another pull is running')
         return 0
-    db = connect(DST_DB)
+    db = None
     failed = 0
     try:
+        db = connect(DST_DB)
         for table in tables or TABLES:
             try:
                 pull_table(target, key, db, table, log)
