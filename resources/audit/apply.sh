@@ -249,25 +249,17 @@ if ! GRANTS=$(trigger_grants); then
     err 'could not read the TRIGGER grants of the application account'
     exit 1
 fi
-GRANTEE_RE="^'${KAM_DB_USER}'@'[A-Za-z0-9_.:%-]{1,255}'\$"
-SCHEMA_RE='^[A-Za-z0-9_$%\-]{1,128}$'
-TABLE_RE='^[A-Za-z0-9_$]{0,64}$'
-while IFS=$'\t' read -r KIND G S T; do
-    [[ -n "$KIND" && "$KIND" != global ]] || continue
-    if ! [[ "$G" =~ $GRANTEE_RE && "$S" =~ $SCHEMA_RE && "$T" =~ $TABLE_RE ]]; then
-        err "unexpected TRIGGER grant, revoke it by hand: ${KIND} ${G} ${S} ${T}"
-        exit 1
-    fi
-    if [[ "$KIND" == table ]]; then
-        TARGET="\`${S}\`.\`${T}\`"
-    else
-        TARGET="\`${S}\`.*"
-    fi
-    if ! db <<<"${SESSION} REVOKE TRIGGER ON ${TARGET} FROM ${G}"; then
-        err "could not revoke TRIGGER on ${TARGET} from ${G}"
-        exit 1
-    fi
-done <<<"$GRANTS"
+# the rows come back through `mysql -B`, which doubles a backslash: audit_sql.py
+# undoes that and builds the REVOKEs (global grants are not revoked: the
+# re-check below reports them)
+if ! REVOKES=$(sed '/^global\t/d' <<<"$GRANTS" | gen revokes --user "$KAM_DB_USER"); then
+    err 'unexpected TRIGGER grant from the DB server (see the line above); revoke it by hand'
+    exit 1
+fi
+if [[ -n "$REVOKES" ]] && ! db <<<"${SESSION}"$'\n'"${REVOKES}"; then
+    err 'could not revoke TRIGGER from the application account'
+    exit 1
+fi
 if ! STILL=$(trigger_grants); then
     err 'could not re-read the TRIGGER grants of the application account'
     exit 1

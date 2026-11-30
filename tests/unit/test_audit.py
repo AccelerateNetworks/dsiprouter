@@ -49,15 +49,21 @@ class SensitiveColumns(unittest.TestCase):
         for name in ('password', 'PASSWORD', 'auth_password', 'passwd', 'passphrase', 'secret',
                      'client_secret', 'token', 'api_token', 'key', 'api_key', 'apikey', 'API_KEY',
                      'privkey', 'priv_key', 'private_key', 'secret_key', 'key_pem', 'ha1', 'ha1b',
-                     'auth_ha1', 'cert_data', 'pem', 'cert_pem', 'license_key'):
+                     'auth_ha1', 'cert_data', 'pem', 'cert_pem', 'license_key',
+                     'smtp-pwd', 'api.jwt', 'webhook-psk', 'db.salt', 'x-ha1', 'user-hash-id'):
             with self.subTest(name=name):
                 self.assertTrue(asql.is_sensitive(name))
+
+    def test_sql_regex_matches_python_rule(self):
+        self.assertEqual(asql.SENSITIVE_SQL_REGEX, '(?i)' + asql.SENSITIVE_COLUMN.pattern)
+        self.assertIn('[_.-]', asql.SENSITIVE_SQL_REGEX)
 
     def test_ordinary_columns_are_kept(self):
         for name in ('keepalive', 'setting_key', 'template_key', 'record_key', 'lookup_key',
                      'key_type', 'keyword', 'bypass', 'bypass_lcr', 'rtp_passthrough', 'passive',
                      'alpha1', 'privilege', 'privileges', 'private_ip', 'private_address',
-                     'description', 'address', 'username', 'gwid', 'attrs', 'cert', 'domain'):
+                     'description', 'address', 'username', 'gwid', 'attrs', 'cert', 'domain',
+                     'hashtag', 'power', 'smtp-host', 'api.version', 'pwdx', 'a.hashing'):
             with self.subTest(name=name):
                 self.assertFalse(asql.is_sensitive(name))
 
@@ -287,6 +293,55 @@ class SchemaAndGrants(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 asql.grants_sql('kamailio', bad)
 
+    def test_revokes(self):
+        def run(*rows):
+            return asql.revokes_sql('kamailio', [r + '\n' for r in rows])
+        # batch mode doubled the backslash of an escaped-underscore grant
+        self.assertEqual(run("schema\t'kamailio'@'%'\tkamailio\\\\_prod\t"),
+                         "REVOKE TRIGGER ON `kamailio\\_prod`.* FROM 'kamailio'@'%';\n")
+        self.assertEqual(run("schema\t'kamailio'@'localhost'\tkam%\t"),
+                         "REVOKE TRIGGER ON `kam%`.* FROM 'kamailio'@'localhost';\n")
+        self.assertEqual(run("table\t'kamailio'@'10.0.0.%'\tkamailio\tdr_rules"),
+                         "REVOKE TRIGGER ON `kamailio`.`dr_rules` FROM 'kamailio'@'10.0.0.%';\n")
+        self.assertEqual(run(), '')
+        bad = ("table\t'kamailio'@'%'\tkamailio\t",            # empty table
+               "schema\t'kamailio'@'%'\tkamailio\tdr_rules",    # table on a schema grant
+               "global\t'kamailio'@'%'\t*\t*", "view\t'kamailio'@'%'\tkamailio\t",
+               "schema\t'root'@'%'\tkamailio\t", "schema\t'kamailiox'@'%'\tkamailio\t",
+               "schema\t'kamailio'@'%'\tkamailio\\_prod\t",     # lone backslash (not batch-escaped)
+               "schema\t'kamailio'@'%'\tkam\\xprod\t",
+               "schema\t'kamailio'@'%'\tkam`; DROP DATABASE x; --\t",
+               "schema\t'kamailio'@'%'\tkam\\tx\t", "schema\t'kamailio'@'%'\tkam\\0x\t",
+               "schema\t'kamailio'@'%'\t\t", "schema\t'kamailio'@'h'; DROP'\tkamailio\t",
+               "schema\t'kamailio'@'%'\tkamailio\t\textra", "schema\t'kamailio'@'%'",
+               "table\t'kamailio'@'%'\tkamailio\tdr`rules", "table\t'kamailio'@'%'\tkamailio\tdr_rules\\\\")
+        for row in bad:
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                run(row)
+        # the user is compared as a string, not a regex
+        with self.assertRaises(ValueError):
+            asql.revokes_sql('kam.lio', ["schema\t'kamxlio'@'%'\tkamailio\t\n"])
+        self.assertTrue(asql.revokes_sql('kam.lio', ["schema\t'kam.lio'@'%'\tkamailio\t\n"]))
+        with self.assertRaises(ValueError):
+            asql.revokes_sql("x'; DROP", [])
+
+    def test_main_revokes(self):
+        import contextlib
+        import io
+        import sys
+        old = sys.stdin
+        try:
+            sys.stdin = io.StringIO("schema\t'kamailio'@'%'\tkamailio\\\\_prod\t\n")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(asql.main(['revokes', '--user', 'kamailio']), 0)
+            self.assertEqual(out.getvalue(), "REVOKE TRIGGER ON `kamailio\\_prod`.* FROM 'kamailio'@'%';\n")
+            sys.stdin = io.StringIO("schema\t'x'@'%'\tkamailio\t\n")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(asql.main(['revokes', '--user', 'kamailio']), 1)
+            self.assertEqual(out.getvalue(), '')
+        finally:
+            sys.stdin = old
+
     def test_main_rejects_bad_input(self):
         import contextlib
         import io
@@ -314,6 +369,8 @@ class ApplyScript(unittest.TestCase):
         self.assertIn('gen triggers --stale "${TMP}/existing" <"${TMP}/columns"', self.APPLY)
         self.assertIn('gen grants --user "$KAM_DB_USER" <"${TMP}/accounts"', self.APPLY)
         self.assertIn('gen remove <"${TMP}/existing"', self.APPLY)
+        self.assertNotIn('GRANTEE_RE', self.APPLY)
+        self.assertNotIn('REVOKE TRIGGER', self.APPLY)
         self.assertIn('[[ "$KAM_DB_USER" =~ ^[A-Za-z0-9_.-]{1,80}$', self.APPLY)
 
     def test_privilege_checks_fail_closed(self):
@@ -321,7 +378,7 @@ class ApplyScript(unittest.TestCase):
         for s in ("is_role = 'N'", '--default-character-set=utf8mb4', 'if ! STILL=$(trigger_grants)',
                   'if ! EXTRA=$(query', 'if ! CUR=$(query', 'if ! HAVE=$(query', 'if ! GRANTS=$(trigger_grants)',
                   "'${KAM_DB_NAME}' LIKE TABLE_SCHEMA", 'information_schema.TABLE_PRIVILEGES',
-                  'mysql.roles_mapping', 'REVOKE TRIGGER ON ${TARGET} FROM ${G}', '(( WANT == 0 ))',
+                  'mysql.roles_mapping', 'gen revokes --user "$KAM_DB_USER"', '(( WANT == 0 ))',
                   '-dbname|--dbname|-dbuser|--dbuser'):
             self.assertIn(s, a)
         self.assertNotIn('-z "$ROOT_DB_USER"', a)
