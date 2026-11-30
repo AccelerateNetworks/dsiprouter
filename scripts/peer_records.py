@@ -22,7 +22,8 @@ through the unix socket (no password anywhere):
 
 DB grants (one user per host, created by resources/peer/setup.sh):
   SELECT ON kamailio.<each table in TABLES>
-  SELECT, INSERT, UPDATE, DELETE, CREATE ON kamailio_peer.*
+  SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON kamailio_peer.*
+  (ALTER and INDEX only to add a missing time-column index to a copy)
 """
 
 import base64
@@ -33,8 +34,11 @@ import json
 import os
 import re
 import shlex
+import selectors
+import signal
 import subprocess
 import sys
+import time
 
 SOCKET = os.environ.get('PEER_RECORDS_SOCKET', '/run/mysqld/mysqld.sock')
 SRC_DB = 'kamailio'
@@ -51,14 +55,26 @@ OVERLAP_TIME = datetime.timedelta(minutes=10)
 # Peer timestamps later than this host's clock plus MAX_SKEW are refused:
 # a forged future time would park the copy past real rows. Both hosts keep
 # the same time zone; DATETIME columns hold local wall time and TIMESTAMP
-# columns travel as UTC, so the bound is the later of the two clocks.
+# columns travel as UTC (the session time zone), so the bound and the backfill
+# cutoff use the clock that matches the column's type (see clock()).
 MAX_SKEW = datetime.timedelta(minutes=5)
 REPLY_DEADLINE = 600   # seconds for one export request, end to end
+MAX_ERR = 1 << 20      # bytes of ssh stderr tolerated before the child is killed
+ERR_KEEP = 4096        # last bytes of stderr kept for the error message
+TS_INDEX = 'dsip_peer_ts'   # index on the time column of an updated-in-place table
 
 # table: (id column or None, time column, days to backfill on the first copy)
 #   id column set: append-only, copied by increasing id (INSERT IGNORE)
 #   id column None: rows are updated in place, copied by the time column,
 #                   which must move forward on every update (REPLACE)
+#                   (apply.sh indexes that column; no index, no cheap paging)
+# Known limits, accepted:
+#   - id mode: a row replaced at the source under a higher id with the same
+#     unique callid keeps its stale copy here: the receiver's unique key makes
+#     the new row a duplicate, and the upsert leaves the existing row as is.
+#   - DATETIME ts tables hold local wall time; when the clocks go back an hour
+#     in autumn, about 45 minutes of rows (the hour minus OVERLAP_TIME of 10
+#     minutes) can be skipped once a year. TIMESTAMP columns are not affected.
 TABLES = {
     'cdrs':                         ('cdr_id', 'created', 90),
     'missed_calls':                 ('id', 'time', 90),
@@ -147,6 +163,8 @@ def parse_request(line):
             if len(args) != 5:
                 raise Refused('bad ts request')
             since = datetime.datetime.fromisoformat(args[2])
+            if since.tzinfo is not None:
+                raise Refused('time zones are not accepted')
             offset, limit = int(args[3]), int(args[4])
             if offset < 0 or offset > 100_000:
                 raise Refused('bad offset')
@@ -193,8 +211,10 @@ def export(line, out=sys.stdout):
         cur = db.cursor()
         cur.execute('SET SESSION TRANSACTION READ ONLY')
         if req['verb'] == 'start':
-            # local wall time: DATETIME columns hold it (the session is UTC)
-            cutoff = datetime.datetime.now() - datetime.timedelta(days=days)
+            # TIMESTAMP columns compare in UTC (the session time zone),
+            # DATETIME columns hold local wall time
+            dtype = col_type(cur, SRC_DB, table, tcol)
+            cutoff = clock(dtype) - datetime.timedelta(days=days)
             if idcol:
                 out.write(json.dumps({'after': first_after(cur, table, idcol, tcol, cutoff)}) + '\n')
             else:
@@ -212,8 +232,12 @@ def export(line, out=sys.stdout):
         for row in cur:
             out.write(json.dumps([encode(v) for v in row]) + '\n')
     finally:
-        db.rollback()
-        db.close()
+        # no rollback: on a streaming cursor with unread rows it raises and
+        # would mask the real error; closing ends the read-only transaction
+        try:
+            db.close()
+        except Exception:
+            pass
 
 
 def one(cur, sql, args=()):
@@ -228,7 +252,7 @@ def first_after(cur, table, idcol, tcol, cutoff):
     the whole table: the time column has no index on every table."""
     lo = one(cur, 'SELECT MIN(%s) FROM %s' % (q(idcol), q(table)))
     hi = one(cur, 'SELECT MAX(%s) FROM %s' % (q(idcol), q(table)))
-    if lo is None:
+    if lo is None or hi is None:
         return 0
     first_row = 'SELECT %s, %s FROM %s WHERE %s >= %%s ORDER BY %s LIMIT 1' % (
         q(idcol), q(tcol), q(table), q(idcol), q(idcol))
@@ -236,18 +260,38 @@ def first_after(cur, table, idcol, tcol, cutoff):
     def newer(i):
         cur.execute(first_row, (i,))
         r = cur.fetchall()
+        if not r:
+            # rows deleted since MAX(): no row at or after i
+            return None, False
         return r[0][0], (r[0][1] is not None and r[0][1] >= cutoff)
-    # smallest id whose row is newer than cutoff; mid <= hi = MAX(id), so a
-    # row at or after mid always exists
+    # smallest id whose row is newer than cutoff; a row at or after mid
+    # normally exists (mid <= MAX(id)), unless it was deleted meanwhile
     top, found = hi, None
     while lo <= hi:
         mid = (lo + hi) // 2
         rid, ok = newer(mid)
-        if ok:
+        if rid is None:
+            hi = mid - 1
+        elif ok:
             found, hi = rid, mid - 1
         else:
             lo = rid + 1
-    return int(found - 1) if found is not None else int(top)
+    return max(0, int(found - 1) if found is not None else int(top))
+
+
+def col_type(cur, schema, table, column):
+    """The column's data_type ('timestamp', 'datetime', ...), lower case."""
+    t = one(cur, 'SELECT data_type FROM information_schema.columns WHERE table_schema = %s '
+                 'AND table_name = %s AND column_name = %s', (schema, table, column))
+    return str(t).lower() if t else None
+
+
+def clock(dtype):
+    """Now in the form the column holds: UTC for TIMESTAMP (the session time
+    zone is UTC), local wall time for DATETIME."""
+    if dtype == 'timestamp':
+        return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    return datetime.datetime.now()
 
 
 def local_tz():
@@ -278,40 +322,66 @@ def ask(target, request, key=None):
     """Run one export request on the peer; returns its JSON lines."""
     if not TARGET.fullmatch(target or ''):
         raise RuntimeError('target must be dsippeer@<host>')
-    cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+    cmd = [os.environ.get('PEER_RECORDS_SSH', 'ssh'), '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
            '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15']
     if key:
         cmd += ['-i', key, '-o', 'IdentitiesOnly=yes']
     cmd += ['--', target, request]
-    import tempfile
-    import threading
-    # stderr to a file, so a chatty child can't block on a full pipe; a
-    # timer kills a stalled child, which ends the stdout read
-    with tempfile.TemporaryFile() as errf, \
-            subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL) as p:
-        # the read runs in a thread with its own deadline: a pipe held open
-        # by anything else would never reach EOF
-        box = {}
-        reader = threading.Thread(target=lambda: box.setdefault('data', p.stdout.read(MAX_REPLY + 1)),
-                                  daemon=True)
-        reader.start()
-        try:
-            reader.join(REPLY_DEADLINE)
-            if reader.is_alive():
-                raise RuntimeError('peer did not answer in %d s' % REPLY_DEADLINE)
-            data = box.get('data', b'')
-            if len(data) > MAX_REPLY:
-                raise RuntimeError('peer reply too large')
-            rc = p.wait(timeout=30)
-        except BaseException:
-            p.kill()
-            raise
-        errf.seek(0)
-        err = errf.read(4096)
+    # One thread, one deadline: both pipes are read with select, stdout is
+    # capped, stderr keeps only its tail. The child runs in its own process
+    # group, so a kill also reaches anything it started.
+    deadline = time.monotonic() + REPLY_DEADLINE
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    sel = selectors.DefaultSelector()
+    out, err, err_total = bytearray(), b'', 0
+    problem, rc = None, None
+    try:
+        sel.register(p.stdout, selectors.EVENT_READ, 'out')
+        sel.register(p.stderr, selectors.EVENT_READ, 'err')
+        while sel.get_map() and problem is None:
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                problem = 'peer did not answer in %d s' % REPLY_DEADLINE
+                break
+            for k, _ in sel.select(wait):
+                chunk = os.read(k.fd, 65536)
+                if not chunk:
+                    sel.unregister(k.fileobj)
+                elif k.data == 'out':
+                    out += chunk
+                    if len(out) > MAX_REPLY:
+                        problem = 'peer reply too large'
+                else:
+                    err_total += len(chunk)
+                    err = (err + chunk)[-ERR_KEEP:]
+                    if err_total > MAX_ERR:
+                        problem = 'peer sent too much on stderr'
+        if problem is None:
+            try:
+                rc = p.wait(timeout=max(1.0, min(30.0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                problem = 'peer did not exit'
+    finally:
+        if rc is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        sel.close()
+        for f in (p.stdout, p.stderr):
+            try:
+                f.close()
+            except Exception:
+                pass
+        if rc is None:
+            p.wait()
+    if problem:
+        raise RuntimeError(problem)
     if rc != 0:
         raise RuntimeError('peer refused or failed (%d): %s' % (rc, err.decode(errors='replace').strip()[-300:]))
-    lines = [json.loads(l, parse_constant=_no_constant) for l in data.decode().splitlines() if l.strip()]
+    lines = [json.loads(l, parse_constant=_no_constant) for l in bytes(out).decode().splitlines() if l.strip()]
     if len(lines) > PAGE + 1:
         raise RuntimeError('peer sent more rows than asked')
     return lines
@@ -338,26 +408,47 @@ def build_write(table, cols, local_cols, idcol=None):
 
 
 def next_ts_position(rows, tcol_index, since, offset):
-    """Where the next ts page starts: the last timestamp seen, skipping the
-    rows already read at that timestamp."""
-    last = rows[-1][tcol_index]
-    same = 0
-    for r in reversed(rows):
-        if r[tcol_index] != last:
-            break
-        same += 1
-    if as_time(last) == as_time(since):
-        return since, offset + same
-    return encode(as_time(last)), same
+    """Where the next ts page starts. Normally the last timestamp seen with
+    offset 0: its rows are read again (REPLACE is idempotent), so a row
+    updated away from that second between pages can't shift an offset and
+    skip a neighbour. Only a page that lies entirely inside one timestamp
+    keeps an offset, because without it the next page would be the same
+    one. A page that spans several timestamps always ends later than it
+    started, so the position moves forward and can't loop."""
+    first, last = as_time(rows[0][tcol_index]), as_time(rows[-1][tcol_index])
+    if first != last:
+        return encode(last), 0
+    if last == as_time(since):
+        return since, offset + len(rows)
+    return encode(last), len(rows)
 
 
 def as_time(v):
-    if isinstance(v, datetime.datetime):
-        return v
-    try:
-        return datetime.datetime.fromisoformat(str(v))
-    except ValueError:
-        raise RuntimeError('bad timestamp from peer')
+    """A naive timestamp, from a datetime or an ISO string. Time zones are
+    refused: every column is naive local or UTC wall time."""
+    if not isinstance(v, datetime.datetime):
+        try:
+            v = datetime.datetime.fromisoformat(str(v))
+        except ValueError:
+            raise RuntimeError('bad timestamp from peer')
+    if v.tzinfo is not None:
+        raise RuntimeError('bad timestamp from peer (time zone)')
+    return v
+
+
+def check_start(reply, idcol):
+    """The peer's answer to 'start <table>': the first position to copy from."""
+    if not isinstance(reply, dict):
+        raise RuntimeError('bad start reply')
+    if idcol:
+        after = reply.get('after')
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0:
+            raise RuntimeError('bad start reply (after)')
+        return after
+    since = reply.get('since')
+    if not isinstance(since, str):
+        raise RuntimeError('bad start reply (since)')
+    return as_time(since)
 
 
 def has_key(cur, table, column=None):
@@ -374,23 +465,41 @@ def has_key(cur, table, column=None):
     return cur.fetchone() is not None
 
 
+def has_time_index(cur, table, column):
+    cur.execute("SELECT 1 FROM information_schema.statistics WHERE table_schema = %s AND table_name = %s "
+                "AND column_name = %s AND seq_in_index = 1 LIMIT 1", (DST_DB, table, column))
+    return cur.fetchone() is not None
+
+
 def pull_table(target, key, db, table, log, now=None):
     idcol, tcol, _ = TABLES[table]
     cur = db.cursor()
-    cur.execute('CREATE TABLE IF NOT EXISTS %s.%s LIKE %s.%s' % (q(DST_DB), q(table), q(SRC_DB), q(table)))
-    cur.execute('SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s',
+    # DDL (and its metadata lock) only when the copy is missing
+    cur.execute('SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = %s',
                 (DST_DB, table))
-    local_cols = {r[0] for r in cur.fetchall()}
+    if cur.fetchone() is None:
+        cur.execute('CREATE TABLE IF NOT EXISTS %s.%s LIKE %s.%s' % (q(DST_DB), q(table), q(SRC_DB), q(table)))
+    cur.execute('SELECT column_name, data_type FROM information_schema.columns '
+                'WHERE table_schema = %s AND table_name = %s', (DST_DB, table))
+    local_types = {r[0]: str(r[1]).lower() for r in cur.fetchall()}
+    local_cols = set(local_types)
     if not has_key(cur, table, idcol):
         raise RuntimeError('%s: local copy has no unique key%s, re-read rows would duplicate'
                            % (table, ' on ' + idcol if idcol else ''))
-    now = now or max(datetime.datetime.now(), datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None))
-    limit = now + MAX_SKEW
+    if not idcol and not has_time_index(cur, table, tcol):
+        # a copy made before the source had the index; without it every run
+        # scans and sorts the table. Not fatal: paging still works.
+        try:
+            cur.execute('SET SESSION lock_wait_timeout = 10')
+            cur.execute('ALTER TABLE %s ADD INDEX IF NOT EXISTS %s (%s), ALGORITHM=INPLACE, LOCK=NONE'
+                        % (q(table), q(TS_INDEX), q(tcol)))
+        except Exception as ex:
+            log('%s: could not add the %s index: %s' % (table, tcol, ex))
     if idcol:
         cur.execute('SELECT MAX(%s) FROM %s' % (q(idcol), q(table)))
         after = cur.fetchone()[0]
         if after is None:
-            after = int(ask(target, 'start %s' % table, key)[0]['after'])
+            after = check_start((ask(target, 'start %s' % table, key) or [None])[0], idcol)
         else:
             after = max(0, int(after) - OVERLAP_IDS)
         pos = {'after': after}
@@ -398,7 +507,7 @@ def pull_table(target, key, db, table, log, now=None):
         cur.execute('SELECT MAX(%s) FROM %s' % (q(tcol), q(table)))
         since = cur.fetchone()[0]
         if since is None:
-            since = as_time(ask(target, 'start %s' % table, key)[0]['since'])
+            since = check_start((ask(target, 'start %s' % table, key) or [None])[0], idcol)
         else:
             since = as_time(since) - OVERLAP_TIME
         pos = {'since': encode(since), 'offset': 0}
@@ -406,6 +515,8 @@ def pull_table(target, key, db, table, log, now=None):
 
     total = 0
     for _ in range(MAX_PAGES):
+        # recomputed per page: a run can take minutes
+        limit = (now or clock(local_types.get(tcol))) + MAX_SKEW
         if idcol:
             req = 'rows %s id %d %d' % (table, pos['after'], PAGE)
         else:
@@ -451,11 +562,37 @@ def pull_table(target, key, db, table, log, now=None):
     return total
 
 
+def recover(db, log):
+    """After a failed table: roll back, or when the connection is gone
+    reconnect, so the next table doesn't fail with it. None if that fails."""
+    try:
+        db.rollback()
+        return db
+    except Exception:
+        pass
+    try:
+        db.ping(reconnect=True)
+        db.rollback()
+        return db
+    except Exception:
+        pass
+    try:
+        db.close()
+    except Exception:
+        pass
+    try:
+        return connect(DST_DB)
+    except Exception as ex:
+        log('reconnect failed: %s' % ex)
+        return None
+
+
 def pull(target, key=None, tables=None, log=print):
     lockf = open(os.path.join(os.path.expanduser('~'), '.peer_records.lock'), 'w')
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lockf.close()
         log('another pull is running')
         return 0
     db = connect(DST_DB)
@@ -465,11 +602,20 @@ def pull(target, key=None, tables=None, log=print):
             try:
                 pull_table(target, key, db, table, log)
             except Exception as ex:
-                db.rollback()
                 failed += 1
                 log('%s: failed: %s' % (table, ex))
+                db = recover(db, log)
+                if db is None:
+                    failed += 1
+                    log('no database connection; remaining tables skipped')
+                    break
     finally:
-        db.close()
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        lockf.close()
     return 1 if failed else 0
 
 

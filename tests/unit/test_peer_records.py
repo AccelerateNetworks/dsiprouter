@@ -6,6 +6,10 @@ import importlib.util
 import io
 import json
 import os
+import stat
+import subprocess
+import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -93,13 +97,47 @@ class Writes(unittest.TestCase):
 
     def test_ts_paging(self):
         rows = [[1, '2026-01-01 00:00:01'], [2, '2026-01-01 00:00:02'], [3, '2026-01-01 00:00:02']]
-        self.assertEqual(pr.next_ts_position(rows, 1, '2026-01-01 00:00:00', 0), ('2026-01-01 00:00:02', 2))
+        # the boundary second is read again from its start, no offset carried
+        self.assertEqual(pr.next_ts_position(rows, 1, '2026-01-01 00:00:00', 0), ('2026-01-01 00:00:02', 0))
         # same instant written differently still counts as the same timestamp
         self.assertEqual(pr.next_ts_position([[1, '2026-01-01T00:00:00.000000']], 1, '2026-01-01 00:00:00', 2),
                          ('2026-01-01 00:00:00', 3))
         # a full page all at the start timestamp moves on by offset
         same = [[i, '2026-01-01 00:00:00'] for i in range(4)]
         self.assertEqual(pr.next_ts_position(same, 1, '2026-01-01 00:00:00', 4), ('2026-01-01 00:00:00', 8))
+
+    def test_ts_paging_mixed_formats(self):
+        rows = [[1, '2026-01-01T00:00:01'], [2, '2026-01-01 00:00:02.000000'], [3, '2026-01-01T00:00:02']]
+        self.assertEqual(pr.next_ts_position(rows, 1, '2026-01-01 00:00:00', 7), ('2026-01-01 00:00:02', 0))
+        # one instant in several spellings is one timestamp: offset moves on
+        same = [[1, '2026-01-01 00:00:05'], [2, '2026-01-01T00:00:05.000000'], [3, '2026-01-01 00:00:05.0']]
+        self.assertEqual(pr.next_ts_position(same, 1, '2026-01-01 00:00:00', 0), ('2026-01-01 00:00:05', 3))
+        self.assertEqual(pr.next_ts_position(same, 1, '2026-01-01T00:00:05', 4), ('2026-01-01T00:00:05', 7))
+        # progress: a page spanning several timestamps ends later than its start
+        self.assertGreater(pr.as_time(pr.next_ts_position(rows, 1, '2026-01-01 00:00:01', 0)[0]),
+                           pr.as_time('2026-01-01 00:00:01'))
+
+    def test_time_zones_refused(self):
+        for v in ('2026-01-01T00:00:00+00:00', '2026-01-01 00:00:00Z', '2026-01-01 00:00:00-08:00'):
+            with self.assertRaises(RuntimeError, msg=v):
+                pr.as_time(v)
+            with self.assertRaises(pr.Refused, msg=v):
+                pr.parse_request("rows dsip_decline_log ts '%s' 0 10" % v)
+        with self.assertRaises(RuntimeError):
+            pr.as_time(datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc))
+        self.assertEqual(pr.as_time('2026-01-01 00:00:00'), datetime.datetime(2026, 1, 1))
+
+    def test_start_reply_validation(self):
+        self.assertEqual(pr.check_start({'after': 0}, 'id'), 0)
+        self.assertEqual(pr.check_start({'since': '2026-01-01 00:00:00'}, None), datetime.datetime(2026, 1, 1))
+        for bad in (None, [], 'x', {}, {'after': True}, {'after': -1}, {'after': '5'}, {'after': 1.5},
+                    {'since': '2026-01-01'}):
+            with self.assertRaises(RuntimeError, msg=repr(bad)):
+                pr.check_start(bad, 'id')
+        for bad in (None, {}, {'since': None}, {'since': 5}, {'since': 'nottime'}, {'since': '2026-01-01T00:00:00Z'},
+                    {'after': 5}):
+            with self.assertRaises(RuntimeError, msg=repr(bad)):
+                pr.check_start(bad, None)
 
     def test_every_table_has_a_time_column_and_backfill(self):
         for t, (idcol, tcol, days) in pr.TABLES.items():
@@ -117,8 +155,12 @@ class FakeCursor:
 
     def execute(self, sql, args=None):
         self.db.sql.append(sql)
-        if sql.startswith('SELECT column_name FROM information_schema.columns'):
-            self.result = [(c,) for c in self.db.local_cols]
+        if sql.startswith('SELECT column_name, data_type FROM information_schema.columns'):
+            self.result = [(c, self.db.types.get(c, 'datetime')) for c in self.db.local_cols]
+        elif sql.startswith('SELECT 1 FROM information_schema.tables'):
+            self.result = [(1,)] if self.db.has_table else []
+        elif 'seq_in_index = 1' in sql:
+            self.result = [(1,)] if self.db.has_tindex else []
         elif 'information_schema.statistics' in sql:
             self.result = [(1,)] if self.db.has_key else []
         elif sql == 'SELECT NOW()':
@@ -139,14 +181,26 @@ class FakeCursor:
 
 
 class FakeDB:
-    def __init__(self, local_cols, local_max=None, has_key=True):
+    def __init__(self, local_cols, local_max=None, has_key=True, has_table=True, has_tindex=True, types=None):
         self.local_cols, self.local_max, self.has_key = local_cols, local_max, has_key
+        self.has_table, self.has_tindex, self.types = has_table, has_tindex, types or {}
         self.sql, self.written = [], []
+        self.broken = False
 
     def cursor(self):
         return FakeCursor(self)
 
     def commit(self):
+        pass
+
+    def rollback(self):
+        if self.broken:
+            raise RuntimeError('connection lost')
+
+    def ping(self, reconnect=True):
+        raise RuntimeError('cannot reconnect')
+
+    def close(self):
         pass
 
 
@@ -213,6 +267,61 @@ class Pull(unittest.TestCase):
             self.run_pull('cdrs', db, [[{'after': 10}], [{'tz': '+1400', 'cols': ['cdr_id']}, [11]]])
         self.assertEqual(db.written, [])
 
+    def test_bad_start_reply_refused(self):
+        for reply in ([], [{'after': -3}], [{'after': True}], [{'x': 1}], ['str']):
+            db = FakeDB({'cdr_id'}, local_max=None)
+            with self.assertRaises(RuntimeError, msg=repr(reply)):
+                self.run_pull('cdrs', db, [reply])
+        db = FakeDB({'id', 'updated_at'}, local_max=None)
+        with self.assertRaises(RuntimeError):
+            self.run_pull('dsip_decline_log', db, [[{'since': '2026-01-01 00:00:00+00:00'}]])
+
+    def test_copy_created_only_when_missing(self):
+        db = FakeDB({'cdr_id'}, local_max=5000)
+        self.run_pull('cdrs', db, [[{'tz': pr.local_tz(), 'cols': ['cdr_id']}]])
+        self.assertFalse([s for s in db.sql if s.startswith('CREATE TABLE')])
+        db = FakeDB({'cdr_id'}, local_max=5000, has_table=False)
+        self.run_pull('cdrs', db, [[{'tz': pr.local_tz(), 'cols': ['cdr_id']}]])
+        self.assertTrue([s for s in db.sql if s.startswith('CREATE TABLE IF NOT EXISTS')])
+
+    def test_missing_time_index_added_to_existing_copy(self):
+        reply = [[{'tz': pr.local_tz(), 'cols': ['id', 'updated_at']}]]
+        db = FakeDB({'id', 'updated_at'}, local_max=NOW, has_tindex=False)
+        self.run_pull('dsip_decline_log', db, [list(r) for r in reply])
+        alters = [s for s in db.sql if s.startswith('ALTER TABLE')]
+        self.assertEqual(alters, ['ALTER TABLE `dsip_decline_log` ADD INDEX IF NOT EXISTS `dsip_peer_ts` '
+                                  '(`updated_at`), ALGORITHM=INPLACE, LOCK=NONE'])
+        db = FakeDB({'id', 'updated_at'}, local_max=NOW)
+        self.run_pull('dsip_decline_log', db, [list(r) for r in reply])
+        self.assertFalse([s for s in db.sql if s.startswith('ALTER TABLE')])
+        # id tables are paged by their key: no index added
+        db = FakeDB({'cdr_id'}, local_max=5, has_tindex=False)
+        self.run_pull('cdrs', db, [[{'tz': pr.local_tz(), 'cols': ['cdr_id']}]])
+        self.assertFalse([s for s in db.sql if s.startswith('ALTER TABLE')])
+
+    def test_limit_recomputed_per_page_and_by_column_type(self):
+        clock = mock.Mock(side_effect=[NOW, NOW])
+        tz = pr.local_tz()
+        replies = [[{'tz': tz, 'cols': ['id', 'updated_at']}, [1, '2026-01-10 11:00:01'], [2, '2026-01-10 11:00:02']],
+                   [{'tz': tz, 'cols': ['id', 'updated_at']}, [3, '2026-01-10 11:00:03']]]
+        asked = []
+        db = FakeDB({'id', 'updated_at'}, local_max=datetime.datetime(2026, 1, 10, 11, 0, 5), types={'updated_at': 'timestamp'})
+
+        def fake_ask(target, request, key=None):
+            asked.append(request)
+            return replies.pop(0)
+        with mock.patch.object(pr, 'ask', side_effect=fake_ask), mock.patch.object(pr, 'clock', clock), \
+                mock.patch.object(pr, 'PAGE', 2):
+            pr.pull_table('dsippeer@peer.example.com', None, db, 'dsip_decline_log', lambda m: None)
+        self.assertEqual(clock.call_args_list, [mock.call('timestamp')] * 2)
+        self.assertIn("'2026-01-10 11:00:02' 0 2", asked[1])
+
+    def test_clock_matches_column_type(self):
+        utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        self.assertLess(abs(pr.clock('timestamp') - utc), datetime.timedelta(seconds=5))
+        self.assertLess(abs(pr.clock('datetime') - datetime.datetime.now()), datetime.timedelta(seconds=5))
+        self.assertIsNone(pr.clock('timestamp').tzinfo)
+
     def test_non_finite_rejected(self):
         with self.assertRaises(ValueError):
             pr.decode(float('nan'))
@@ -250,6 +359,299 @@ class BackfillStart(unittest.TestCase):
             self.assertEqual(pr.first_after(cur, 't', 'id', 'ts', cut), newer[0] - 1 if newer else ids[-1])
             self.assertLess(cur.reads, 30)
         self.assertEqual(pr.first_after(self.Cur([]), 't', 'id', 'ts', t(0)), 0)
+
+    def test_id_zero_is_clamped(self):
+        t = datetime.datetime(2026, 1, 1)
+        self.assertEqual(pr.first_after(self.Cur([(0, t), (1, t)]), 't', 'id', 'ts', t), 0)
+
+    def test_rows_deleted_between_lookups(self):
+        t = datetime.datetime(2026, 1, 1)
+
+        class Gone(self.Cur):
+            def execute(self, sql, args=()):
+                if sql.startswith('SELECT MIN'):
+                    self.result = [(1,)]
+                elif sql.startswith('SELECT MAX'):
+                    self.result = [(100,)]
+                else:
+                    self.result = []      # every row at or after the id is gone
+        self.assertEqual(pr.first_after(Gone([]), 't', 'id', 'ts', t), 100)
+
+        class OnlyMax(self.Cur):
+            def execute(self, sql, args=()):
+                self.result = [(None,)] if sql.startswith('SELECT MAX') else [(1,)]
+        self.assertEqual(pr.first_after(OnlyMax([]), 't', 'id', 'ts', t), 0)
+
+
+FAKE_SSH = {
+    'ok': '#!/bin/sh\nprintf \'{"after": 5}\\n\'\n',
+    'hang': '#!/bin/sh\nsleep 30\n',
+    # exits but a background child keeps both pipes open
+    'held': '#!/bin/sh\n(sleep 30) &\nprintf \'{"after": 5}\\n\'\n',
+    'big': '#!/bin/sh\nhead -c 100000 /dev/zero | tr \'\\0\' x\nsleep 30\n',
+    'flood': '#!/bin/sh\nhead -c 3000000 /dev/zero >&2\nsleep 30\n',
+    'fail': '#!/bin/sh\necho first-line >&2\nhead -c 6000 /dev/zero | tr \'\\0\' a >&2\necho tail-marker >&2\nexit 255\n',
+    'args': '#!/bin/sh\nprintf \'{"argv": "%s"}\\n\' "$*"\n',
+}
+
+
+class Ask(unittest.TestCase):
+    """ask() with a fake ssh: one thread, one deadline, bounded buffers."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def ask(self, kind, **patches):
+        path = os.path.join(self.tmp.name, 'ssh-' + kind)
+        with open(path, 'w') as fh:
+            fh.write(FAKE_SSH[kind])
+        os.chmod(path, 0o755)
+        with mock.patch.dict(os.environ, {'PEER_RECORDS_SSH': path}), \
+                mock.patch.multiple(pr, **(patches or {'PAGE': pr.PAGE})):
+            return pr.ask('dsippeer@peer.example.com', 'start cdrs')
+
+    def timed_error(self, kind, **patches):
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as cm:
+            self.ask(kind, **patches)
+        self.assertLess(time.monotonic() - t0, 10)
+        return str(cm.exception)
+
+    def test_normal_reply(self):
+        self.assertEqual(self.ask('ok'), [{'after': 5}])
+
+    def test_command_line(self):
+        lines = self.ask('args')
+        argv = lines[0]['argv']
+        self.assertIn('ControlMaster=no', argv)
+        self.assertTrue(argv.endswith('-- dsippeer@peer.example.com start cdrs'), argv)
+
+    def test_deadline(self):
+        self.assertIn('did not answer', self.timed_error('hang', REPLY_DEADLINE=0.5))
+
+    def test_pipe_held_by_a_child(self):
+        self.assertIn('did not answer', self.timed_error('held', REPLY_DEADLINE=0.5))
+
+    def test_reply_too_large(self):
+        self.assertIn('too large', self.timed_error('big', MAX_REPLY=1000))
+
+    def test_stderr_flood_is_capped(self):
+        self.assertIn('stderr', self.timed_error('flood', MAX_ERR=10000))
+
+    def test_failure_keeps_the_stderr_tail(self):
+        msg = self.timed_error('fail')
+        self.assertIn('(255)', msg)
+        self.assertIn('tail-marker', msg)
+        self.assertNotIn('first-line', msg)
+        self.assertLess(len(msg), 400)
+
+
+class FakeSrcCursor:
+    def __init__(self, db):
+        self.db, self.description, self.rows = db, None, []
+
+    def execute(self, sql, args=None):
+        if self.db.fail_on and self.db.fail_on in sql:
+            raise RuntimeError('query failed')
+        if sql.startswith('SELECT * FROM'):
+            self.description = [('cdr_id',), ('created',)]
+            self.rows = [(1, datetime.datetime(2026, 1, 2, 3, 4, 5)), (2, None)]
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
+class FakeSrcDB:
+    def __init__(self, fail_on=None):
+        self.fail_on, self.closed = fail_on, False
+
+    def cursor(self):
+        return FakeSrcCursor(self)
+
+    def rollback(self):
+        raise RuntimeError('rollback masks the real error')
+
+    def close(self):
+        self.closed = True
+
+
+class Export(unittest.TestCase):
+
+    def test_reply_is_json_lines(self):
+        db, out = FakeSrcDB(), io.StringIO()
+        with mock.patch.object(pr, 'connect', return_value=db):
+            pr.export('rows cdrs id 0 10', out)
+        lines = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(lines[0]['cols'], ['cdr_id', 'created'])
+        self.assertEqual(lines[1:], [[1, '2026-01-02 03:04:05'], [2, None]])
+        self.assertTrue(db.closed)
+
+    def test_unknown_requests_refused_before_connecting(self):
+        for line in ('rows acc id 0 10', 'drop cdrs', '', 'rows cdrs id 0 10; x'):
+            with mock.patch.object(pr, 'connect') as conn, self.assertRaises(pr.Refused):
+                pr.export(line, io.StringIO())
+            conn.assert_not_called()
+
+    def test_error_keeps_its_message_and_closes(self):
+        db = FakeSrcDB(fail_on='SELECT * FROM')
+        with mock.patch.object(pr, 'connect', return_value=db), self.assertRaisesRegex(RuntimeError, 'query failed'):
+            pr.export('rows cdrs id 0 10', io.StringIO())
+        self.assertTrue(db.closed)
+
+    def test_start_cutoff_follows_the_column_type(self):
+        seen = []
+
+        class Cur(FakeSrcCursor):
+            def execute(self, sql, args=None):
+                if 'information_schema.columns' in sql:
+                    self.result = [('timestamp',)]
+                elif sql.startswith('SELECT'):
+                    self.result = [(None,)]
+                    seen.append(sql)
+
+            def fetchall(self):
+                return self.result
+
+        class DB(FakeSrcDB):
+            def cursor(self):
+                return Cur(self)
+        with mock.patch.object(pr, 'connect', return_value=DB()), \
+                mock.patch.object(pr, 'clock', return_value=NOW) as clock:
+            out = io.StringIO()
+            pr.export('start dsip_decline_log', out)
+        clock.assert_called_once_with('timestamp')
+        self.assertEqual(json.loads(out.getvalue()), {'since': '2025-10-12 12:00:00'})
+
+
+class PullLoop(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {'HOME': self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_one_failing_table_does_not_stop_the_rest(self):
+        done, logs = [], []
+
+        def fake(target, key, db, table, log, now=None):
+            if table == 'cdrs':
+                raise RuntimeError('boom')
+            done.append(table)
+        with mock.patch.object(pr, 'connect', return_value=FakeDB(set())), \
+                mock.patch.object(pr, 'pull_table', side_effect=fake):
+            rc = pr.pull('dsippeer@peer.example.com', None, ['cdrs', 'missed_calls'], logs.append)
+        self.assertEqual((rc, done), (1, ['missed_calls']))
+        self.assertTrue(any('cdrs: failed: boom' in l for l in logs))
+
+    def test_dropped_connection_is_replaced_before_the_next_table(self):
+        first, second = FakeDB(set()), FakeDB(set())
+        first.broken = True
+        used = []
+
+        def fake(target, key, db, table, log, now=None):
+            used.append((table, db))
+            if table == 'cdrs':
+                raise RuntimeError('lost connection')
+        with mock.patch.object(pr, 'connect', side_effect=[first, second]), \
+                mock.patch.object(pr, 'pull_table', side_effect=fake):
+            rc = pr.pull('dsippeer@peer.example.com', None, ['cdrs', 'missed_calls'], lambda m: None)
+        self.assertEqual(rc, 1)
+        self.assertEqual([(t, d is second) for t, d in used], [('cdrs', False), ('missed_calls', True)])
+
+    def test_no_connection_at_all_stops_cleanly(self):
+        first = FakeDB(set())
+        first.broken = True
+        calls = []
+
+        def connect(db, source=False):
+            if calls:
+                raise RuntimeError('down')
+            calls.append(1)
+            return first
+        with mock.patch.object(pr, 'connect', side_effect=connect), \
+                mock.patch.object(pr, 'pull_table', side_effect=RuntimeError('x')) as pt:
+            rc = pr.pull('dsippeer@peer.example.com', None, ['cdrs', 'missed_calls'], lambda m: None)
+        self.assertEqual(rc, 1)
+        self.assertEqual(pt.call_count, 1)
+
+
+class SchemaIndexes(unittest.TestCase):
+
+    def test_apply_indexes_every_ts_table(self):
+        out = subprocess.run(['bash', os.path.join(REPO, 'resources', 'schema', 'apply.sh'), '-node', 'a', '-dryrun'],
+                             capture_output=True, text=True, timeout=30).stdout
+        for table, (idcol, tcol, _) in pr.TABLES.items():
+            stmt = ('ALTER TABLE `%s` ADD INDEX IF NOT EXISTS `%s` (`%s`), ALGORITHM=INPLACE, LOCK=NONE;'
+                    % (table, pr.TS_INDEX, tcol))
+            self.assertEqual(stmt in out, idcol is None, table)
+
+
+REPL = os.path.join(REPO, 'resources', 'peer', 'replication.sh')
+SETUP = os.path.join(REPO, 'resources', 'peer', 'setup.sh')
+
+
+def bash(script, *args):
+    return subprocess.run(['bash', '-c', 'source "$1" --functions-only; shift; ' + script, 'x', REPL, *args],
+                          capture_output=True, text=True, timeout=30)
+
+
+class Replication(unittest.TestCase):
+
+    def test_syntax(self):
+        for f in (REPL, SETUP):
+            subprocess.run(['bash', '-n', f], check=True)
+
+    def merge(self, cur, seed, dom):
+        p = bash('gtid_merge "$1" "$2" "$3"', cur, seed, dom)
+        return p.returncode, p.stdout.strip()
+
+    def test_merge_empty_current_position(self):
+        self.assertEqual(self.merge('', '1-1-100', '1'), (0, '1-1-100'))
+
+    def test_merge_keeps_other_domains_and_replaces_the_writers(self):
+        self.assertEqual(self.merge('0-2-50,1-1-10', '1-1-100', '1'), (0, '0-2-50,1-1-100'))
+        self.assertEqual(self.merge('0-2-50', '1-1-100', '1'), (0, '0-2-50,1-1-100'))
+        # domain 1 must not match 11 or 10
+        self.assertEqual(self.merge('11-3-1,10-3-2', '1-1-100', '1'), (0, '11-3-1,10-3-2,1-1-100'))
+
+    def test_merge_takes_only_the_writers_domain_from_the_seed(self):
+        self.assertEqual(self.merge('0-2-50', '0-9-999,1-1-100', '1'), (0, '0-2-50,1-1-100'))
+        self.assertEqual(self.merge('', '2-4-8,1-1-100,3-5-9', '1'), (0, '1-1-100'))
+
+    def test_merge_fails_without_the_writers_domain(self):
+        self.assertEqual(self.merge('0-2-50', '0-9-999,2-1-1', '1')[0], 1)
+        self.assertEqual(self.merge('0-2-50', '1-1-1', 'x; y')[0], 1)
+
+    def test_seed_lines_are_anchored(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.sql') as fh:
+            fh.write("-- dsip_writer_domain=1\n"
+                     "INSERT INTO t VALUES ('-- SET GLOBAL gtid_slave_pos=\\'9-9-9\\';');\n"
+                     "  -- SET GLOBAL gtid_slave_pos='8-8-8';\n"
+                     "-- SET GLOBAL gtid_slave_pos='0-2-50,1-1-100';\n")
+            fh.flush()
+            self.assertEqual(bash('seed_pos "$1"', fh.name).stdout.strip(), '0-2-50,1-1-100')
+            self.assertEqual(bash('seed_domain "$1"', fh.name).stdout.strip(), '1')
+        with tempfile.NamedTemporaryFile('w', suffix='.sql') as fh:
+            fh.write('-- nothing\n')
+            fh.flush()
+            p = bash('seed_pos "$1"; echo rc=$?', fh.name)
+            self.assertEqual((p.stdout.strip(), p.returncode), ('rc=0', 0))
+            self.assertEqual(bash('seed_domain "$1"', fh.name).stdout.strip(), '')
+
+    def test_tunnel_key_cannot_listen_and_ssh_files_are_root_owned(self):
+        with open(REPL) as fh:
+            text = fh.read()
+        self.assertIn('permitlisten="none"', text)
+        self.assertIn('--lock-wait-timeout=10', text)
+        for f in (REPL, SETUP):
+            with open(f) as fh:
+                t = fh.read()
+            self.assertNotIn('| head', t)
+            self.assertIn('put_ssh_file', t)
+            self.assertIn('mktemp', t)
 
 
 if __name__ == '__main__':
