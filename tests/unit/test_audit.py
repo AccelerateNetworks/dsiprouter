@@ -10,8 +10,10 @@ import importlib.util
 import json
 import os
 import re
+import time
 import types
 import unittest
+from unittest import mock
 
 from _helpers import GUI, REPO, load_functions
 
@@ -114,8 +116,14 @@ class TriggerSql(unittest.TestCase):
     def test_update_logs_only_changes_and_marks_changed_secrets(self):
         body = self.trig['UPDATE']
         cond = re.search(r'IF NOT \((.*)\) THEN', body).group(1)
-        self.assertEqual(cond.split(' AND '), [f'OLD.`{c.name}` <=> NEW.`{c.name}`' for c in SAMPLE])
-        self.assertEqual(body.count("IF(OLD.`auth_password` <=> NEW.`auth_password`, '<redacted>', '<changed>')"), 2)
+        self.assertEqual(cond.split(' AND '), [
+            'OLD.`gwid` <=> NEW.`gwid`',
+            'CAST(OLD.`address` AS BINARY) <=> CAST(NEW.`address` AS BINARY)',
+            'CAST(OLD.`auth_password` AS BINARY) <=> CAST(NEW.`auth_password` AS BINARY)',
+            'OLD.`cert_blob` <=> NEW.`cert_blob`',
+            'OLD.`enabled` <=> NEW.`enabled`'])
+        self.assertEqual(body.count("IF(CAST(OLD.`auth_password` AS BINARY) <=> CAST(NEW.`auth_password` AS BINARY), "
+                                    "'<redacted>', '<changed>')"), 2)
         self.assertIn("'address', OLD.`address`", body)
         self.assertIn("'address', NEW.`address`", body)
         self.assertIn('END IF;', body)
@@ -130,6 +138,77 @@ class TriggerSql(unittest.TestCase):
         sql = asql.trigger_sql('dr_rules', cols(('b', 'int', 2), ('a', 'varchar', 1), ('note', 'text', 0)))
         self.assertIn("LEFT(CONCAT_WS(',', NEW.`a`, NEW.`b`), 255)", sql)
         self.assertIn("LEFT(CONCAT_WS(',', OLD.`a`, OLD.`b`), 255)", sql)
+
+    def test_string_types_compared_as_bytes(self):
+        for t in ('char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'enum', 'set'):
+            with self.subTest(t=t):
+                sql = asql.trigger_sql('dr_gateways', cols(('x', t, 0), ('n', 'int', 0)))
+                self.assertIn('CAST(OLD.`x` AS BINARY) <=> CAST(NEW.`x` AS BINARY)', sql)
+                self.assertIn('OLD.`n` <=> NEW.`n`', sql)
+                self.assertNotIn('CAST(OLD.`n`', sql)
+
+    def test_primary_key_secret_and_binary(self):
+        sql = asql.trigger_sql('dsip_complaint_portal_links',
+                               cols(('token', 'varchar', 1), ('uid', 'binary', 2), ('b', 'bit', 3), ('id', 'int', 4)))
+        self.assertIn("LEFT(CONCAT_WS(',', '<redacted>', HEX(NEW.`uid`), CAST(NEW.`b` AS UNSIGNED), NEW.`id`), 255)", sql)
+        self.assertIn("HEX(OLD.`uid`)", sql)
+        self.assertNotIn("CONCAT_WS(',', NEW.`token`", sql)
+        self.assertNotIn("CONCAT_WS(',', OLD.`token`", sql)
+
+    def test_failfwd_and_portal_links(self):
+        schema = read(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql'))
+        self.assertIn('dsip_failfwd', asql.AUDITED_TABLES)
+        self.assertIn('dsip_complaint_portal_links', asql.AUDITED_TABLES)
+        m = re.search(r'CREATE TABLE[^`]*`dsip_complaint_portal_links`\s*\((.*?)\n\)', schema, re.S)
+        self.assertIn('`token`', m.group(1))
+        self.assertTrue(asql.is_sensitive('token'))
+        sql = asql.trigger_sql('dsip_complaint_portal_links', cols(('id', 'int', 1), ('token', 'varchar', 0),
+                                                                    ('label', 'varchar', 0)))
+        trig = triggers_by_event(sql)
+        self.assertIn("'token', '<redacted>'", trig['INSERT'])
+        self.assertNotIn('`token`', trig['INSERT'].replace("'token', '<redacted>'", '').replace('(`table_name`', ''))
+        self.assertNotIn('`token`', trig['DELETE'].replace("'token', '<redacted>'", ''))
+        # an UPDATE only compares it
+        self.assertEqual(trig['UPDATE'].count("'token', IF(CAST(OLD.`token` AS BINARY)"), 2)
+        self.assertNotIn("'token', NEW.`token`", trig['UPDATE'])
+        self.assertNotIn("'token', OLD.`token`", trig['UPDATE'])
+
+    def test_key_value_tables(self):
+        self.assertEqual(set(asql.KV_TABLES), {'dsip_lcr_settings', 'ai_screening_settings'})
+        # the key column itself is not hidden, the value is by the key's name
+        self.assertFalse(asql.is_sensitive('setting_key'))
+        self.assertFalse(asql.is_sensitive('setting_value'))
+        kv = cols(('setting_key', 'varchar', 1), ('setting_value', 'text', 0))
+        rx = asql.sql_str(asql.SENSITIVE_SQL_REGEX)
+        for table in asql.KV_TABLES:
+            trig = triggers_by_event(asql.trigger_sql(table, kv))
+            ins = trig['INSERT']
+            self.assertIn("'setting_key', NEW.`setting_key`", ins)
+            self.assertIn(f"'setting_value', IF(IFNULL(NEW.`setting_key` REGEXP {rx}, 1), '<redacted>', NEW.`setting_value`)", ins)
+            self.assertIn(f"IF(IFNULL(OLD.`setting_key` REGEXP {rx}, 1), '<redacted>', OLD.`setting_value`)", trig['DELETE'])
+            upd = trig['UPDATE']
+            self.assertEqual(upd.count("IF(CAST(OLD.`setting_value` AS BINARY) <=> CAST(NEW.`setting_value` AS BINARY), "
+                                       "'<redacted>', '<changed>')"), 2)
+            self.assertIn(f"IF(IFNULL(OLD.`setting_key` REGEXP {rx}, 1) OR IFNULL(NEW.`setting_key` REGEXP {rx}, 1), ", upd)
+        # other tables with a setting_value column are not touched
+        sql = asql.trigger_sql('dr_gateways', kv)
+        self.assertNotIn('REGEXP', sql)
+        # a value column whose key column is gone is hidden
+        sql = asql.trigger_sql('dsip_lcr_settings', cols(('id', 'int', 1), ('setting_value', 'text', 0)))
+        self.assertIn("'setting_value', '<redacted>'", sql)
+        self.assertNotIn("'setting_value', NEW.`setting_value`", sql)
+        self.assertNotIn("'setting_value', OLD.`setting_value`", sql)
+
+    def test_sql_regex_is_the_python_rule(self):
+        self.assertTrue(asql.SENSITIVE_SQL_REGEX.startswith('(?i)'))
+        self.assertEqual(asql.SENSITIVE_SQL_REGEX[4:], asql.SENSITIVE_COLUMN.pattern)
+        self.assertNotIn("'", asql.SENSITIVE_SQL_REGEX)
+        self.assertNotIn('\\\\', asql.SENSITIVE_SQL_REGEX)
+        rx = re.compile(asql.SENSITIVE_SQL_REGEX[4:], re.I)
+        for key in ('lrn_api_key', 'LRN_API_KEY', 'api_secret', 'gpu_token', 'admin_password'):
+            self.assertTrue(rx.search(key), key)
+        for key in ('gpu_target_host', 'default_carrier', 'keepalive'):
+            self.assertFalse(rx.search(key), key)
 
     def test_no_primary_key(self):
         sql = asql.trigger_sql('dsip_lcr_settings', cols(('setting_key', 'varchar', 0), ('value', 'text', 0)))
@@ -237,11 +316,31 @@ class ApplyScript(unittest.TestCase):
         self.assertIn('gen remove <"${TMP}/existing"', self.APPLY)
         self.assertIn('[[ "$KAM_DB_USER" =~ ^[A-Za-z0-9_.-]{1,80}$', self.APPLY)
 
+    def test_privilege_checks_fail_closed(self):
+        a = self.APPLY
+        for s in ("is_role = 'N'", '--default-character-set=utf8mb4', 'if ! STILL=$(trigger_grants)',
+                  'if ! EXTRA=$(query', 'if ! CUR=$(query', 'if ! HAVE=$(query', 'if ! GRANTS=$(trigger_grants)',
+                  "'${KAM_DB_NAME}' LIKE TABLE_SCHEMA", 'information_schema.TABLE_PRIVILEGES',
+                  'mysql.roles_mapping', 'REVOKE TRIGGER ON ${TARGET} FROM ${G}', '(( WANT == 0 ))',
+                  '-dbname|--dbname|-dbuser|--dbuser'):
+            self.assertIn(s, a)
+        self.assertNotIn('-z "$ROOT_DB_USER"', a)
+        self.assertNotIn('getConfigAttrib', a)
+        self.assertNotIn('dsip_lib.sh', a)
+        self.assertIn('KAM_DB_NAME=${KAM_DB_NAME:-kamailio}', a)
+        self.assertIn('KAM_DB_USER=${KAM_DB_USER:-kamailio}', a)
+        self.assertIn('can still DROP or CREATE a table', a)
+
     def test_config_files(self):
         cnf = read(os.path.join(AUDIT_DIR, 'mariadb-server-audit.cnf'))
-        self.assertRegex(cnf, r'(?m)^server_audit_events\s*=\s*CONNECT,QUERY_DDL,QUERY_DCL$')
-        self.assertRegex(cnf, r'(?m)^server_audit_excl_users\s*=\s*kamailio$')
-        self.assertRegex(cnf, r'(?m)^server_audit_output_type\s*=\s*syslog$')
+        self.assertRegex(cnf, r'(?m)^loose_server_audit_events\s*=\s*CONNECT,QUERY_DDL,QUERY_DCL$')
+        self.assertRegex(cnf, r'(?m)^loose_server_audit_excl_users\s*=\s*kamailio$')
+        self.assertRegex(cnf, r'(?m)^loose_server_audit_output_type\s*=\s*syslog$')
+        self.assertRegex(cnf, r'(?m)^plugin_load_add\s*=\s*server_audit$')
+        # every option of the plugin is loose_: the server starts without server_audit.so
+        opts = re.findall(r'(?m)^(\w*server_audit\w*)\s*=', cnf)
+        self.assertTrue(opts and all(o.startswith('loose_server_audit') for o in opts), opts)
+        self.assertEqual(len(opts), 9)
         rules = read(os.path.join(AUDIT_DIR, 'auditd.rules'))
         rules_only = '\n'.join(l for l in rules.splitlines() if not l.startswith('#'))
         keys = re.findall(r'(?:-k |key=)(\S+)', rules_only)
@@ -346,11 +445,79 @@ class RequestAudit(unittest.TestCase):
 
     def test_logout_keeps_the_user_from_before(self):
         session = dict(self.session)
-        req = FakeRequest(method='POST', path='/logout', endpoint='logout')
-        before = self.auditor.before(req, session)
+        # the real logout route is a GET
+        req = FakeRequest(method='GET', path='/logout', endpoint='logout')
+        auditor = gaudit.RequestAuditor(WRITE_PREFIXES, db_insert=self.rows.append, syslog=self.log,
+                                        extra_prefixes=('/logout', '/api/v1/backupandrestore/backup'))
+        before = auditor.before(req, session)
         session.clear()
-        self.auditor.after(req, session, types.SimpleNamespace(status_code=302), before)
+        auditor.after(req, session, types.SimpleNamespace(status_code=302), before)
         self.assertEqual(self.rows[0]['username'], 'alice')
+        self.assertEqual(self.rows[0]['method'], 'GET')
+        # not audited without the extra prefix
+        self.auditor.after(req, session, types.SimpleNamespace(status_code=302), before)
+        self.assertEqual(len(self.rows), 1)
+
+    def test_extra_get_prefixes(self):
+        auditor = gaudit.RequestAuditor(WRITE_PREFIXES, db_insert=self.rows.append, syslog=self.log,
+                                        extra_prefixes=('/logout', '/api/v1/backupandrestore/backup'))
+        auditor.after(FakeRequest(method='GET', path='/api/v1/backupandrestore/backup'), self.session,
+                      types.SimpleNamespace(status_code=200))
+        auditor.after(FakeRequest(method='GET', path='/carriergroups'), self.session,
+                      types.SimpleNamespace(status_code=200))
+        self.assertEqual([r['path'] for r in self.rows], ['/api/v1/backupandrestore/backup'])
+        src = read(DSIPROUTER)
+        self.assertIn("GUI_AUDIT_GET_PREFIXES = ('/logout', '/api/v1/backupandrestore/backup')", src)
+        self.assertIn('extra_prefixes=GUI_AUDIT_GET_PREFIXES', src)
+        # the role check's list is untouched: a guest can still log out
+        m = re.search(r'GUI_WRITE_PREFIXES = \((.*?)\)', src, re.S)
+        self.assertNotIn('logout', m.group(1))
+
+    def test_user_cut_to_column_width(self):
+        long = 'x' * 400
+        _, _, src = gaudit.authContext({'complaint_username': long})
+        user = gaudit.authContext({'complaint_username': long})[0]
+        self.assertEqual((len(user), src), (gaudit.MAX_FIELD, 'complaint_portal'))
+        self.assertTrue(user.startswith('portal:'))
+        self.run_request(FakeRequest(), session={'logged_in': True, 'username': long, 'user_groups': []})
+        self.assertEqual(len(self.rows[0]['username']), gaudit.MAX_FIELD)
+
+    def test_slow_failure_still_backs_off(self):
+        calls = []
+
+        def insert(params):
+            calls.append(1)
+            time.sleep(0.15)  # longer than the retry interval
+            raise RuntimeError('timeout')
+
+        auditor = gaudit.RequestAuditor(WRITE_PREFIXES, db_insert=insert, syslog=self.log)
+        with mock.patch.object(gaudit, 'DB_ERROR_RETRY', 0.1), self.assertLogs('dsiprouter.audit', 'WARNING'):
+            auditor.after(FakeRequest(), self.session, types.SimpleNamespace(status_code=200))
+            auditor.after(FakeRequest(), self.session, types.SimpleNamespace(status_code=200))
+        self.assertEqual(len(calls), 1)  # the back-off counts from the failure, not the start
+
+    def test_syslog_retried_after_backoff_warned_once(self):
+        attempts = []
+
+        def fake_logger():
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise OSError('no /dev/log')
+            return self.log
+
+        auditor = gaudit.RequestAuditor(WRITE_PREFIXES, db_insert=None)
+        with mock.patch.object(gaudit, '_syslogLogger', fake_logger):
+            with self.assertLogs('dsiprouter.audit', 'WARNING') as cm:
+                auditor._toSyslog({'a': 1})
+                auditor._toSyslog({'a': 2})  # inside the back-off: not tried
+                self.assertEqual(len(attempts), 1)
+                auditor._syslog_off_until = 0
+                auditor._toSyslog({'a': 3})  # fails again: no second warning
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(len(cm.records), 1)
+                auditor._syslog_off_until = 0
+                auditor._toSyslog({'a': 4})
+            self.assertEqual(self.log.lines, ['{"a":4}'])
 
     def test_failures_never_raise(self):
         class Boom:

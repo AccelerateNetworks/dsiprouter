@@ -4,7 +4,8 @@ Two parts, both best effort (an audit failure logs a warning and the
 request goes on):
 
 - RequestAuditor: after every write request (any method but GET, HEAD and
-  OPTIONS, plus GET/HEAD under the write prefixes) one JSON line to syslog
+  OPTIONS, plus GET/HEAD under the write prefixes and under its own extra
+  prefixes: logout and the full backup download are GETs) one JSON line to syslog
   (facility local0, tag dsiprouter-audit) and one row in
   dsip_audit.gui_requests (created by resources/audit/apply.sh): user,
   roles, auth source, endpoint, method, path with the query parameter names
@@ -15,9 +16,11 @@ request goes on):
   the audit triggers on the kamailio tables record who made the change. A
   connection going back to the pool gets @dsip_actor reset to NULL, and a
   statement run outside a request resets it too, so it never carries over to
-  the next request or a cron job. Raw pymysql/MySQLdb connections (ocnfraud,
-  ai_screening, fusionpbx sync) don't go through SQLAlchemy: their changes
-  are attributed by the DB account (db_user) only.
+  the next request or a cron job. The raw pymysql connections of ocnfraud
+  and ai_screening set @dsip_actor themselves, once, when they are opened in
+  a request (their db.py); other raw connections (fusionpbx sync) don't go
+  through SQLAlchemy: their changes are attributed by the DB account
+  (db_user) only.
 
 Stdlib only at import time (the unit tests load it without Flask).
 """
@@ -36,6 +39,8 @@ MAX_FIELD = 255
 # after a failed insert, how long the DB part is skipped (seconds)
 DB_MISSING_RETRY = 600
 DB_ERROR_RETRY = 30
+# after a syslog error, how long before the next try (seconds)
+SYSLOG_RETRY = 60
 # unknown database, unknown table, no INSERT grant: apply.sh not run yet
 DB_MISSING_CODES = (1049, 1146, 1142)
 
@@ -75,12 +80,12 @@ def underPath(path, prefixes):
     return False
 
 
-def shouldAudit(method, path, write_prefixes):
+def shouldAudit(method, path, write_prefixes, extra_prefixes=()):
     method = (method or '').upper()
     if method not in READ_METHODS:
         return True
     # Flask answers HEAD with the GET view: it has the same side effects
-    return method in ('GET', 'HEAD') and underPath(path, write_prefixes)
+    return method in ('GET', 'HEAD') and (underPath(path, write_prefixes) or underPath(path, extra_prefixes))
 
 
 def routeOf(request):
@@ -108,7 +113,7 @@ def authContext(session, headers=None):
         return (_cut(session.get('username')), [str(r) for r in (session.get('user_groups') or [])],
                 'session:' + str(session.get('auth_source') or 'unknown'))
     if session.get('complaint_username'):
-        return 'portal:' + str(_cut(session.get('complaint_username'))), [], 'complaint_portal'
+        return _cut('portal:' + str(session.get('complaint_username'))), [], 'complaint_portal'
     if headers is not None and 'Authorization' in headers:
         return 'api-token', [], 'api_token'
     return None, [], 'none'
@@ -238,11 +243,15 @@ class RequestAuditor:
     """Call before() from a before_request hook and after() from an
     after_request hook; neither ever raises."""
 
-    def __init__(self, write_prefixes, db_insert=None, syslog=None):
+    def __init__(self, write_prefixes, db_insert=None, syslog=None, extra_prefixes=()):
+        # write_prefixes: GETs that need a write role (the role check's list);
+        # extra_prefixes: GETs that are audited besides (logout, backup download)
         self.write_prefixes = tuple(write_prefixes)
+        self.extra_prefixes = tuple(extra_prefixes)
         self.db_insert = db_insert
         self.syslog = syslog
-        self._syslog_failed = False
+        self._syslog_off_until = 0.0
+        self._syslog_warned = False
         self._db_off_until = 0.0
         self._db_missing_warned = False
         self._lock = threading.Lock()
@@ -264,7 +273,7 @@ class RequestAuditor:
         if user is None and before and before[0] is not None:
             user, roles, source = before
         return {
-            'user': user,
+            'user': _cut(user),
             'roles': roles,
             'auth': source,
             'endpoint': _cut(getattr(request, 'endpoint', None)),
@@ -278,7 +287,7 @@ class RequestAuditor:
 
     def after(self, request, session, response, before=None):
         try:
-            if not shouldAudit(request.method, request.path, self.write_prefixes):
+            if not shouldAudit(request.method, request.path, self.write_prefixes, self.extra_prefixes):
                 return
             rec = self.record(request, session, response, before)
         except Exception as ex:
@@ -290,26 +299,34 @@ class RequestAuditor:
     def _toSyslog(self, rec):
         try:
             if self.syslog is None:
-                if self._syslog_failed:
+                if time.monotonic() < self._syslog_off_until:
                     return
                 try:
                     self.syslog = _syslogLogger()
                 except OSError as ex:
-                    self._syslog_failed = True
-                    _warn('audit: no syslog at /dev/log, request audit goes to the DB only: %s', ex)
+                    self._syslog_off_until = time.monotonic() + SYSLOG_RETRY
+                    if not self._syslog_warned:
+                        self._syslog_warned = True
+                        _warn('audit: no syslog at /dev/log, request audit goes to the DB only '
+                              '(retrying every %ss): %s', SYSLOG_RETRY, ex)
                     return
             self.syslog.info(json.dumps(rec, separators=(',', ':'), default=str))
+            self._syslog_warned = False
         except Exception as ex:
-            _warn('audit: syslog write failed: %s', type(ex).__name__)
+            # drop the handler: the next try after the back-off reconnects
+            self.syslog = None
+            self._syslog_off_until = time.monotonic() + SYSLOG_RETRY
+            if not self._syslog_warned:
+                self._syslog_warned = True
+                _warn('audit: syslog write failed (retrying every %ss): %s', SYSLOG_RETRY, type(ex).__name__)
 
     def _toDb(self, rec):
         if self.db_insert is None:
             return
-        now = time.monotonic()
-        if now < self._db_off_until:
+        if time.monotonic() < self._db_off_until:
             return
         params = {
-            'username': rec['user'],
+            'username': _cut(rec['user']),
             'roles': _cut(','.join(rec['roles'])),
             'auth_source': _cut(rec['auth'], 32),
             'endpoint': rec['endpoint'],
@@ -322,6 +339,8 @@ class RequestAuditor:
             self.db_insert(params)
         except Exception as ex:
             code = _dbErrorCode(ex)
+            # after the insert: a slow failure (timeout) must not eat the back-off
+            now = time.monotonic()
             with self._lock:
                 if code in DB_MISSING_CODES:
                     self._db_off_until = now + DB_MISSING_RETRY
