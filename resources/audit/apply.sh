@@ -225,6 +225,15 @@ while IFS=$'\t' read -r U H; do
     # no such grant (account without a DB-level grant) is fine
     db -e "${SESSION} REVOKE TRIGGER ON \`${KAM_DB_NAME}\`.* FROM '${U}'@'${H}'" 2>/dev/null || true
 done <"${TMP}/accounts"
+STILL=$(query "SELECT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES
+               WHERE GRANTEE LIKE '''${KAM_DB_USER//_/\\_}''@%' AND TABLE_SCHEMA = '${KAM_DB_NAME}' AND PRIVILEGE_TYPE = 'TRIGGER'
+               UNION SELECT GRANTEE FROM information_schema.USER_PRIVILEGES
+               WHERE GRANTEE LIKE '''${KAM_DB_USER//_/\\_}''@%' AND PRIVILEGE_TYPE = 'TRIGGER'")
+if [[ -n "$STILL" ]]; then
+    err "the application account can still drop the audit triggers (TRIGGER held by: ${STILL//$'\n'/ });"
+    err "revoke it by hand. Note: dsiprouter install and upgrade grant ALL again, so re-run this script after them."
+    exit 1
+fi
 
 # ------------------------------------------------------------------- checks
 WANT=$(gen triggers <"${TMP}/columns" | grep -c '^CREATE OR REPLACE ')

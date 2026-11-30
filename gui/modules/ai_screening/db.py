@@ -41,8 +41,13 @@ def connection():
         if actor:
             with conn.cursor() as cur:
                 cur.execute('SET @dsip_actor = %s', (actor,))
-    except Exception:
-        pass
+    except Exception as ex:
+        # the write still goes through, attributed to the DB account only
+        try:
+            from util.audit import _warn
+            _warn('audit: could not set @dsip_actor on a raw connection: %s', type(ex).__name__)
+        except Exception:
+            pass
     try:
         yield conn
     finally:
