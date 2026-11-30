@@ -83,6 +83,11 @@ def shouldAudit(method, path, write_prefixes):
     return method in ('GET', 'HEAD') and underPath(path, write_prefixes)
 
 
+def routeOf(request):
+    rule = getattr(request, 'url_rule', None)
+    return getattr(rule, 'rule', None) or '<no route>'
+
+
 def auditPath(path, args=None):
     """The path with the query parameter names, never their values."""
     names = []
@@ -264,7 +269,9 @@ class RequestAuditor:
             'auth': source,
             'endpoint': _cut(getattr(request, 'endpoint', None)),
             'method': _cut(request.method, 16),
-            'path': auditPath(request.path, getattr(request, 'args', None)),
+            # the route template, not the raw path: a token in a path
+            # segment must not reach the log
+            'path': auditPath(routeOf(request), getattr(request, 'args', None)),
             'ip': _cut(getattr(request, 'remote_addr', None), 45),
             'status': getattr(response, 'status_code', None),
         }

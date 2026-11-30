@@ -13,8 +13,9 @@ each time apply.sh runs, so run it again after a schema change: a trigger
 built before a column was added does not log that column.
 
 The audit schema lives outside the kamailio DB: the application account has
-ALL on kamailio.*, and gets only SELECT, INSERT on dsip_audit.* (it writes
-dsip_audit.gui_requests itself; the triggers write as their definer).
+ALL on kamailio.*, and gets only SELECT on dsip_audit.* and INSERT on
+dsip_audit.gui_requests (it writes that table itself; the triggers write
+row_changes as their definer).
 
 Subcommands (all print SQL or a query on stdout):
     columns-query           the information_schema query whose tab-separated
@@ -77,9 +78,14 @@ AUDITED_TABLES = (
 #             secret_key, key_pem; not the lookup keys of the fork's tables
 #             (setting_key, template_key, record_key, lookup_key), key_type
 #             or keyword. keepalive has no "key" in it.
+#   also      pwd, pw, psk, credential(s), otp, cookie, jwt, salt, hash.
+# Free-text columns (dr_gateways.attrs, dsip_notification.value) are logged
+# as they are: a secret typed into one of those is not caught by its name.
 SENSITIVE_COLUMN = re.compile(r'''
       (?<!by)pass(?!thr|iv)
     | secret | token | cert_data | pem
+    | pwd | (?:^|_)pw(?:$|_) | psk | credential | (?:^|_)otp(?:$|_) | cookie | jwt | salt
+    | (?:^|_)hash(?:$|_)
     | (?:^|_)ha1
     | priv(?!ileg|ate_(?:ip|addr|net))
     | (?<!setting_)(?<!template_)(?<!record_)(?<!lookup_)key(?!_type(?:$|_)|word)
@@ -213,8 +219,13 @@ def trigger_sql(table, columns):
     """CREATE OR REPLACE the three audit triggers of one table.
 
     Each body declares a CONTINUE HANDLER: a failed audit insert (dsip_audit
-    dropped, the definer account removed, a value JSON can't hold) leaves the
-    original write alone and is lost, instead of failing it. CREATE OR
+    dropped, a value JSON can't hold) leaves the original write alone and is
+    lost, instead of failing it. Not covered: a missing DEFINER account
+    (error 1449 before the body runs, so every write to the table fails;
+    restore dumps with their triggers only where root@localhost exists) and a
+    deadlock in the audit insert, which rolls back the whole transaction
+    (row_changes is insert-only with an auto-increment key, so none is
+    expected). CREATE OR
     REPLACE swaps a trigger in one statement, so no write goes unlogged while
     the triggers are rebuilt. Existing triggers of the same event (upstream's
     on dr_gw_lists and dr_rules) keep running; their order does not matter

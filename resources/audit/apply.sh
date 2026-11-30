@@ -35,9 +35,9 @@
 # lock_wait_timeout bounds the wait to LOCK_WAIT seconds, then the statement
 # fails and the script stops: run it again in a quieter moment.
 #
-# DB access: ROOT_DB_* / KAM_DB_NAME / KAM_DB_USER from the environment,
-# then the dsiprouter settings for anything unset, then the local client
-# defaults (root over the unix socket).
+# DB access: ROOT_DB_* from the environment only, else the local client
+# defaults (root over the unix socket). KAM_DB_NAME / KAM_DB_USER from the
+# environment, then the dsiprouter settings.
 
 set -o pipefail
 
@@ -105,13 +105,10 @@ if [[ -f "${DSIP_SYSTEM_CONFIG_DIR}/gui/settings.py" && -f "${PROJECT_DIR}/dsipr
     # shellcheck disable=SC1091
     . "${PROJECT_DIR}/dsiprouter/dsip_lib.sh"
     CONF="${DSIP_SYSTEM_CONFIG_DIR}/gui/settings.py"
-    # only what the environment did not set
-    if [[ -z "$ROOT_DB_USER" ]]; then
-        ROOT_DB_USER=$(getConfigAttrib 'ROOT_DB_USER' "$CONF")
-        ROOT_DB_PASS=${ROOT_DB_PASS:-$(decryptConfigAttrib 'ROOT_DB_PASS' "$CONF")}
-    fi
-    ROOT_DB_HOST=${ROOT_DB_HOST:-$(getConfigAttrib 'ROOT_DB_HOST' "$CONF")}
-    ROOT_DB_PORT=${ROOT_DB_PORT:-$(getConfigAttrib 'ROOT_DB_PORT' "$CONF")}
+    # Only the names come from settings.py. The DB root login never does:
+    # the dsiprouter user can rewrite that file, and pointing ROOT_DB_HOST at
+    # its own server would collect the root password on the next run. Root
+    # connects over the local socket unless the environment says otherwise.
     KAM_DB_NAME=${KAM_DB_NAME:-$(getConfigAttrib 'KAM_DB_NAME' "$CONF")}
     KAM_DB_USER=${KAM_DB_USER:-$(getConfigAttrib 'KAM_DB_USER' "$CONF")}
 fi
@@ -219,6 +216,16 @@ if ! db --show-warnings <<<"$SQL"; then
     exit 1
 fi
 
+# The application account holds ALL on the kamailio DB, which includes
+# TRIGGER: it could drop these triggers and stop the audit unseen. Nothing
+# in the GUI creates or drops triggers (upstream's dr_* triggers are created
+# by the installer as root).
+while IFS=$'\t' read -r U H; do
+    [[ "$U" == "$KAM_DB_USER" && "$H" =~ ^[A-Za-z0-9_.:%-]{1,255}$ ]] || continue
+    # no such grant (account without a DB-level grant) is fine
+    db -e "${SESSION} REVOKE TRIGGER ON \`${KAM_DB_NAME}\`.* FROM '${U}'@'${H}'" 2>/dev/null || true
+done <"${TMP}/accounts"
+
 # ------------------------------------------------------------------- checks
 WANT=$(gen triggers <"${TMP}/columns" | grep -c '^CREATE OR REPLACE ')
 if ! HAVE=$(query "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()
@@ -237,6 +244,11 @@ EXTRA=$(query "SELECT DISTINCT CONCAT(GRANTEE, ' ', PRIVILEGE_TYPE, ' ON ', TABL
                FROM information_schema.TABLE_PRIVILEGES
                WHERE GRANTEE LIKE '''${KAM_DB_USER//_/\\_}''@%' AND TABLE_SCHEMA = 'dsip_audit'
                  AND NOT (TABLE_NAME = 'gui_requests' AND PRIVILEGE_TYPE = 'INSERT')
+               UNION
+               SELECT DISTINCT CONCAT(GRANTEE, ' ', PRIVILEGE_TYPE, ' ON ', TABLE_SCHEMA, '.*')
+               FROM information_schema.SCHEMA_PRIVILEGES
+               WHERE GRANTEE LIKE '''${KAM_DB_USER//_/\\_}''@%' AND TABLE_SCHEMA = '${KAM_DB_NAME}'
+                 AND PRIVILEGE_TYPE = 'TRIGGER'
                UNION
                SELECT DISTINCT CONCAT(GRANTEE, ' ', PRIVILEGE_TYPE, ' ON *.*')
                FROM information_schema.USER_PRIVILEGES
