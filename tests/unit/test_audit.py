@@ -293,6 +293,14 @@ class SchemaAndGrants(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 asql.grants_sql('kamailio', bad)
 
+    def test_revokes_refuse_decoded_trailing_newline(self):
+        for row in ("schema\t'kamailio'@'%'\tkamailio\\n\t",
+                    "table\t'kamailio'@'%'\tkamailio\tdr_rules\\n",
+                    "schema\t'kamailio'@'localhost\\n'\tkamailio\t",
+                    "schema\t'kamailio'@'localhost'\\n\tkamailio\t"):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                asql.revokes_sql('kamailio', [row + '\n'])
+
     def test_revokes(self):
         def run(*rows):
             return asql.revokes_sql('kamailio', [r + '\n' for r in rows])

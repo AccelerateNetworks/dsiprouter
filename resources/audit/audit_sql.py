@@ -424,7 +424,7 @@ def grants_sql(user, lines):
         if not line:
             continue
         parts = line.split('\t')
-        if len(parts) != 2 or parts[0] != user or not HOST.match(parts[1]):
+        if len(parts) != 2 or parts[0] != user or not HOST.fullmatch(parts[1]):
             raise ValueError(f'unexpected mysql.user row: {line[:80]!r}')
         # _ is a wildcard in a DB-level grant: escaped, it names only dsip_audit.
         # INSERT only on gui_requests: the application must not be able to
@@ -482,10 +482,12 @@ def revokes_sql(user, lines):
         if len(parts) != 4:
             raise ValueError(f'unexpected TRIGGER grant row: {line[:80]!r}')
         kind, grantee, schema, table = (unescape_batch(p) for p in parts)
-        m = GRANTEE.match(grantee)
-        if kind not in ('schema', 'table') or not m or m.group(1) != user or not HOST.match(m.group(2)) \
-                or not GRANT_SCHEMA.match(schema) \
-                or (kind == 'table' and not GRANT_TABLE.match(table)) or (kind == 'schema' and table):
+        # fullmatch: `$` would also accept a trailing newline that
+        # unescape_batch decoded from the batch output
+        m = GRANTEE.fullmatch(grantee)
+        if kind not in ('schema', 'table') or not m or m.group(1) != user or not HOST.fullmatch(m.group(2)) \
+                or not GRANT_SCHEMA.fullmatch(schema) \
+                or (kind == 'table' and not GRANT_TABLE.fullmatch(table)) or (kind == 'schema' and table):
             raise ValueError(f'unexpected TRIGGER grant, revoke it by hand: {line[:80]!r}')
         target = quote_ident(schema) + ('.' + quote_ident(table) if kind == 'table' else '.*')
         out.append(f'REVOKE TRIGGER ON {target} FROM {sql_str(user)}@{sql_str(m.group(2))};')
