@@ -76,23 +76,27 @@ class Values(unittest.TestCase):
 class Writes(unittest.TestCase):
 
     def test_only_common_columns(self):
-        sql, keep = pr.build_write('cdrs', ['cdr_id', 'extra_new', 'dsip_node'], {'cdr_id', 'dsip_node'}, replace=False)
-        self.assertEqual(sql, 'INSERT IGNORE INTO `cdrs` (`cdr_id`, `dsip_node`) VALUES (%s, %s)')
+        sql, keep = pr.build_write('cdrs', ['cdr_id', 'extra_new', 'dsip_node'], {'cdr_id', 'dsip_node'}, 'cdr_id')
+        self.assertEqual(sql, 'INSERT INTO `cdrs` (`cdr_id`, `dsip_node`) VALUES (%s, %s) '
+                              'ON DUPLICATE KEY UPDATE `cdr_id` = `cdr_id`')
         self.assertEqual(keep, [0, 2])
-        sql, _ = pr.build_write('dsip_decline_log', ['id'], {'id'}, replace=True)
+        sql, _ = pr.build_write('dsip_decline_log', ['id'], {'id'})
         self.assertTrue(sql.startswith('REPLACE INTO `dsip_decline_log`'))
 
     def test_peer_column_names_must_be_plain(self):
         with self.assertRaises(pr.Refused):
-            pr.build_write('cdrs', ['cdr_id`) VALUES (1); DROP TABLE x; --'], {'cdr_id`) VALUES (1); DROP TABLE x; --'}, False)
+            pr.build_write('cdrs', ['cdr_id`) VALUES (1); DROP TABLE x; --'], {'cdr_id`) VALUES (1); DROP TABLE x; --'})
 
     def test_no_common_columns(self):
         with self.assertRaises(RuntimeError):
-            pr.build_write('cdrs', ['a'], {'b'}, False)
+            pr.build_write('cdrs', ['a'], {'b'})
 
     def test_ts_paging(self):
         rows = [[1, '2026-01-01 00:00:01'], [2, '2026-01-01 00:00:02'], [3, '2026-01-01 00:00:02']]
         self.assertEqual(pr.next_ts_position(rows, 1, '2026-01-01 00:00:00', 0), ('2026-01-01 00:00:02', 2))
+        # same instant written differently still counts as the same timestamp
+        self.assertEqual(pr.next_ts_position([[1, '2026-01-01T00:00:00.000000']], 1, '2026-01-01 00:00:00', 2),
+                         ('2026-01-01 00:00:00', 3))
         # a full page all at the start timestamp moves on by offset
         same = [[i, '2026-01-01 00:00:00'] for i in range(4)]
         self.assertEqual(pr.next_ts_position(same, 1, '2026-01-01 00:00:00', 4), ('2026-01-01 00:00:00', 8))
@@ -102,6 +106,110 @@ class Writes(unittest.TestCase):
             self.assertTrue(pr.IDENT.fullmatch(t) and pr.IDENT.fullmatch(tcol), t)
             self.assertTrue(idcol is None or pr.IDENT.fullmatch(idcol), t)
             self.assertGreater(days, 0, t)
+
+
+NOW = datetime.datetime(2026, 1, 10, 12, 0, 0)
+
+
+class FakeCursor:
+    def __init__(self, db):
+        self.db, self.result = db, []
+
+    def execute(self, sql, args=None):
+        self.db.sql.append(sql)
+        if sql.startswith('SELECT column_name FROM information_schema.columns'):
+            self.result = [(c,) for c in self.db.local_cols]
+        elif 'information_schema.statistics' in sql:
+            self.result = [(1,)] if self.db.has_key else []
+        elif sql == 'SELECT NOW()':
+            self.result = [(NOW,)]
+        elif sql.startswith('SELECT MAX('):
+            self.result = [(self.db.local_max,)]
+        else:
+            self.result = []
+
+    def fetchone(self):
+        return self.result[0] if self.result else None
+
+    def fetchall(self):
+        return self.result
+
+    def executemany(self, sql, rows):
+        self.db.written.append((sql, rows))
+
+
+class FakeDB:
+    def __init__(self, local_cols, local_max=None, has_key=True):
+        self.local_cols, self.local_max, self.has_key = local_cols, local_max, has_key
+        self.sql, self.written = [], []
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def commit(self):
+        pass
+
+
+class Pull(unittest.TestCase):
+
+    def run_pull(self, table, db, replies):
+        asked = []
+
+        def fake_ask(target, request, key=None):
+            asked.append(request)
+            return replies.pop(0)
+        with mock.patch.object(pr, 'ask', side_effect=fake_ask):
+            pr.pull_table('dsippeer@peer.example.com', None, db, table, lambda m: None)
+        return asked
+
+    def test_id_table_rereads_overlap_and_writes_idempotently(self):
+        db = FakeDB({'cdr_id', 'created'}, local_max=5000)
+        asked = self.run_pull('cdrs', db, [[{'cols': ['cdr_id', 'created']}, [4001, 'x'], [5001, 'y']]])
+        self.assertEqual(asked, ['rows cdrs id %d %d' % (5000 - pr.OVERLAP_IDS, pr.PAGE)])
+        self.assertIn('ON DUPLICATE KEY UPDATE', db.written[0][0])
+
+    def test_first_copy_asks_peer_for_start(self):
+        db = FakeDB({'cdr_id'}, local_max=None)
+        asked = self.run_pull('cdrs', db, [[{'after': 41}], [{'cols': ['cdr_id']}]])
+        self.assertEqual(asked, ['start cdrs', 'rows cdrs id 41 %d' % pr.PAGE])
+
+    def test_ids_must_increase_past_position(self):
+        for page in ([[3]], [[50], [49]], [['7']]):
+            db = FakeDB({'cdr_id'}, local_max=None)
+            with self.assertRaises(RuntimeError):
+                self.run_pull('cdrs', db, [[{'after': 10}], [{'cols': ['cdr_id']}] + page])
+            self.assertEqual(db.written, [])
+
+    def test_ts_table_overlap_and_future_refused(self):
+        last = datetime.datetime(2026, 1, 10, 11, 0, 0)
+        db = FakeDB({'id', 'updated_at'}, local_max=last)
+        asked = self.run_pull('dsip_decline_log', db, [[{'cols': ['id', 'updated_at']}, [1, '2026-01-10 10:55:00']]])
+        self.assertIn("'2026-01-10 10:50:00'", asked[0])
+        self.assertTrue(db.written[0][0].startswith('REPLACE INTO'))
+        db = FakeDB({'id', 'updated_at'}, local_max=last)
+        with self.assertRaises(RuntimeError):
+            self.run_pull('dsip_decline_log', db, [[{'cols': ['id', 'updated_at']}, [1, '2027-01-01 00:00:00']]])
+        self.assertEqual(db.written, [])
+
+    def test_ts_table_without_key_refused(self):
+        db = FakeDB({'id', 'updated_at'}, has_key=False)
+        with self.assertRaises(RuntimeError):
+            self.run_pull('dsip_decline_log', db, [])
+
+    def test_oversized_page_refused(self):
+        db = FakeDB({'cdr_id'}, local_max=None)
+        rows = [[i] for i in range(11, 11 + pr.PAGE + 1)]
+        with self.assertRaises(RuntimeError):
+            self.run_pull('cdrs', db, [[{'after': 10}], [{'cols': ['cdr_id']}] + rows])
+
+    def test_target_must_be_dsippeer_host(self):
+        for t in ('-oProxyCommand=x', 'root@peer', 'dsippeer@-x', ''):
+            with self.assertRaises(RuntimeError):
+                pr.ask(t, 'start cdrs')
+
+    def test_non_finite_rejected(self):
+        with self.assertRaises(ValueError):
+            pr.decode(float('nan'))
 
 
 if __name__ == '__main__':
