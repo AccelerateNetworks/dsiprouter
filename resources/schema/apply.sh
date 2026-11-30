@@ -11,6 +11,8 @@
 #   1. fork_schema.sql: missing tables, columns, views, functions, indexes
 #   2. dsip_node on acc, cdrs and missed_calls: which host handled the call
 #   3. widen the few columns whose type differs between hosts (never shrink)
+#   4. an index on the time column of the call-record tables that
+#      scripts/peer_records.py copies by time (it pages by that column)
 #
 # Everything runs with sql_log_bin=0: schema is applied on each host by this
 # script, never replicated (dsip_node's default is this host's own name).
@@ -45,6 +47,18 @@ WIDEN=(
     "dsip_stirshaken_fetches|fetch_ua|TEXT DEFAULT NULL|0"
 )
 NODE_TABLES=(acc cdrs missed_calls)
+# updated-in-place tables scripts/peer_records.py copies by time column
+# (TABLES entries with no id column there); the index keeps each run from
+# scanning and sorting the table, on this host and on the receiving one.
+#   table|time column
+TS_INDEXES=(
+    "dsip_decline_log|updated_at"
+    "dsip_call_recordings|matched_at"
+    "dsip_media_ip_quality|updated_at"
+    "dsip_stirshaken_verification|fetch_at"
+    "ai_screening_call_details|updated_at"
+    "ocn_flagged_calls|flagged_at"
+)
 
 usage() {
     echo "usage: $0 [-node <name>] [-dryrun]"
@@ -111,6 +125,10 @@ SQL=$(
              "COMMENT 'host that handled the call (resources/schema/apply.sh)', ALGORITHM=INSTANT;"
     done
     echo "ALTER TABLE \`cdrs\` ADD INDEX IF NOT EXISTS \`dsip_node_start\` (\`dsip_node\`, \`call_start_time\`), ALGORITHM=INPLACE, LOCK=NONE;"
+    for W in "${TS_INDEXES[@]}"; do
+        IFS='|' read -r T C <<<"$W"
+        echo "ALTER TABLE \`${T}\` ADD INDEX IF NOT EXISTS \`dsip_peer_ts\` (\`${C}\`), ALGORITHM=INPLACE, LOCK=NONE;"
+    done
 ) || { err 'failed building the SQL'; exit 1; }
 
 if (( DRYRUN == 1 )); then

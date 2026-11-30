@@ -28,15 +28,21 @@
 #        the peer's 127.0.0.1:3306
 #      Note: through the tunnel the receiver can reach every MariaDB account
 #      on the writer that accepts a password over TCP; keep those few.
-#   5. replication.sh dump > seed.sql     on the writer (tables the peer receives)
-#      replication.sh start <seed.sql> <secret-file>   on the receiver
+#   5. replication.sh dump > seed.sql     on the writer (tables the peer receives).
+#        The dump takes a brief global read lock (FLUSH TABLES WITH READ LOCK,
+#        up to 10 s to get it); it also records the writer's GTID domain.
+#      replication.sh start <seed.sql> <secret-file>   on the receiver.
+#        Seeding DROPS AND RECREATES the replicated tables on the receiver, so
+#        run it inside the window, with nothing writing to them. The reload
+#        also drops the audit triggers on those tables: re-run
+#        resources/audit/apply.sh on the receiver afterwards (start reminds you).
 #
 # Check: replication.sh status. Stop: replication.sh stop (copies go stale;
 # routing on both hosts is unaffected).
 
 set -euo pipefail
 die() { echo "replication.sh: $*" >&2; exit 1; }
-[[ $EUID -eq 0 ]] || die "run as root"
+[[ ${1:-} == --functions-only ]] || [[ $EUID -eq 0 ]] || die "run as root"
 
 CNF_DIR=/etc/mysql/mariadb.conf.d
 STAGED=$CNF_DIR/60-replication.cnf.staged
@@ -63,6 +69,30 @@ owned_by() {
 }
 
 name_ok() { [[ $1 =~ ^[a-z][a-z0-9_]{0,31}$ ]]; }
+
+# The gtid_slave_pos line mariadb-dump --gtid --master-data=2 writes (the
+# writer's gtid_current_pos, which can hold several domains)
+seed_pos() {
+    grep -m1 -E "^-- SET GLOBAL gtid_slave_pos='[0-9]+-[0-9]+-[0-9]+(,[0-9]+-[0-9]+-[0-9]+)*';\$" "$1" | cut -d"'" -f2 || true
+}
+
+# the comment line cmd_dump writes: the writer's own GTID domain
+seed_domain() {
+    sed -nE '/^-- dsip_writer_domain=([0-9]+)$/{s//\1/p;q}' "$1"
+}
+
+# gtid_merge <receiver's gtid_slave_pos> <seed position list> <writer domain>
+# Prints the new gtid_slave_pos: the receiver's entries for other domains, plus
+# only the writer's domain from the seed (other domains in the seed's list are
+# the writer's view of third parties, not ours to take). Fails without one.
+gtid_merge() {
+    local cur=$1 seed=$2 dom=$3 mine others
+    [[ $dom =~ ^[0-9]+$ ]] || return 1
+    mine=$(tr ',' '\n' <<<"$seed" | awk -F- -v d="$dom" '$1 == d && !n++')
+    [[ -n $mine ]] || return 1
+    others=$(tr ',' '\n' <<<"$cur" | awk -F- -v d="$dom" 'NF && $1 != d' | paste -sd, -)
+    echo "${others:+$others,}$mine"
+}
 
 cmd_stage() {
     local id=${1:-} peer=${2:-} t
@@ -95,11 +125,15 @@ cmd_activate() {
 secret() { head -c 48 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | cut -c1-32; }
 
 cmd_source_user() {
-    local pw
+    local pw tmp
     [[ $(mysql -sN -e 'SELECT @@log_bin') == 1 ]] || die "binary log is off: activate and restart first"
     pw=$(secret)
+    # a new file, so an older one with looser permissions can't keep its mode
     umask 077
-    printf '%s\n' "$pw" > /root/dsip-repl.secret
+    tmp=$(mktemp /root/.dsip-repl.secret.XXXXXX)
+    printf '%s\n' "$pw" > "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" /root/dsip-repl.secret
     # the tunnel ends on 127.0.0.1 here, so the account is local-only
     mysql --init-command='SET SESSION sql_log_bin = 0' <<SQL
 CREATE OR REPLACE USER 'dsip_repl'@'127.0.0.1' IDENTIFIED BY '$pw';
@@ -111,13 +145,47 @@ SQL
 TUSR=dsiprepl
 THOME=/var/lib/dsiprepl
 
+# The tunnel user must not be able to change its own key restrictions
+# (permitopen, forced command): its home and .ssh belong to root (group = the
+# user, read only) and the files in .ssh are written by root; only the private
+# key belongs to the user. Safe to re-run: it also migrates an older layout.
+ssh_dir_init() {
+    local f
+    [[ -L $THOME/.ssh ]] && die "$THOME/.ssh is a symlink"
+    chown "root:$TUSR" "$THOME"; chmod 750 "$THOME"
+    install -d -o root -g "$TUSR" -m 750 "$THOME/.ssh"
+    for f in authorized_keys known_hosts; do
+        [[ -L $THOME/.ssh/$f ]] && rm -f "$THOME/.ssh/$f"
+        if [[ -e $THOME/.ssh/$f ]]; then
+            chown "root:$TUSR" "$THOME/.ssh/$f"; chmod 640 "$THOME/.ssh/$f"
+        fi
+    done
+    rm -f "$THOME"/.ssh/*.new
+    [[ -L $THOME/.ssh/id_ed25519 || -L $THOME/.ssh/id_ed25519.pub ]] && die "key file is a symlink"
+    if [[ ! -f $THOME/.ssh/id_ed25519 ]]; then
+        (umask 077; ssh-keygen -q -t ed25519 -N '' -C "$TUSR@$NODE" -f "$THOME/.ssh/id_ed25519")
+    fi
+    chown "$TUSR:$TUSR" "$THOME/.ssh/id_ed25519"; chmod 600 "$THOME/.ssh/id_ed25519"
+    chown "root:$TUSR" "$THOME/.ssh/id_ed25519.pub"; chmod 644 "$THOME/.ssh/id_ed25519.pub"
+}
+
+# write stdin to .ssh/<name>, owned by root, readable by the user. The temp
+# file is made by mktemp in a root-owned directory: no symlink to follow.
+put_ssh_file() {
+    local name=$1 tmp
+    [[ $(stat -c %U "$THOME/.ssh") == root ]] || die "$THOME/.ssh is not root-owned: run tunnel-user first"
+    tmp=$(mktemp "$THOME/.ssh/.$name.XXXXXX")
+    cat > "$tmp"
+    chown "root:$TUSR" "$tmp"; chmod 640 "$tmp"
+    mv -f "$tmp" "$THOME/.ssh/$name"
+}
+
 cmd_tunnel_user() {
     if ! getent passwd "$TUSR" >/dev/null; then
         useradd --system --home-dir "$THOME" --create-home --shell /usr/sbin/nologin "$TUSR"
     fi
     passwd -l "$TUSR" >/dev/null
-    install -d -o "$TUSR" -g "$TUSR" -m 700 "$THOME/.ssh"
-    [[ -f $THOME/.ssh/id_ed25519 ]] || runuser -u "$TUSR" -- ssh-keygen -q -t ed25519 -N '' -C "$TUSR@$NODE" -f "$THOME/.ssh/id_ed25519"
+    ssh_dir_init
     cat "$THOME/.ssh/id_ed25519.pub"
 }
 
@@ -128,10 +196,8 @@ cmd_tunnel_allow() {
     key=$(head -1 "$file")
     [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+( [^\"]*)?$ ]] || die "expected one ssh-ed25519 public key"
     getent passwd "$TUSR" >/dev/null || die "run tunnel-user first"
-    printf 'from="%s",restrict,port-forwarding,permitopen="127.0.0.1:3306",command="/bin/false" %s\n' "$ip" "$key" \
-        > "$THOME/.ssh/authorized_keys.new"
-    chown "$TUSR:$TUSR" "$THOME/.ssh/authorized_keys.new"; chmod 600 "$THOME/.ssh/authorized_keys.new"
-    mv -f "$THOME/.ssh/authorized_keys.new" "$THOME/.ssh/authorized_keys"
+    printf 'from="%s",restrict,port-forwarding,permitopen="127.0.0.1:3306",permitlisten="none",command="/bin/false" %s\n' "$ip" "$key" \
+        | put_ssh_file authorized_keys
 }
 
 cmd_tunnel_pin() {
@@ -141,9 +207,7 @@ cmd_tunnel_pin() {
     key=$(awk '{print $1" "$2; exit}' "$file")
     [[ $key =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+$ ]] || die "expected an SSH host public key"
     getent passwd "$TUSR" >/dev/null || die "run tunnel-user first"
-    printf '%s %s\n' "$host" "$key" > "$THOME/.ssh/known_hosts.new"
-    chown "$TUSR:$TUSR" "$THOME/.ssh/known_hosts.new"; chmod 600 "$THOME/.ssh/known_hosts.new"
-    mv -f "$THOME/.ssh/known_hosts.new" "$THOME/.ssh/known_hosts"
+    printf '%s %s\n' "$host" "$key" | put_ssh_file known_hosts
 }
 
 cmd_tunnel() {
@@ -169,39 +233,46 @@ UNIT
 }
 
 cmd_dump() {
-    local peer_receives
+    local peer_receives dom
     peer_receives=$(owned_by "$NODE")
     [[ $(mysql -sN -e 'SELECT @@log_bin') == 1 ]] || die "binary log is off"
-    # recreate the tables on the receiver (column order must match the writer)
-    mariadb-dump --single-transaction --gtid --master-data=2 --skip-triggers kamailio $peer_receives
+    dom=$(mysql -sN -e 'SELECT @@gtid_domain_id')
+    [[ $dom =~ ^[0-9]+$ ]] || die "unexpected gtid_domain_id"
+    # the writer's own domain, for cmd_start (the dump's position can list several)
+    echo "-- dsip_writer_domain=$dom"
+    # recreate the tables on the receiver (column order must match the writer);
+    # --single-transaction takes a brief global read lock: give up after 10 s
+    mariadb-dump --single-transaction --lock-wait-timeout=10 --gtid --master-data=2 --skip-triggers kamailio $peer_receives
 }
 
 cmd_start() {
-    local seed=${1:-} pwfile=${2:-} pos writer
+    local seed=${1:-} pwfile=${2:-} pos dom writer pw cur merged
     [[ -r $seed && -r $pwfile ]] || die "usage: start <seed.sql> <secret-file>"
-    pos=$(grep -m1 -oE "gtid_slave_pos='[0-9-]+(,[0-9-]+)*'" "$seed" | cut -d"'" -f2)
-    [[ -n $pos ]] || die "no gtid position in the seed (dump with: replication.sh dump)"
-    writer=$(sed -nE 's/^([a-z][a-z0-9_]*)\.replicate_do_table.*/\1/p' "$ACTIVE" | head -1)
-    name_ok "$writer" || die "no replication filters active ($ACTIVE)"
-    [[ $(mysql -sN -e 'SELECT @@log_bin') == 1 ]] || die "binary log is off"
-    mysql --init-command='SET SESSION sql_log_bin = 0' kamailio < "$seed"
-    local cur pw
-    cur=$(mysql -sN -e 'SELECT @@gtid_slave_pos')
-    # keep other domains' positions, replace the writer's domain
-    local dom=${pos%%-*} merged
-    # awk, not grep: an empty result must not fail the pipe under pipefail
-    merged=$(printf '%s\n' "$cur" | tr ',' '\n' | awk -v d="$dom" 'NF && index($0, d "-") != 1' | paste -sd, -)
-    merged=${merged:+$merged,}$pos
     pw=$(head -1 "$pwfile")
     [[ $pw =~ ^[A-Za-z0-9]{16,64}$ ]] || die "unexpected secret format"
+    writer=''
+    if [[ -r $ACTIVE ]]; then
+        writer=$(sed -nE '/^([a-z][a-z0-9_]*)\.replicate_do_table.*/{s//\1/p;q}' "$ACTIVE")
+    fi
+    name_ok "$writer" || die "no replication filters active ($ACTIVE)"
+    pos=$(seed_pos "$seed")
+    [[ -n $pos ]] || die "no gtid position in the seed (dump with: replication.sh dump)"
+    dom=$(seed_domain "$seed")
+    [[ -n $dom ]] || die "no writer domain in the seed (dump with: replication.sh dump)"
+    [[ $(mysql -sN -e 'SELECT @@log_bin') == 1 ]] || die "binary log is off"
+    # stop first: nothing may apply rows to the tables the seed recreates
+    mysql -e 'STOP ALL SLAVES'
+    mysql --init-command='SET SESSION sql_log_bin = 0' kamailio < "$seed"
+    cur=$(mysql -sN -e 'SELECT @@gtid_slave_pos')
+    merged=$(gtid_merge "$cur" "$pos" "$dom") || die "seed position has no entry for the writer's domain $dom"
     mysql <<SQL
-STOP ALL SLAVES;
 SET GLOBAL gtid_slave_pos = '$merged';
 CHANGE MASTER '$writer' TO MASTER_HOST='127.0.0.1', MASTER_PORT=3307, MASTER_USER='dsip_repl',
     MASTER_PASSWORD='$pw', MASTER_USE_GTID=slave_pos;
 START ALL SLAVES;
 SQL
     cmd_status
+    echo "now re-run resources/audit/apply.sh on this host: loading the seed dropped the audit triggers on the replicated tables"
 }
 
 cmd_status() {
@@ -209,6 +280,8 @@ cmd_status() {
 }
 
 cmd_stop() { mysql -e 'STOP ALL SLAVES'; systemctl disable --now dsip-repl-tunnel.service 2>/dev/null || true; }
+
+[[ ${1:-} == --functions-only ]] && { return 0 2>/dev/null || exit 0; }
 
 case "${1:-}" in
     stage) shift; cmd_stage "$@" ;;
@@ -222,5 +295,5 @@ case "${1:-}" in
     start) shift; cmd_start "$@" ;;
     status) cmd_status ;;
     stop) cmd_stop ;;
-    *) sed -n '2,40p' "$0"; exit 2 ;;
+    *) sed -n '2,/^$/{/^$/!p}' "$0"; exit 2 ;;
 esac
