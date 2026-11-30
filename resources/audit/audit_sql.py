@@ -6,7 +6,12 @@ AFTER INSERT/UPDATE/DELETE triggers, into dsip_audit.row_changes: the old
 and new row as JSON, who made the change (@dsip_actor, set by the GUI to
 '<user>@gui', else the client account) and the DB account it came from.
 Secret columns (SENSITIVE_COLUMN) never reach the audit table: their value
-is '<redacted>', or '<changed>' on an UPDATE that changed it.
+is '<redacted>', or '<changed>' on an UPDATE that changed it. Key/value
+tables (KV_TABLES: dsip_lcr_settings, ai_screening_settings) do the same for
+the value column of a row whose key column matches the same name rule (the
+trigger tests the key with REGEXP, so a secret added later is covered). A
+change is compared byte for byte (CAST AS BINARY): the column collation would
+treat 'Pass' and 'pass ' as equal.
 
 The triggers are built from the live table definitions (information_schema)
 each time apply.sh runs, so run it again after a schema change: a trigger
@@ -60,6 +65,7 @@ AUDITED_TABLES = (
     'dsip_lcr_ocn_rates', 'dsip_media_ip_labels', 'dsip_asn_overrides', 'dsip_carrier_billing_terms',
     'dsip_fas_email_contacts', 'dsip_fas_email_templates', 'dsip_complaint_users',
     'ocn_registry', 'ocn_blocklist', 'ocn_caller_blocklist', 'ocn_escalation',
+    'dsip_failfwd', 'dsip_complaint_portal_links',
     'dsip_tn_spam_list', 'dsip_lrn_ocn_blocklist', 'dsip_lrn_spid_blocklist', 'dsip_ocn_cert_map',
     'rule67_allowlist', 'ai_screening_settings', 'route_filter_config', 'route_caller_list',
     'unassigned_numbers',
@@ -82,14 +88,35 @@ AUDITED_TABLES = (
 #             whole words of the name (hash_id and the like are hidden too).
 # Free-text columns (dr_gateways.attrs, dsip_notification.value) are logged
 # as they are: a secret typed into one of those is not caught by its name.
-SENSITIVE_COLUMN = re.compile(r'''
-      (?<!by)pass(?!thr|iv)
-    | secret | token | cert_data | pem
-    | (?:^|_)(?:pwd|pw|psk|otp|jwt|salt|cookies?|credentials?|hash)(?:$|_)
-    | (?:^|_)ha1
-    | priv(?!ileg|ate_(?:ip|addr|net))
-    | (?<!setting_)(?<!template_)(?<!record_)(?<!lookup_)key(?!_type(?:$|_)|word)
-''', re.I | re.X)
+SENSITIVE_WORDS = (
+    r'(?<!by)pass(?!thr|iv)',
+    r'secret', r'token', r'cert_data', r'pem',
+    r'(?:^|_)(?:pwd|pw|psk|otp|jwt|salt|cookies?|credentials?|hash)(?:$|_)',
+    r'(?:^|_)ha1',
+    r'priv(?!ileg|ate_(?:ip|addr|net))',
+    r'(?<!setting_)(?<!template_)(?<!record_)(?<!lookup_)key(?!_type(?:$|_)|word)',
+)
+SENSITIVE_PATTERN = '|'.join(SENSITIVE_WORDS)
+SENSITIVE_COLUMN = re.compile(SENSITIVE_PATTERN, re.I)
+# the same rule for MariaDB's REGEXP (PCRE): the triggers apply it to the key
+# column of a key/value table
+SENSITIVE_SQL_REGEX = '(?i)' + SENSITIVE_PATTERN
+
+# Tables that keep one setting per row: {table: (key column, value column)}.
+# The value is hidden when the row's key matches SENSITIVE_COLUMN
+# (dsip_lcr_settings holds the LRN API key as setting_key 'lrn_api_key').
+# Checked against the 42 audited tables: the others with a name/value look
+# (dsip_notification.value, dr_gateways.attrs, ocn_blocklist.value) hold an
+# address, free text or a blocked number, not a keyed secret.
+KV_TABLES = {
+    'dsip_lcr_settings': ('setting_key', 'setting_value'),
+    'ai_screening_settings': ('setting_key', 'setting_value'),
+}
+
+# string types compared byte for byte: the column collation (general_ci,
+# PAD SPACE) calls 'Secret' and 'secret ' equal
+STRING_TYPES = frozenset(('char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext',
+                          'enum', 'set', 'json'))
 
 REDACTED = '<redacted>'
 CHANGED = '<changed>'
@@ -192,27 +219,61 @@ def _value(ref, col):
     return v
 
 
-def row_json(columns, ref, update=False):
+def _same(col, a='OLD', b='NEW'):
+    """SQL: the column is unchanged between the two row images, byte for
+    byte for string types."""
+    x, y = f'{a}.{ident(col.name)}', f'{b}.{ident(col.name)}'
+    if col.data_type in STRING_TYPES:
+        return f'CAST({x} AS BINARY) <=> CAST({y} AS BINARY)'
+    return f'{x} <=> {y}'
+
+
+def _secret_key(ref, key):
+    """SQL: the key column of this row image names a secret (NULL: yes)."""
+    return f'IFNULL({ref}.{ident(key)} REGEXP {sql_str(SENSITIVE_SQL_REGEX)}, 1)'
+
+
+def row_json(columns, ref, update=False, table=None):
     """JSON_OBJECT of one row image (ref NEW or OLD); secrets replaced."""
+    kv = KV_TABLES.get(table)
+    names = {c.name for c in columns}
     parts = []
     for c in columns:
         if is_sensitive(c.name):
             if update:
-                val = (f'IF(OLD.{ident(c.name)} <=> NEW.{ident(c.name)}, '
-                       f'{sql_str(REDACTED)}, {sql_str(CHANGED)})')
+                val = f'IF({_same(c)}, {sql_str(REDACTED)}, {sql_str(CHANGED)})'
             else:
                 val = sql_str(REDACTED)
+        elif kv and c.name == kv[1]:
+            if kv[0] not in names:  # layout changed: hide the value
+                val = sql_str(REDACTED)
+            elif update:
+                val = (f'IF({_secret_key("OLD", kv[0])} OR {_secret_key("NEW", kv[0])}, '
+                       f'IF({_same(c)}, {sql_str(REDACTED)}, {sql_str(CHANGED)}), {_value(ref, c)})')
+            else:
+                val = f'IF({_secret_key(ref, kv[0])}, {sql_str(REDACTED)}, {_value(ref, c)})'
         else:
             val = _value(ref, c)
         parts.append(f'{sql_str(c.name)}, {val}')
     return 'JSON_OBJECT(' + ', '.join(parts) + ')'
 
 
+def _pk_value(ref, c):
+    if is_sensitive(c.name):
+        return sql_str(REDACTED)
+    v = f'{ref}.{ident(c.name)}'
+    if c.data_type in BINARY_TYPES:
+        return f'HEX({v})'
+    if c.data_type == 'bit':
+        return f'CAST({v} AS UNSIGNED)'
+    return v
+
+
 def row_pk(columns, ref):
     pk = sorted((c for c in columns if c.pk_pos > 0), key=lambda c: c.pk_pos)
     if not pk:
         return 'NULL'
-    return "LEFT(CONCAT_WS(',', " + ', '.join(f'{ref}.{ident(c.name)}' for c in pk) + '), 255)'
+    return "LEFT(CONCAT_WS(',', " + ', '.join(_pk_value(ref, c) for c in pk) + '), 255)'
 
 
 def trigger_sql(table, columns):
@@ -238,11 +299,11 @@ def trigger_sql(table, columns):
     out = []
     for event, suffix in EVENTS:
         if event == 'INSERT':
-            pk, old, new = row_pk(columns, 'NEW'), 'NULL', row_json(columns, 'NEW')
+            pk, old, new = row_pk(columns, 'NEW'), 'NULL', row_json(columns, 'NEW', table=table)
         elif event == 'DELETE':
-            pk, old, new = row_pk(columns, 'OLD'), row_json(columns, 'OLD'), 'NULL'
+            pk, old, new = row_pk(columns, 'OLD'), row_json(columns, 'OLD', table=table), 'NULL'
         else:
-            pk, old, new = row_pk(columns, 'NEW'), row_json(columns, 'OLD', True), row_json(columns, 'NEW', True)
+            pk, old, new = row_pk(columns, 'NEW'), row_json(columns, 'OLD', True, table), row_json(columns, 'NEW', True, table)
         insert = (
             f'INSERT INTO {target} (`table_name`, `action`, `row_pk`, `old_row`, `new_row`, `actor`, `db_user`)\n'
             f'    VALUES ({sql_str(table)}, {sql_str(event)}, {pk},\n'
@@ -252,7 +313,7 @@ def trigger_sql(table, columns):
             "        LEFT(COALESCE(@dsip_actor, USER()), 255), LEFT(USER(), 255))"
         )
         if event == 'UPDATE':
-            same = ' AND '.join(f'OLD.{ident(c.name)} <=> NEW.{ident(c.name)}' for c in columns)
+            same = ' AND '.join(_same(c) for c in columns)
             insert = f'IF NOT ({same}) THEN\n  {insert};\nEND IF'
         out.append(
             f'CREATE OR REPLACE DEFINER = CURRENT_USER TRIGGER {ident(trigger_name(table, suffix))}\n'

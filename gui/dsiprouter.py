@@ -165,10 +165,16 @@ GUI_EXEMPT_ENDPOINTS = (
     'login', 'logout', 'complaint_portal.portal_login', 'complaint_portal.portal_logout',
 )
 
-# Every write (and every GET under GUI_WRITE_PREFIXES) to syslog
+# GETs audited besides GUI_WRITE_PREFIXES, which stay as they are for the role
+# check (a guest must still be able to log out): logout and the full backup
+# download
+GUI_AUDIT_GET_PREFIXES = ('/logout', '/api/v1/backupandrestore/backup')
+
+# Every write (and every GET under GUI_WRITE_PREFIXES and
+# GUI_AUDIT_GET_PREFIXES) to syslog
 # (local0, dsiprouter-audit) and dsip_audit.gui_requests; see util/audit.py
 # and resources/audit/apply.sh. Never raises, never logs bodies or secrets.
-request_auditor = RequestAuditor(GUI_WRITE_PREFIXES,
+request_auditor = RequestAuditor(GUI_WRITE_PREFIXES, extra_prefixes=GUI_AUDIT_GET_PREFIXES,
                                  db_insert=engineInserter(lambda: globals().get(DB_ENGINE_NAME)))
 
 

@@ -10,9 +10,13 @@
 #   mariadb -e "SHOW GLOBAL VARIABLES LIKE 'server_audit%'"
 #
 # The kamailio account (Kamailio and the GUI) is left out: it connects and
-# queries all the time. Its own DDL/DCL is therefore not logged either; it
-# has ALL on kamailio.*, so it could drop the audit triggers there unseen
-# (apply.sh warns when their count is off; run it again to restore them).
+# queries all the time. Its own DDL/DCL is therefore not logged either. The
+# row-change triggers on the kamailio tables are protected from it by
+# apply.sh (it revokes the account's TRIGGER privilege), but the account can
+# still DROP or CREATE a table, which removes that table's triggers, and
+# this plugin does not log it because the account is excluded: that gap
+# remains. Re-running apply.sh restores the triggers, and its trigger-count
+# check reports when some are missing.
 # Passwords in CREATE USER / GRANT / SET PASSWORD are masked by the plugin.
 
 [mariadbd]
@@ -20,13 +24,16 @@ plugin_load_add               = server_audit
 # ON: the server starts without the plugin if it can't be loaded.
 # FORCE_PLUS_PERMANENT also blocks UNINSTALL PLUGIN at runtime, but then the
 # server refuses to start when server_audit.so is missing.
-server_audit                  = ON
-server_audit_logging          = ON
-server_audit_events           = CONNECT,QUERY_DDL,QUERY_DCL
-server_audit_excl_users       = kamailio
-server_audit_output_type      = syslog
-server_audit_syslog_facility  = LOG_LOCAL0
-server_audit_syslog_ident     = mariadb-audit
-server_audit_syslog_priority  = LOG_INFO
+# loose_ on the plugin's own options: without the plugin loaded they are
+# unknown, and a plain unknown option stops the server from starting;
+# with loose_ it only warns.
+loose_server_audit                  = ON
+loose_server_audit_logging          = ON
+loose_server_audit_events           = CONNECT,QUERY_DDL,QUERY_DCL
+loose_server_audit_excl_users       = kamailio
+loose_server_audit_output_type      = syslog
+loose_server_audit_syslog_facility  = LOG_LOCAL0
+loose_server_audit_syslog_ident     = mariadb-audit
+loose_server_audit_syslog_priority  = LOG_INFO
 # longer statements are cut (a trigger body can be long)
-server_audit_query_log_limit  = 4096
+loose_server_audit_query_log_limit  = 4096
