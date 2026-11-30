@@ -1,0 +1,32 @@
+## auditd rules for a dSIPRouter host: changes to its configuration and code,
+## and every run of the MariaDB command-line client.
+##
+## Install (as root):
+##   install -m 0640 resources/audit/auditd.rules /etc/audit/rules.d/60-dsiprouter.rules
+##   augenrules --check && augenrules --load
+##   auditctl -l | grep dsip_
+## Search:
+##   ausearch -i -k dsip_config          (also dsip_kamailio, dsip_code, dsip_db_client)
+##   aureport -i -k --summary
+##
+## A path that doesn't exist on this host makes auditctl stop at that rule
+## unless the rule set has -i (ignore errors): check auditctl -l afterwards.
+
+## /opt/dsiprouter: the virtualenv and the git metadata change on every
+## upgrade and pip run; leave them out. "never" must come before the rule
+## below, and it also hides these two trees from rules loaded after this file.
+-a never,exit -F dir=/opt/dsiprouter/venv -F perm=wa
+-a never,exit -F dir=/opt/dsiprouter/.git -F perm=wa
+-a always,exit -F dir=/opt/dsiprouter -F perm=wa -F key=dsip_code
+
+## settings.py, certificates, generated GUI and Kamailio configs
+-w /etc/dsiprouter -p wa -k dsip_config
+-w /etc/kamailio -p wa -k dsip_kamailio
+
+## MariaDB server config (the server_audit settings live there)
+-w /etc/mysql -p wa -k dsip_mariadb_config
+
+## the MariaDB client: on Debian 12 /usr/bin/mysql is a link to mariadb, and
+## an exec is reported under the file it resolves to
+-a always,exit -F path=/usr/bin/mariadb -F perm=x -F key=dsip_db_client
+-a always,exit -F path=/usr/bin/mysql -F perm=x -F key=dsip_db_client

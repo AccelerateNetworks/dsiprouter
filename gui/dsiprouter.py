@@ -15,7 +15,7 @@ from ansi2html import Ansi2HTMLConverter
 from copy import copy
 from functools import wraps
 from importlib import reload
-from flask import Flask, render_template, request, redirect, flash, session, url_for, send_from_directory, Blueprint, Response
+from flask import Flask, render_template, request, redirect, flash, session, url_for, send_from_directory, Blueprint, Response, g
 from flask_wtf.csrf import CSRFProtect
 from itsdangerous import URLSafeTimedSerializer
 from pygtail import Pygtail
@@ -53,6 +53,7 @@ from modules.lcr.routes import lcr
 from modules.complaint_portal.routes import complaint_portal
 from modules.api.auth.functions import getUserRoles, parseRoleString, lookupUserRoles
 from util.security import Credentials, urandomChars, AES_CTR
+from util.audit import RequestAuditor, engineInserter, clearActor
 from util.ipc import SETTINGS_SHMEM_NAME, STATE_SHMEM_NAME, createSharedMemoryDict, getSharedMemoryDict
 from util.parse_json import CreateEncoder
 from util.persistence import updatePersistentState, setPersistentState
@@ -132,6 +133,9 @@ def before_request():
     # whole app: once dsip_user accounts can log in, a dsip_guest or a user
     # with no role must not change routing, carriers, settings or services.
     _refreshSessionRoles()
+    # who is asking: the DB actor for the audit triggers, and the user for
+    # the request audit after logout has cleared the session
+    g.dsip_audit_ctx = request_auditor.before(request, session)
     return forkRoleCheck(admin_prefixes=GUI_ADMIN_PREFIXES, exempt_endpoints=GUI_EXEMPT_ENDPOINTS,
                          read_endpoints=GUI_READ_POST_ENDPOINTS, write_prefixes=GUI_WRITE_PREFIXES)
 
@@ -160,6 +164,27 @@ GUI_READ_POST_ENDPOINTS = (
 GUI_EXEMPT_ENDPOINTS = (
     'login', 'logout', 'complaint_portal.portal_login', 'complaint_portal.portal_logout',
 )
+
+# Every write (and every GET under GUI_WRITE_PREFIXES) to syslog
+# (local0, dsiprouter-audit) and dsip_audit.gui_requests; see util/audit.py
+# and resources/audit/apply.sh. Never raises, never logs bodies or secrets.
+request_auditor = RequestAuditor(GUI_WRITE_PREFIXES,
+                                 db_insert=engineInserter(lambda: globals().get(DB_ENGINE_NAME)))
+
+
+@app.after_request
+def audit_after_request(response):
+    try:
+        request_auditor.after(request, session, response, g.get('dsip_audit_ctx'))
+    except Exception:
+        pass
+    return response
+
+
+@app.teardown_request
+def audit_teardown_request(exc=None):
+    # the next request (or a cron job on this thread) starts without an actor
+    clearActor()
 
 
 def _refreshSessionRoles():
