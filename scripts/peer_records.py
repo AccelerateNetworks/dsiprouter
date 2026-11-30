@@ -48,7 +48,12 @@ STATEMENT_TIME = 30    # seconds per query on the source (max_statement_time)
 # and the writes are idempotent, so a late commit is still copied.
 OVERLAP_IDS = 2000
 OVERLAP_TIME = datetime.timedelta(minutes=10)
-MAX_SKEW = datetime.timedelta(days=1)  # peer timestamps later than now + this are refused
+# Peer timestamps later than this host's clock plus MAX_SKEW are refused:
+# a forged future time would park the copy past real rows. Both hosts keep
+# the same time zone; DATETIME columns hold local wall time and TIMESTAMP
+# columns travel as UTC, so the bound is the later of the two clocks.
+MAX_SKEW = datetime.timedelta(minutes=5)
+REPLY_DEADLINE = 600   # seconds for one export request, end to end
 
 # table: (id column or None, time column, days to backfill on the first copy)
 #   id column set: append-only, copied by increasing id (INSERT IGNORE)
@@ -246,17 +251,29 @@ def ask(target, request, key=None):
     if key:
         cmd += ['-i', key, '-o', 'IdentitiesOnly=yes']
     cmd += ['--', target, request]
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+    import tempfile
+    import threading
+    # stderr to a file, so a chatty child can't block on a full pipe; a
+    # timer kills a stalled child, which ends the stdout read
+    with tempfile.TemporaryFile() as errf, \
+            subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL) as p:
+        timer = threading.Timer(REPLY_DEADLINE, p.kill)
+        timer.start()
         try:
             data = p.stdout.read(MAX_REPLY + 1)
             if len(data) > MAX_REPLY:
                 p.kill()
                 raise RuntimeError('peer reply too large')
-            err = p.stderr.read(4096)
-            rc = p.wait(timeout=600)
+            rc = p.wait(timeout=REPLY_DEADLINE)
+            if not timer.is_alive():
+                raise RuntimeError('peer did not answer in %d s' % REPLY_DEADLINE)
         except BaseException:
             p.kill()
             raise
+        finally:
+            timer.cancel()
+        errf.seek(0)
+        err = errf.read(4096)
     if rc != 0:
         raise RuntimeError('peer refused or failed (%d): %s' % (rc, err.decode(errors='replace').strip()[-300:]))
     lines = [json.loads(l, parse_constant=_no_constant) for l in data.decode().splitlines() if l.strip()]
@@ -308,9 +325,17 @@ def as_time(v):
         raise RuntimeError('bad timestamp from peer')
 
 
-def has_key(cur, table):
-    cur.execute("SELECT 1 FROM information_schema.statistics WHERE table_schema = %s AND table_name = %s "
-                "AND non_unique = 0 LIMIT 1", (DST_DB, table))
+def has_key(cur, table, column=None):
+    """A unique index on the local copy (on `column` alone, if given)."""
+    if column is None:
+        cur.execute("SELECT 1 FROM information_schema.statistics WHERE table_schema = %s AND table_name = %s "
+                    "AND non_unique = 0 LIMIT 1", (DST_DB, table))
+    else:
+        cur.execute("SELECT 1 FROM information_schema.statistics s WHERE s.table_schema = %s "
+                    "AND s.table_name = %s AND s.non_unique = 0 AND s.column_name = %s AND NOT EXISTS ("
+                    "SELECT 1 FROM information_schema.statistics o WHERE o.table_schema = s.table_schema "
+                    "AND o.table_name = s.table_name AND o.index_name = s.index_name AND o.seq_in_index > 1) "
+                    "LIMIT 1", (DST_DB, table, column))
     return cur.fetchone() is not None
 
 
@@ -321,12 +346,11 @@ def pull_table(target, key, db, table, log, now=None):
     cur.execute('SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s',
                 (DST_DB, table))
     local_cols = {r[0] for r in cur.fetchall()}
-    if not idcol and not has_key(cur, table):
-        raise RuntimeError('%s: local copy has no unique key, updated rows would duplicate' % table)
-    # the session runs in UTC; DATETIME columns hold local wall time, which
-    # here is behind UTC, so NOW() + MAX_SKEW is a safe upper bound for both
-    cur.execute('SELECT NOW()')
-    limit = (now or cur.fetchone()[0]) + MAX_SKEW
+    if not has_key(cur, table, idcol):
+        raise RuntimeError('%s: local copy has no unique key%s, re-read rows would duplicate'
+                           % (table, ' on ' + idcol if idcol else ''))
+    now = now or max(datetime.datetime.now(), datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None))
+    limit = now + MAX_SKEW
     if idcol:
         cur.execute('SELECT MAX(%s) FROM %s' % (q(idcol), q(table)))
         after = cur.fetchone()[0]

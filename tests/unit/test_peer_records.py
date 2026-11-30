@@ -159,7 +159,7 @@ class Pull(unittest.TestCase):
             asked.append(request)
             return replies.pop(0)
         with mock.patch.object(pr, 'ask', side_effect=fake_ask):
-            pr.pull_table('dsippeer@peer.example.com', None, db, table, lambda m: None)
+            pr.pull_table('dsippeer@peer.example.com', None, db, table, lambda m: None, now=NOW)
         return asked
 
     def test_id_table_rereads_overlap_and_writes_idempotently(self):

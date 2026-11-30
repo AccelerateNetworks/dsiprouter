@@ -263,6 +263,22 @@ class FakeRequest:
         self.headers = headers or {}
         self.form = form or {}
         self.remote_addr = remote_addr
+        # Flask's matched route: the template, here the same as the path
+        self.url_rule = type('Rule', (), {'rule': path})()
+
+
+class RouteTemplate(unittest.TestCase):
+
+    def test_path_token_not_logged(self):
+        req = FakeRequest(path='/api/v1/lease/s3cr3t-token-value')
+        req.url_rule = type('Rule', (), {'rule': '/api/v1/lease/<token>'})()
+        self.assertEqual(gaudit.routeOf(req), '/api/v1/lease/<token>')
+        req.url_rule = None
+        self.assertEqual(gaudit.routeOf(req), '<no route>')
+
+    def test_more_secret_names_redacted(self):
+        for name in ('pwd', 'db_pw', 'wifi_psk', 'credentials', 'otp', 'session_cookie', 'jwt', 'salt', 'pw_hash'):
+            self.assertTrue(asql.SENSITIVE_COLUMN.search(name), name)
 
 
 class CaptureLog:
@@ -481,10 +497,11 @@ class AppWiring(unittest.TestCase):
                 'app': app, 'request_auditor': Raising(), 'request': FakeRequest(), 'session': {}, 'g': g})
             self.assertIs(ns.audit_after_request(resp), resp)
 
-    def test_raw_connections_documented(self):
+    def test_raw_connections_carry_actor(self):
         for mod in ('ocnfraud', 'ai_screening'):
-            self.assertIn('attributes changes made\n    # here by db_user',
-                          read(os.path.join(GUI, 'modules', mod, 'db.py')))
+            src = read(os.path.join(GUI, 'modules', mod, 'db.py'))
+            self.assertIn("cur.execute('SET @dsip_actor = %s', (actor,))", src)
+            self.assertIn('from util.audit import currentActor', src)
 
 
 @unittest.skipIf(flask is None, 'Flask not installed')

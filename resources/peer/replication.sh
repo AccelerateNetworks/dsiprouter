@@ -21,10 +21,11 @@
 #      replication.sh tunnel-allow <peer-ip> <pubkey-file>
 #        on the writer: the receiver's dsiprepl key may only forward to
 #        127.0.0.1:3306 (no shell, no command)
+#      replication.sh tunnel-pin <peer-host> <host-pubkey-file>
+#        on the receiver: trust the writer's SSH host key
 #      replication.sh tunnel <peer-host>
 #        on the receiver: dsip-repl-tunnel.service, local 127.0.0.1:3307 to
-#        the peer's 127.0.0.1:3306 (pin the peer's host key in
-#        /var/lib/dsiprepl/.ssh/known_hosts first)
+#        the peer's 127.0.0.1:3306
 #      Note: through the tunnel the receiver can reach every MariaDB account
 #      on the writer that accepts a password over TCP; keep those few.
 #   5. replication.sh dump > seed.sql     on the writer (tables the peer receives)
@@ -133,6 +134,18 @@ cmd_tunnel_allow() {
     mv -f "$THOME/.ssh/authorized_keys.new" "$THOME/.ssh/authorized_keys"
 }
 
+cmd_tunnel_pin() {
+    local host=${1:-} file=${2:-} key
+    [[ $host =~ ^[A-Za-z0-9.-]+$ ]] || die "peer host name"
+    [[ -r $file ]] || die "host key file not readable"
+    key=$(awk '{print $1" "$2; exit}' "$file")
+    [[ $key =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+$ ]] || die "expected an SSH host public key"
+    getent passwd "$TUSR" >/dev/null || die "run tunnel-user first"
+    printf '%s %s\n' "$host" "$key" > "$THOME/.ssh/known_hosts.new"
+    chown "$TUSR:$TUSR" "$THOME/.ssh/known_hosts.new"; chmod 600 "$THOME/.ssh/known_hosts.new"
+    mv -f "$THOME/.ssh/known_hosts.new" "$THOME/.ssh/known_hosts"
+}
+
 cmd_tunnel() {
     local host=${1:-}
     [[ $host =~ ^[A-Za-z0-9.-]+$ ]] || die "peer host name"
@@ -203,6 +216,7 @@ case "${1:-}" in
     source-user) cmd_source_user ;;
     tunnel-user) cmd_tunnel_user ;;
     tunnel-allow) shift; cmd_tunnel_allow "$@" ;;
+    tunnel-pin) shift; cmd_tunnel_pin "$@" ;;
     tunnel) shift; cmd_tunnel "$@" ;;
     dump) cmd_dump ;;
     start) shift; cmd_start "$@" ;;
