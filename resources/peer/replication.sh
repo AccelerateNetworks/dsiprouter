@@ -244,7 +244,7 @@ UNIT
 # queries (not ours, not idle) running longer than $1 seconds: the dump's
 # global read lock would wait behind them and block every writer meanwhile
 long_queries() {
-    mysql -sN -e "SELECT ID, TIME, LEFT(REPLACE(IFNULL(INFO, ''), '\n', ' '), 60) FROM information_schema.PROCESSLIST WHERE COMMAND <> 'Sleep' AND TIME > $1 AND ID <> CONNECTION_ID()"
+    mysql -sN -e "SELECT ID, TIME, LEFT(REPLACE(IFNULL(INFO, ''), '\n', ' '), 60) FROM information_schema.PROCESSLIST WHERE COMMAND IN ('Query', 'Execute') AND TIME > $1 AND ID <> CONNECTION_ID()"
 }
 
 cmd_dump() {
@@ -256,7 +256,7 @@ cmd_dump() {
     busy=$(long_queries 60) || die "cannot read the process list"
     [[ -z $busy ]] || die "queries running over 60 s would hold up the dump's global read lock; wait or kill them:
 $busy"
-    if [[ $(mysql -sN -e 'SELECT @@gtid_binlog_pos') != *"$dom-"* ]]; then
+    if [[ ",$(mysql -sN -e 'SELECT @@gtid_binlog_pos')" != *",$dom-"* ]]; then
         echo "replication.sh: note: domain $dom has no binlogged transactions yet; the receiver will start it from the beginning of this binlog" >&2
     fi
     # the writer's own domain, for cmd_start (the dump's position can list several)
@@ -283,10 +283,13 @@ cmd_start() {
     dom=$(seed_domain "$seed")
     [[ -n $dom ]] || die "no writer domain in the seed (dump with: replication.sh dump)"
     [[ $(mysql -sN -e 'SELECT @@log_bin') == 1 ]] || die "binary log is off"
-    cur=$(mysql -sN -e 'SELECT @@gtid_slave_pos') || die "cannot read gtid_slave_pos"
-    merged=$(gtid_merge "$cur" "$pos" "$dom") || die "bad writer domain '$dom' in the seed"
-    # stop first: nothing may apply rows to the tables the seed recreates
+    gtid_merge "" "$pos" "$dom" >/dev/null || die "bad writer domain '$dom' in the seed"
+    # stop first: nothing may apply rows to the tables the seed recreates.
+    # The current position is read only once every replica has stopped, so
+    # another source's domain can't move after it was read.
     mysql -e 'STOP ALL SLAVES'
+    cur=$(mysql -sN -e 'SELECT @@gtid_slave_pos') || die "cannot read gtid_slave_pos (replicas are stopped)"
+    merged=$(gtid_merge "$cur" "$pos" "$dom") || die "bad writer domain '$dom' in the seed (replicas are stopped)"
     mysql --init-command='SET SESSION sql_log_bin = 0' kamailio < "$seed"
     mysql <<SQL
 SET GLOBAL gtid_slave_pos = '$merged';

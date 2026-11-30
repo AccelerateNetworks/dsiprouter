@@ -725,11 +725,17 @@ exit 0
             self.assertNotIn('STOP ALL SLAVES', calls)
             self.assertNotIn('kamailio', calls.replace('replicate', ''), text)
 
+    def test_long_queries_ignore_replication_and_daemon_threads(self):
+        src = open(os.path.join(REPO, 'resources', 'peer', 'replication.sh')).read()
+        self.assertIn("COMMAND IN ('Query', 'Execute')", src)
+        self.assertNotIn("COMMAND <> 'Sleep'", src)
+
     def test_start_with_empty_position_sets_receivers_other_domains(self):
         p, calls = self.start("-- dsip_writer_domain=1\n-- SET GLOBAL gtid_slave_pos='';\n", '0-2-50,1-1-10')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("SET GLOBAL gtid_slave_pos = '0-2-50';", calls)
-        self.assertLess(calls.index('@@gtid_slave_pos'), calls.index('STOP ALL SLAVES'))
+        # read only after every replica stopped, so no other domain moves after the read
+        self.assertLess(calls.index('STOP ALL SLAVES'), calls.index('@@gtid_slave_pos'))
 
     def test_start_takes_only_the_writers_domain_from_two(self):
         p, calls = self.start("-- dsip_writer_domain=1\n-- SET GLOBAL gtid_slave_pos='0-9-9,1-1-100';\n", '0-2-50')
