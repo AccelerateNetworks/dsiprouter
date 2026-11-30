@@ -621,8 +621,10 @@ class Replication(unittest.TestCase):
         self.assertEqual(self.merge('0-2-50', '0-9-999,1-1-100', '1'), (0, '0-2-50,1-1-100'))
         self.assertEqual(self.merge('', '2-4-8,1-1-100,3-5-9', '1'), (0, '1-1-100'))
 
-    def test_merge_fails_without_the_writers_domain(self):
-        self.assertEqual(self.merge('0-2-50', '0-9-999,2-1-1', '1')[0], 1)
+    def test_merge_without_the_writers_domain_keeps_the_others(self):
+        self.assertEqual(self.merge('0-2-50', '0-9-999,2-1-1', '1'), (0, '0-2-50'))
+        self.assertEqual(self.merge('', '', '1'), (0, ''))
+        self.assertEqual(self.merge('0-2-50', '', '1'), (0, '0-2-50'))
         self.assertEqual(self.merge('0-2-50', '1-1-1', 'x; y')[0], 1)
 
     def test_seed_lines_are_anchored(self):
@@ -637,21 +639,121 @@ class Replication(unittest.TestCase):
         with tempfile.NamedTemporaryFile('w', suffix='.sql') as fh:
             fh.write('-- nothing\n')
             fh.flush()
-            p = bash('seed_pos "$1"; echo rc=$?', fh.name)
-            self.assertEqual((p.stdout.strip(), p.returncode), ('rc=0', 0))
+            # header line missing: an error, not an empty position
+            p = bash('seed_pos "$1" || echo rc=$?', fh.name)
+            self.assertEqual(p.stdout.strip(), 'rc=1')
             self.assertEqual(bash('seed_domain "$1"', fh.name).stdout.strip(), '')
+
+    def test_seed_pos_empty_and_multi_domain(self):
+        for line, want in (("''", ''), ("'0-2-50,1-1-100'", '0-2-50,1-1-100'), ("'1-1-100'", '1-1-100')):
+            with tempfile.NamedTemporaryFile('w', suffix='.sql') as fh:
+                fh.write("-- dsip_writer_domain=1\n-- SET GLOBAL gtid_slave_pos=%s;\n" % line)
+                fh.flush()
+                p = bash('seed_pos "$1" || echo rc=$?', fh.name)
+                self.assertEqual((p.stdout, p.returncode), ('%s\n' % want, 0))
 
     def test_tunnel_key_cannot_listen_and_ssh_files_are_root_owned(self):
         with open(REPL) as fh:
             text = fh.read()
         self.assertIn('permitlisten="none"', text)
-        self.assertIn('--lock-wait-timeout=10', text)
+        # not a mariadb-dump option: the dump would fail at once
+        self.assertNotIn('--lock-wait-timeout', text)
         for f in (REPL, SETUP):
             with open(f) as fh:
                 t = fh.read()
             self.assertNotIn('| head', t)
             self.assertIn('put_ssh_file', t)
             self.assertIn('mktemp', t)
+
+
+class Stubbed(unittest.TestCase):
+    """cmd_start / cmd_dump with a fake `mysql` first on PATH that logs its calls."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log = os.path.join(self.tmp.name, 'calls')
+        self.stub = os.path.join(self.tmp.name, 'mysql')
+        with open(self.stub, 'w') as fh:
+            fh.write('''#!/bin/bash
+input=""
+[[ -t 0 ]] || input=$(cat)
+echo "ARGS: $* | $input" >> "$STUB_LOG"
+case "$*" in
+  *"@@log_bin"*) echo 1 ;;
+  *"@@gtid_slave_pos"*) echo "${STUB_SLAVE_POS:-}" ;;
+  *"@@gtid_domain_id"*) echo 1 ;;
+  *"@@gtid_binlog_pos"*) echo "${STUB_BINLOG_POS:-}" ;;
+  *PROCESSLIST*) echo -n "$STUB_BUSY" ;;
+esac
+exit 0
+''')
+        os.chmod(self.stub, 0o755)
+        self.cnf = os.path.join(self.tmp.name, 'active.cnf')
+        with open(self.cnf, 'w') as fh:
+            fh.write('[mariadbd]\nlcr.replicate_do_table = kamailio.dsip_lcr_carriers\n')
+        self.pw = os.path.join(self.tmp.name, 'pw')
+        with open(self.pw, 'w') as fh:
+            fh.write('A' * 20 + '\n')
+
+    def run_fn(self, script, env=None):
+        e = dict(os.environ, PATH=self.tmp.name + ':' + os.environ['PATH'], STUB_LOG=self.log)
+        e.update(env or {})
+        p = subprocess.run(['bash', '-c', 'source "$1" --functions-only; ACTIVE=$2; NODE=sbc; ' + script,
+                            'x', REPL, self.cnf], capture_output=True, text=True, timeout=30, env=e, stdin=subprocess.DEVNULL)
+        calls = ''
+        if os.path.exists(self.log):
+            with open(self.log) as fh:
+                calls = fh.read()
+        return p, calls
+
+    def seed(self, text):
+        path = os.path.join(self.tmp.name, 'seed.sql')
+        with open(path, 'w') as fh:
+            fh.write(text)
+        return path
+
+    def start(self, seed_text, slave_pos=''):
+        return self.run_fn('cmd_start "%s" "%s"' % (self.seed(seed_text), self.pw), {'STUB_SLAVE_POS': slave_pos})
+
+    def test_bad_seed_fails_before_any_destructive_step(self):
+        for text in ("-- dsip_writer_domain=1\n",                       # no position header
+                     "-- SET GLOBAL gtid_slave_pos='1-1-5';\n",         # no writer domain marker
+                     "-- dsip_writer_domain=x\n-- SET GLOBAL gtid_slave_pos='';\n"):
+            p, calls = self.start(text)
+            self.assertNotEqual(p.returncode, 0, text)
+            self.assertNotIn('STOP ALL SLAVES', calls)
+            self.assertNotIn('kamailio', calls.replace('replicate', ''), text)
+
+    def test_start_with_empty_position_sets_receivers_other_domains(self):
+        p, calls = self.start("-- dsip_writer_domain=1\n-- SET GLOBAL gtid_slave_pos='';\n", '0-2-50,1-1-10')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("SET GLOBAL gtid_slave_pos = '0-2-50';", calls)
+        self.assertLess(calls.index('@@gtid_slave_pos'), calls.index('STOP ALL SLAVES'))
+
+    def test_start_takes_only_the_writers_domain_from_two(self):
+        p, calls = self.start("-- dsip_writer_domain=1\n-- SET GLOBAL gtid_slave_pos='0-9-9,1-1-100';\n", '0-2-50')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("SET GLOBAL gtid_slave_pos = '0-2-50,1-1-100';", calls)
+
+    def test_dump_refuses_while_a_long_query_runs(self):
+        p, calls = self.run_fn('cmd_dump', {'STUB_BUSY': '42\t300\tSELECT 1\n'})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('over 60 s', p.stderr)
+        self.assertIn('TIME > 60', calls)
+        self.assertIn('ID <> CONNECTION_ID()', calls)
+
+    def test_dump_runs_without_a_lock_wait_flag(self):
+        dump = os.path.join(self.tmp.name, 'mariadb-dump')
+        with open(dump, 'w') as fh:
+            fh.write('#!/bin/bash\necho "DUMP $*"\n')
+        os.chmod(dump, 0o755)
+        p, _ = self.run_fn('cmd_dump')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('-- dsip_writer_domain=1', p.stdout)
+        self.assertIn('DUMP --single-transaction --gtid --master-data=2', p.stdout)
+        self.assertNotIn('lock-wait', p.stdout)
+        self.assertIn('no binlogged transactions', p.stderr)
 
 
 if __name__ == '__main__':

@@ -29,8 +29,9 @@
 #      Note: through the tunnel the receiver can reach every MariaDB account
 #      on the writer that accepts a password over TCP; keep those few.
 #   5. replication.sh dump > seed.sql     on the writer (tables the peer receives).
-#        The dump takes a brief global read lock (FLUSH TABLES WITH READ LOCK,
-#        up to 10 s to get it); it also records the writer's GTID domain.
+#        The dump takes a brief global read lock; it refuses to run while a
+#        query has been running for over 60 s. It also records the writer's
+#        GTID domain.
 #      replication.sh start <seed.sql> <secret-file>   on the receiver.
 #        Seeding DROPS AND RECREATES the replicated tables on the receiver, so
 #        run it inside the window, with nothing writing to them. The reload
@@ -71,9 +72,12 @@ owned_by() {
 name_ok() { [[ $1 =~ ^[a-z][a-z0-9_]{0,31}$ ]]; }
 
 # The gtid_slave_pos line mariadb-dump --gtid --master-data=2 writes (the
-# writer's gtid_current_pos, which can hold several domains)
+# writer's gtid_current_pos, which can hold several domains, or none yet).
+# Prints the list (possibly empty); fails when the header line is missing.
 seed_pos() {
-    grep -m1 -E "^-- SET GLOBAL gtid_slave_pos='[0-9]+-[0-9]+-[0-9]+(,[0-9]+-[0-9]+-[0-9]+)*';\$" "$1" | cut -d"'" -f2 || true
+    local line
+    line=$(grep -m1 -E "^-- SET GLOBAL gtid_slave_pos='([0-9]+-[0-9]+-[0-9]+(,[0-9]+-[0-9]+-[0-9]+)*)?';\$" "$1") || return 1
+    cut -d"'" -f2 <<<"$line"
 }
 
 # the comment line cmd_dump writes: the writer's own GTID domain
@@ -84,14 +88,16 @@ seed_domain() {
 # gtid_merge <receiver's gtid_slave_pos> <seed position list> <writer domain>
 # Prints the new gtid_slave_pos: the receiver's entries for other domains, plus
 # only the writer's domain from the seed (other domains in the seed's list are
-# the writer's view of third parties, not ours to take). Fails without one.
+# the writer's view of third parties, not ours to take). If the seed has no
+# entry for the writer's domain, that domain is left out: MariaDB then starts
+# it at the beginning of the writer's binlog, which is exact when the writer
+# had no events in that domain at dump time (cmd_dump says when that is so).
 gtid_merge() {
     local cur=$1 seed=$2 dom=$3 mine others
     [[ $dom =~ ^[0-9]+$ ]] || return 1
-    mine=$(tr ',' '\n' <<<"$seed" | awk -F- -v d="$dom" '$1 == d && !n++')
-    [[ -n $mine ]] || return 1
+    mine=$(tr ',' '\n' <<<"$seed" | awk -F- -v d="$dom" 'NF && $1 == d && !n++')
     others=$(tr ',' '\n' <<<"$cur" | awk -F- -v d="$dom" 'NF && $1 != d' | paste -sd, -)
-    echo "${others:+$others,}$mine"
+    echo "$others${others:+${mine:+,}}$mine"
 }
 
 cmd_stage() {
@@ -151,8 +157,9 @@ THOME=/var/lib/dsiprepl
 # key belongs to the user. Safe to re-run: it also migrates an older layout.
 ssh_dir_init() {
     local f
-    [[ -L $THOME/.ssh ]] && die "$THOME/.ssh is a symlink"
+    [[ -L $THOME ]] && die "$THOME is a symlink"
     chown "root:$TUSR" "$THOME"; chmod 750 "$THOME"
+    [[ -L $THOME/.ssh ]] && die "$THOME/.ssh is a symlink"
     install -d -o root -g "$TUSR" -m 750 "$THOME/.ssh"
     for f in authorized_keys known_hosts; do
         [[ -L $THOME/.ssh/$f ]] && rm -f "$THOME/.ssh/$f"
@@ -173,11 +180,13 @@ ssh_dir_init() {
 # file is made by mktemp in a root-owned directory: no symlink to follow.
 put_ssh_file() {
     local name=$1 tmp
-    [[ $(stat -c %U "$THOME/.ssh") == root ]] || die "$THOME/.ssh is not root-owned: run tunnel-user first"
-    tmp=$(mktemp "$THOME/.ssh/.$name.XXXXXX")
-    cat > "$tmp"
-    chown "root:$TUSR" "$tmp"; chmod 640 "$tmp"
-    mv -f "$tmp" "$THOME/.ssh/$name"
+    [[ -d $THOME/.ssh && ! -L $THOME/.ssh && $(stat -c %U "$THOME/.ssh") == root ]] \
+        || die "$THOME/.ssh is missing, a symlink or not root-owned: run tunnel-user first"
+    tmp=$(mktemp "$THOME/.ssh/.$name.XXXXXX") || die "cannot create a temp file"
+    if ! { cat > "$tmp" && chown "root:$TUSR" "$tmp" && chmod 640 "$tmp" && mv -f "$tmp" "$THOME/.ssh/$name"; }; then
+        rm -f "$tmp"
+        die "could not write $THOME/.ssh/$name"
+    fi
 }
 
 cmd_tunnel_user() {
@@ -232,17 +241,29 @@ UNIT
     systemctl enable --now dsip-repl-tunnel.service
 }
 
+# queries (not ours, not idle) running longer than $1 seconds: the dump's
+# global read lock would wait behind them and block every writer meanwhile
+long_queries() {
+    mysql -sN -e "SELECT ID, TIME, LEFT(REPLACE(IFNULL(INFO, ''), '\n', ' '), 60) FROM information_schema.PROCESSLIST WHERE COMMAND <> 'Sleep' AND TIME > $1 AND ID <> CONNECTION_ID()"
+}
+
 cmd_dump() {
-    local peer_receives dom
+    local peer_receives dom busy
     peer_receives=$(owned_by "$NODE")
     [[ $(mysql -sN -e 'SELECT @@log_bin') == 1 ]] || die "binary log is off"
     dom=$(mysql -sN -e 'SELECT @@gtid_domain_id')
     [[ $dom =~ ^[0-9]+$ ]] || die "unexpected gtid_domain_id"
+    busy=$(long_queries 60) || die "cannot read the process list"
+    [[ -z $busy ]] || die "queries running over 60 s would hold up the dump's global read lock; wait or kill them:
+$busy"
+    if [[ $(mysql -sN -e 'SELECT @@gtid_binlog_pos') != *"$dom-"* ]]; then
+        echo "replication.sh: note: domain $dom has no binlogged transactions yet; the receiver will start it from the beginning of this binlog" >&2
+    fi
     # the writer's own domain, for cmd_start (the dump's position can list several)
     echo "-- dsip_writer_domain=$dom"
     # recreate the tables on the receiver (column order must match the writer);
-    # --single-transaction takes a brief global read lock: give up after 10 s
-    mariadb-dump --single-transaction --lock-wait-timeout=10 --gtid --master-data=2 --skip-triggers kamailio $peer_receives
+    # --single-transaction takes a brief global read lock (checked above)
+    mariadb-dump --single-transaction --gtid --master-data=2 --skip-triggers kamailio $peer_receives
 }
 
 cmd_start() {
@@ -255,16 +276,18 @@ cmd_start() {
         writer=$(sed -nE '/^([a-z][a-z0-9_]*)\.replicate_do_table.*/{s//\1/p;q}' "$ACTIVE")
     fi
     name_ok "$writer" || die "no replication filters active ($ACTIVE)"
-    pos=$(seed_pos "$seed")
-    [[ -n $pos ]] || die "no gtid position in the seed (dump with: replication.sh dump)"
+    # everything is checked and computed before the first change: the seed
+    # load drops and recreates tables (and their audit triggers). An empty
+    # position is valid (the writer had no transactions yet).
+    pos=$(seed_pos "$seed") || die "no gtid position line in the seed (dump with: replication.sh dump)"
     dom=$(seed_domain "$seed")
     [[ -n $dom ]] || die "no writer domain in the seed (dump with: replication.sh dump)"
     [[ $(mysql -sN -e 'SELECT @@log_bin') == 1 ]] || die "binary log is off"
+    cur=$(mysql -sN -e 'SELECT @@gtid_slave_pos') || die "cannot read gtid_slave_pos"
+    merged=$(gtid_merge "$cur" "$pos" "$dom") || die "bad writer domain '$dom' in the seed"
     # stop first: nothing may apply rows to the tables the seed recreates
     mysql -e 'STOP ALL SLAVES'
     mysql --init-command='SET SESSION sql_log_bin = 0' kamailio < "$seed"
-    cur=$(mysql -sN -e 'SELECT @@gtid_slave_pos')
-    merged=$(gtid_merge "$cur" "$pos" "$dom") || die "seed position has no entry for the writer's domain $dom"
     mysql <<SQL
 SET GLOBAL gtid_slave_pos = '$merged';
 CHANGE MASTER '$writer' TO MASTER_HOST='127.0.0.1', MASTER_PORT=3307, MASTER_USER='dsip_repl',
