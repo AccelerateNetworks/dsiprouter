@@ -193,20 +193,12 @@ def export(line, out=sys.stdout):
         cur = db.cursor()
         cur.execute('SET SESSION TRANSACTION READ ONLY')
         if req['verb'] == 'start':
+            # local wall time: DATETIME columns hold it (the session is UTC)
+            cutoff = datetime.datetime.now() - datetime.timedelta(days=days)
             if idcol:
-                cur.execute('SELECT MIN(%s) FROM %s WHERE %s >= NOW() - INTERVAL %%s DAY'
-                            % (q(idcol), q(table), q(tcol)), (days,))
-                first = cur.fetchone()[0]
-                if first is None:
-                    cur.execute('SELECT COALESCE(MAX(%s), 0) FROM %s' % (q(idcol), q(table)))
-                    after = cur.fetchone()[0]
-                else:
-                    after = first - 1
-                cur.fetchall()
-                out.write(json.dumps({'after': int(after)}) + '\n')
+                out.write(json.dumps({'after': first_after(cur, table, idcol, tcol, cutoff)}) + '\n')
             else:
-                cur.execute('SELECT NOW() - INTERVAL %s DAY', (days,))
-                out.write(json.dumps({'since': encode(cur.fetchone()[0])}) + '\n')
+                out.write(json.dumps({'since': encode(cutoff)}) + '\n')
             return
         if idcol:
             cur.execute('SELECT * FROM %s WHERE %s > %%s ORDER BY %s LIMIT %%s'
@@ -222,6 +214,40 @@ def export(line, out=sys.stdout):
     finally:
         db.rollback()
         db.close()
+
+
+def one(cur, sql, args=()):
+    cur.execute(sql, args)
+    rows = cur.fetchall()
+    return rows[0][0] if rows else None
+
+
+def first_after(cur, table, idcol, tcol, cutoff):
+    """The id to copy after, for rows newer than cutoff. A binary search on
+    the primary key (ids grow with time), so it reads a few dozen rows, not
+    the whole table: the time column has no index on every table."""
+    lo = one(cur, 'SELECT MIN(%s) FROM %s' % (q(idcol), q(table)))
+    hi = one(cur, 'SELECT MAX(%s) FROM %s' % (q(idcol), q(table)))
+    if lo is None:
+        return 0
+    first_row = 'SELECT %s, %s FROM %s WHERE %s >= %%s ORDER BY %s LIMIT 1' % (
+        q(idcol), q(tcol), q(table), q(idcol), q(idcol))
+
+    def newer(i):
+        cur.execute(first_row, (i,))
+        r = cur.fetchall()
+        return r[0][0], (r[0][1] is not None and r[0][1] >= cutoff)
+    # smallest id whose row is newer than cutoff; mid <= hi = MAX(id), so a
+    # row at or after mid always exists
+    top, found = hi, None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        rid, ok = newer(mid)
+        if ok:
+            found, hi = rid, mid - 1
+        else:
+            lo = rid + 1
+    return int(found - 1) if found is not None else int(top)
 
 
 def local_tz():

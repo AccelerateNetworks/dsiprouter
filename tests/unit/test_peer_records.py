@@ -218,5 +218,39 @@ class Pull(unittest.TestCase):
             pr.decode(float('nan'))
 
 
+class BackfillStart(unittest.TestCase):
+    """first_after finds the first id newer than the cutoff with point reads."""
+
+    class Cur:
+        def __init__(self, rows):
+            self.rows, self.result, self.reads = sorted(rows), [], 0
+
+        def execute(self, sql, args=()):
+            self.reads += 1
+            if sql.startswith('SELECT MIN'):
+                self.result = [(self.rows[0][0] if self.rows else None,)]
+            elif sql.startswith('SELECT MAX'):
+                self.result = [(self.rows[-1][0] if self.rows else None,)]
+            else:
+                self.result = [r for r in self.rows if r[0] >= args[0]][:1]
+
+        def fetchall(self):
+            return self.result
+
+    def test_random_gaps(self):
+        import random
+        rnd = random.Random(7)
+        t = lambda h: datetime.datetime(2026, 1, 1) + datetime.timedelta(hours=h)
+        for _ in range(500):
+            ids = sorted(rnd.sample(range(1, 10 ** 6), rnd.randint(1, 200)))
+            rows = [(i, t(k)) for k, i in enumerate(ids)]
+            cut = t(rnd.randint(-2, len(ids) + 2))
+            newer = [i for i, ts in rows if ts >= cut]
+            cur = self.Cur(rows)
+            self.assertEqual(pr.first_after(cur, 't', 'id', 'ts', cut), newer[0] - 1 if newer else ids[-1])
+            self.assertLess(cur.reads, 30)
+        self.assertEqual(pr.first_after(self.Cur([]), 't', 'id', 'ts', t(0)), 0)
+
+
 if __name__ == '__main__':
     unittest.main()
