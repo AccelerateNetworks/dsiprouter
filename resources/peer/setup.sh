@@ -6,6 +6,8 @@
 # it only with one SSH key whose only command is the export.
 #
 #   setup.sh init                         user, SSH key, DB grants, kamailio_peer
+#                                         (safe to re-run; re-run after
+#                                         `dsiprouter schema` adds a table)
 #   setup.sh authorize <peer-ip> <pubkey-file>
 #                                         let the peer's dsippeer key run the export
 #   setup.sh pin <peer-host> <host-pubkey-file>

@@ -2,7 +2,9 @@
 #
 # One writer per table, row-based asynchronous replication between two hosts,
 # carried over SSH (MariaDB stays on 127.0.0.1; no DB port is opened).
-# Run as root. Uses the `dsippeer` user and keys from resources/peer/setup.sh.
+# Run as root. The tunnel uses its own OS user and key (`dsiprepl`), never
+# the dsippeer export key: a key that may forward to MariaDB must not be the
+# one the call-record copy uses.
 #
 # Staging (no restart, nothing changes until the window):
 #   replication.sh stage <server-id> <writer-name-of-peer>
@@ -15,10 +17,16 @@
 #   3. replication.sh source-user
 #        on the writer: replication user for the peer's tunnel; the password
 #        goes to /root/dsip-repl.secret (root only), copy it to the peer
-#   4. replication.sh tunnel <peer-host>
+#   4. replication.sh tunnel-user                 on both hosts (prints the public key)
+#      replication.sh tunnel-allow <peer-ip> <pubkey-file>
+#        on the writer: the receiver's dsiprepl key may only forward to
+#        127.0.0.1:3306 (no shell, no command)
+#      replication.sh tunnel <peer-host>
 #        on the receiver: dsip-repl-tunnel.service, local 127.0.0.1:3307 to
-#        the peer's 127.0.0.1:3306. On the writer, the receiver's key line in
-#        ~dsippeer/.ssh/authorized_keys needs: port-forwarding,permitopen="127.0.0.1:3306"
+#        the peer's 127.0.0.1:3306 (pin the peer's host key in
+#        /var/lib/dsiprepl/.ssh/known_hosts first)
+#      Note: through the tunnel the receiver can reach every MariaDB account
+#      on the writer that accepts a password over TCP; keep those few.
 #   5. replication.sh dump > seed.sql     on the writer (tables the peer receives)
 #      replication.sh start <seed.sql> <secret-file>   on the receiver
 #
@@ -82,7 +90,8 @@ cmd_activate() {
     echo "now restart MariaDB in the window: systemctl restart mariadb"
 }
 
-secret() { head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32; }
+# no early-closing reader in the pipe (pipefail + SIGPIPE)
+secret() { head -c 48 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | cut -c1-32; }
 
 cmd_source_user() {
     local pw
@@ -98,6 +107,32 @@ SQL
     echo "replication user created; copy /root/dsip-repl.secret to the receiver (root only)"
 }
 
+TUSR=dsiprepl
+THOME=/var/lib/dsiprepl
+
+cmd_tunnel_user() {
+    if ! getent passwd "$TUSR" >/dev/null; then
+        useradd --system --home-dir "$THOME" --create-home --shell /usr/sbin/nologin "$TUSR"
+    fi
+    passwd -l "$TUSR" >/dev/null
+    install -d -o "$TUSR" -g "$TUSR" -m 700 "$THOME/.ssh"
+    [[ -f $THOME/.ssh/id_ed25519 ]] || runuser -u "$TUSR" -- ssh-keygen -q -t ed25519 -N '' -C "$TUSR@$NODE" -f "$THOME/.ssh/id_ed25519"
+    cat "$THOME/.ssh/id_ed25519.pub"
+}
+
+cmd_tunnel_allow() {
+    local ip=${1:-} file=${2:-} key
+    [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || $ip =~ ^[0-9a-fA-F:]+$ ]] || die "peer ip"
+    [[ -r $file ]] || die "pubkey file not readable"
+    key=$(head -1 "$file")
+    [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+( [^\"]*)?$ ]] || die "expected one ssh-ed25519 public key"
+    getent passwd "$TUSR" >/dev/null || die "run tunnel-user first"
+    printf 'from="%s",restrict,port-forwarding,permitopen="127.0.0.1:3306",command="/bin/false" %s\n' "$ip" "$key" \
+        > "$THOME/.ssh/authorized_keys.new"
+    chown "$TUSR:$TUSR" "$THOME/.ssh/authorized_keys.new"; chmod 600 "$THOME/.ssh/authorized_keys.new"
+    mv -f "$THOME/.ssh/authorized_keys.new" "$THOME/.ssh/authorized_keys"
+}
+
 cmd_tunnel() {
     local host=${1:-}
     [[ $host =~ ^[A-Za-z0-9.-]+$ ]] || die "peer host name"
@@ -108,8 +143,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=dsippeer
-ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -i /var/lib/dsippeer/.ssh/id_ed25519 -L 127.0.0.1:3307:127.0.0.1:3306 dsippeer@$host
+User=$TUSR
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o IdentitiesOnly=yes -i $THOME/.ssh/id_ed25519 -L 127.0.0.1:3307:127.0.0.1:3306 -- $TUSR@$host
 Restart=always
 RestartSec=10
 
@@ -141,7 +176,8 @@ cmd_start() {
     cur=$(mysql -sN -e 'SELECT @@gtid_slave_pos')
     # keep other domains' positions, replace the writer's domain
     local dom=${pos%%-*} merged
-    merged=$(echo "$cur" | tr ',' '\n' | grep -vE "^$dom-" | grep -v '^$' | paste -sd, -)
+    # awk, not grep: an empty result must not fail the pipe under pipefail
+    merged=$(printf '%s\n' "$cur" | tr ',' '\n' | awk -v d="$dom" 'NF && index($0, d "-") != 1' | paste -sd, -)
     merged=${merged:+$merged,}$pos
     pw=$(head -1 "$pwfile")
     [[ $pw =~ ^[A-Za-z0-9]{16,64}$ ]] || die "unexpected secret format"
@@ -165,10 +201,12 @@ case "${1:-}" in
     stage) shift; cmd_stage "$@" ;;
     activate) cmd_activate ;;
     source-user) cmd_source_user ;;
+    tunnel-user) cmd_tunnel_user ;;
+    tunnel-allow) shift; cmd_tunnel_allow "$@" ;;
     tunnel) shift; cmd_tunnel "$@" ;;
     dump) cmd_dump ;;
     start) shift; cmd_start "$@" ;;
     status) cmd_status ;;
     stop) cmd_stop ;;
-    *) sed -n '2,30p' "$0"; exit 2 ;;
+    *) sed -n '2,40p' "$0"; exit 2 ;;
 esac

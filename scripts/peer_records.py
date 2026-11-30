@@ -41,6 +41,14 @@ SRC_DB = 'kamailio'
 DST_DB = 'kamailio_peer'
 PAGE = 5000            # rows per request
 MAX_PAGES = 200        # per table per run; the rest follows on the next run
+MAX_REPLY = 64 << 20   # bytes per reply; a larger one is refused
+STATEMENT_TIME = 30    # seconds per query on the source (max_statement_time)
+# Rows can commit out of id and time order (an insert gets its id or time
+# before it commits). Each run re-reads this much behind its last position,
+# and the writes are idempotent, so a late commit is still copied.
+OVERLAP_IDS = 2000
+OVERLAP_TIME = datetime.timedelta(minutes=10)
+MAX_SKEW = datetime.timedelta(days=1)  # peer timestamps later than now + this are refused
 
 # table: (id column or None, time column, days to backfill on the first copy)
 #   id column set: append-only, copied by increasing id (INSERT IGNORE)
@@ -79,10 +87,16 @@ def q(name):
     return '`%s`' % name
 
 
-def connect(database):
+def connect(database, source=False):
     import pymysql
+    import pymysql.cursors
+    # UTC on both sides, so TIMESTAMP columns travel as the same instant
+    init = "SET time_zone = '+00:00'"
+    if source:
+        init += ', max_statement_time = %d' % STATEMENT_TIME
     return pymysql.connect(unix_socket=SOCKET, user=os_user(), database=database,
-                           charset='utf8mb4', autocommit=False)
+                           charset='utf8mb4', autocommit=False, init_command=init,
+                           cursorclass=pymysql.cursors.SSCursor if source else pymysql.cursors.Cursor)
 
 
 def os_user():
@@ -129,7 +143,7 @@ def parse_request(line):
                 raise Refused('bad ts request')
             since = datetime.datetime.fromisoformat(args[2])
             offset, limit = int(args[3]), int(args[4])
-            if offset < 0 or offset > 10_000_000:
+            if offset < 0 or offset > 100_000:
                 raise Refused('bad offset')
             req = {'verb': 'rows', 'table': table, 'since': since, 'offset': offset, 'limit': limit}
     except ValueError:
@@ -160,6 +174,8 @@ def decode(v):
         return base64.b64decode(v['b64'], validate=True)
     if isinstance(v, (list, bool)):
         raise ValueError('unexpected value in row')
+    if isinstance(v, float) and (v != v or v in (float('inf'), float('-inf'))):
+        raise ValueError('non-finite number in row')
     return v
 
 
@@ -167,7 +183,7 @@ def export(line, out=sys.stdout):
     req = parse_request(line)
     table = req['table']
     idcol, tcol, days = TABLES[table]
-    db = connect(SRC_DB)
+    db = connect(SRC_DB, source=True)
     try:
         cur = db.cursor()
         cur.execute('SET SESSION TRANSACTION READ ONLY')
@@ -181,6 +197,7 @@ def export(line, out=sys.stdout):
                     after = cur.fetchone()[0]
                 else:
                     after = first - 1
+                cur.fetchall()
                 out.write(json.dumps({'after': int(after)}) + '\n')
             else:
                 cur.execute('SELECT NOW() - INTERVAL %s DAY', (days,))
@@ -190,8 +207,9 @@ def export(line, out=sys.stdout):
             cur.execute('SELECT * FROM %s WHERE %s > %%s ORDER BY %s LIMIT %%s'
                         % (q(table), q(idcol), q(idcol)), (req['after'], req['limit']))
         else:
+            order = pk_order(cur, table)
             cur.execute('SELECT * FROM %s WHERE %s >= %%s ORDER BY %s, %s LIMIT %%s OFFSET %%s'
-                        % (q(table), q(tcol), q(tcol), pk_order(cur, table)),
+                        % (q(table), q(tcol), q(tcol), order),
                         (req['since'], req['limit'], req['offset']))
         out.write(json.dumps({'cols': [d[0] for d in cur.description]}) + '\n')
         for row in cur:
@@ -208,38 +226,63 @@ def pk_order(cur, table):
                 "ORDER BY ordinal_position", (table,))
     cols = [r[0] for r in cur.fetchall()]
     if not cols:
-        # no primary key: order by every column so OFFSET paging stays stable
-        cur.execute("SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = DATABASE() AND table_name = %s ORDER BY ordinal_position", (table,))
-        cols = [r[0] for r in cur.fetchall()]
+        # without one, paging inside a timestamp is not stable and the
+        # receiver can't replace updated rows
+        raise Refused('table has no primary key')
     return ', '.join(q(c) for c in cols)
 
 
 # ---------------------------------------------------------------------- pull
 
+TARGET = re.compile(r'dsippeer@[A-Za-z0-9][A-Za-z0-9.-]{0,252}')
+
+
 def ask(target, request, key=None):
     """Run one export request on the peer; returns its JSON lines."""
+    if not TARGET.fullmatch(target or ''):
+        raise RuntimeError('target must be dsippeer@<host>')
     cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15']
     if key:
         cmd += ['-i', key, '-o', 'IdentitiesOnly=yes']
-    cmd += [target, request]
-    p = subprocess.run(cmd, capture_output=True, timeout=600)
-    if p.returncode != 0:
-        raise RuntimeError('peer refused or failed (%d): %s'
-                           % (p.returncode, p.stderr.decode(errors='replace').strip()[-300:]))
-    return [json.loads(l) for l in p.stdout.decode().splitlines() if l.strip()]
+    cmd += ['--', target, request]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        try:
+            data = p.stdout.read(MAX_REPLY + 1)
+            if len(data) > MAX_REPLY:
+                p.kill()
+                raise RuntimeError('peer reply too large')
+            err = p.stderr.read(4096)
+            rc = p.wait(timeout=600)
+        except BaseException:
+            p.kill()
+            raise
+    if rc != 0:
+        raise RuntimeError('peer refused or failed (%d): %s' % (rc, err.decode(errors='replace').strip()[-300:]))
+    lines = [json.loads(l, parse_constant=_no_constant) for l in data.decode().splitlines() if l.strip()]
+    if len(lines) > PAGE + 1:
+        raise RuntimeError('peer sent more rows than asked')
+    return lines
 
 
-def build_write(table, cols, local_cols, replace):
-    """Statement and column indexes for the columns both sides have."""
+def _no_constant(name):
+    raise ValueError('non-finite number in reply')
+
+
+def build_write(table, cols, local_cols, idcol=None):
+    """Statement and column indexes for the columns both sides have.
+    Append-only tables skip rows already copied (the overlap re-read);
+    updated-in-place tables replace them. Both stay strict otherwise, so a
+    value that doesn't fit fails loudly instead of being truncated."""
     keep = [i for i, c in enumerate(cols) if c in local_cols]
     if not keep:
         raise RuntimeError('%s: no common columns' % table)
     names = ', '.join(q(cols[i]) for i in keep)
     marks = ', '.join(['%s'] * len(keep))
-    verb = 'REPLACE' if replace else 'INSERT IGNORE'
-    return '%s INTO %s (%s) VALUES (%s)' % (verb, q(table), names, marks), keep
+    if idcol:
+        return ('INSERT INTO %s (%s) VALUES (%s) ON DUPLICATE KEY UPDATE %s = %s'
+                % (q(table), names, marks, q(idcol), q(idcol)), keep)
+    return 'REPLACE INTO %s (%s) VALUES (%s)' % (q(table), names, marks), keep
 
 
 def next_ts_position(rows, tcol_index, since, offset):
@@ -251,30 +294,55 @@ def next_ts_position(rows, tcol_index, since, offset):
         if r[tcol_index] != last:
             break
         same += 1
-    if str(last) == str(since):
+    if as_time(last) == as_time(since):
         return since, offset + same
-    return last, same
+    return encode(as_time(last)), same
 
 
-def pull_table(target, key, db, table, log):
+def as_time(v):
+    if isinstance(v, datetime.datetime):
+        return v
+    try:
+        return datetime.datetime.fromisoformat(str(v))
+    except ValueError:
+        raise RuntimeError('bad timestamp from peer')
+
+
+def has_key(cur, table):
+    cur.execute("SELECT 1 FROM information_schema.statistics WHERE table_schema = %s AND table_name = %s "
+                "AND non_unique = 0 LIMIT 1", (DST_DB, table))
+    return cur.fetchone() is not None
+
+
+def pull_table(target, key, db, table, log, now=None):
     idcol, tcol, _ = TABLES[table]
     cur = db.cursor()
     cur.execute('CREATE TABLE IF NOT EXISTS %s.%s LIKE %s.%s' % (q(DST_DB), q(table), q(SRC_DB), q(table)))
     cur.execute('SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s',
                 (DST_DB, table))
     local_cols = {r[0] for r in cur.fetchall()}
+    if not idcol and not has_key(cur, table):
+        raise RuntimeError('%s: local copy has no unique key, updated rows would duplicate' % table)
+    # the session runs in UTC; DATETIME columns hold local wall time, which
+    # here is behind UTC, so NOW() + MAX_SKEW is a safe upper bound for both
+    cur.execute('SELECT NOW()')
+    limit = (now or cur.fetchone()[0]) + MAX_SKEW
     if idcol:
         cur.execute('SELECT MAX(%s) FROM %s' % (q(idcol), q(table)))
         after = cur.fetchone()[0]
         if after is None:
-            after = ask(target, 'start %s' % table, key)[0]['after']
-        pos = {'after': int(after)}
+            after = int(ask(target, 'start %s' % table, key)[0]['after'])
+        else:
+            after = max(0, int(after) - OVERLAP_IDS)
+        pos = {'after': after}
     else:
         cur.execute('SELECT MAX(%s) FROM %s' % (q(tcol), q(table)))
         since = cur.fetchone()[0]
         if since is None:
-            since = ask(target, 'start %s' % table, key)[0]['since']
-        pos = {'since': encode(since) if not isinstance(since, str) else since, 'offset': 0}
+            since = as_time(ask(target, 'start %s' % table, key)[0]['since'])
+        else:
+            since = as_time(since) - OVERLAP_TIME
+        pos = {'since': encode(since), 'offset': 0}
     db.commit()
 
     total = 0
@@ -284,18 +352,33 @@ def pull_table(target, key, db, table, log):
         else:
             req = 'rows %s ts %s %d %d' % (table, shlex.quote(pos['since']), pos['offset'], PAGE)
         lines = ask(target, req, key)
-        if not lines or 'cols' not in lines[0]:
+        if not lines or not isinstance(lines[0], dict) or not isinstance(lines[0].get('cols'), list):
             raise RuntimeError('%s: bad reply' % table)
-        cols, rows = lines[0]['cols'], [[decode(v) for v in r] for r in lines[1:]]
-        if not all(isinstance(c, str) for c in cols) or any(len(r) != len(cols) for r in rows):
+        cols = lines[0]['cols']
+        if not all(isinstance(r, list) for r in lines[1:]):
+            raise RuntimeError('%s: malformed rows' % table)
+        rows = [[decode(v) for v in r] for r in lines[1:]]
+        if not all(isinstance(c, str) for c in cols) or any(len(r) != len(cols) for r in rows) \
+                or len(rows) > PAGE or (idcol or tcol) not in cols:
             raise RuntimeError('%s: malformed rows' % table)
         if rows:
-            sql, keep = build_write(table, cols, local_cols, replace=idcol is None)
+            # the peer must move forward and stay in the present: a forged
+            # id or future time would park the copy past real rows
+            if idcol:
+                ids = [r[cols.index(idcol)] for r in rows]
+                if not all(isinstance(i, int) for i in ids) or ids[0] <= pos['after'] \
+                        or any(b <= a for a, b in zip(ids, ids[1:])):
+                    raise RuntimeError('%s: ids out of order from peer' % table)
+            else:
+                ts = [as_time(r[cols.index(tcol)]) for r in rows]
+                if ts[0] < as_time(pos['since']) or any(b < a for a, b in zip(ts, ts[1:])) or ts[-1] > limit:
+                    raise RuntimeError('%s: timestamps out of order or in the future from peer' % table)
+            sql, keep = build_write(table, cols, local_cols, idcol)
             cur.executemany(sql, [[r[i] for i in keep] for r in rows])
             db.commit()
             total += len(rows)
             if idcol:
-                pos['after'] = int(rows[-1][cols.index(idcol)])
+                pos['after'] = rows[-1][cols.index(idcol)]
             else:
                 pos['since'], pos['offset'] = next_ts_position(rows, cols.index(tcol), pos['since'], pos['offset'])
         if len(rows) < PAGE:
