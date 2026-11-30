@@ -22,6 +22,9 @@ def _kam_db_pass():
 
 @contextmanager
 def connection():
+    # Raw connection, not the SQLAlchemy engine: @dsip_actor is never set on
+    # it, so the row-change audit (resources/audit) attributes changes made
+    # here by db_user (the kamailio account) only, not by GUI user.
     conn = pymysql.connect(
         host=settings.KAM_DB_HOST if isinstance(settings.KAM_DB_HOST, str) else settings.KAM_DB_HOST[0],
         port=int(settings.KAM_DB_PORT),

@@ -1,0 +1,32 @@
+# MariaDB server_audit plugin for a dSIPRouter host: who connects to the DB
+# and every DDL (CREATE/ALTER/DROP, triggers included) and DCL (GRANT,
+# REVOKE, CREATE USER, SET PASSWORD) statement, to syslog. Row changes of
+# the configuration tables are audited separately (resources/audit/apply.sh).
+#
+# Install (as root), then restart MariaDB in a quiet window (Kamailio and
+# the GUI reconnect):
+#   install -m 0644 resources/audit/mariadb-server-audit.cnf /etc/mysql/mariadb.conf.d/70-server-audit.cnf
+#   systemctl restart mariadb
+#   mariadb -e "SHOW GLOBAL VARIABLES LIKE 'server_audit%'"
+#
+# The kamailio account (Kamailio and the GUI) is left out: it connects and
+# queries all the time. Its own DDL/DCL is therefore not logged either; it
+# has ALL on kamailio.*, so it could drop the audit triggers there unseen
+# (apply.sh warns when their count is off; run it again to restore them).
+# Passwords in CREATE USER / GRANT / SET PASSWORD are masked by the plugin.
+
+[mariadbd]
+plugin_load_add               = server_audit
+# ON: the server starts without the plugin if it can't be loaded.
+# FORCE_PLUS_PERMANENT also blocks UNINSTALL PLUGIN at runtime, but then the
+# server refuses to start when server_audit.so is missing.
+server_audit                  = ON
+server_audit_logging          = ON
+server_audit_events           = CONNECT,QUERY_DDL,QUERY_DCL
+server_audit_excl_users       = kamailio
+server_audit_output_type      = syslog
+server_audit_syslog_facility  = LOG_LOCAL0
+server_audit_syslog_ident     = mariadb-audit
+server_audit_syslog_priority  = LOG_INFO
+# longer statements are cut (a trigger body can be long)
+server_audit_query_log_limit  = 4096

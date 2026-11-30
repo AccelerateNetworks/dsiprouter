@@ -15,6 +15,7 @@ import settings
 from shared import IO, debugException, dictToStrFields, rowToDict, objToDict
 from util.networking import safeUriToHost, safeFormatSipUri, encodeSipUser
 from util.security import AES_CTR
+from util.audit import installActorHooks
 
 # DB specific settings
 UnsignedInt = Integer()
@@ -711,6 +712,12 @@ def createSessionObjects():
     """
 
     db_engine = createValidEngine(createDBURI())
+    # @dsip_actor for the row-change audit triggers (util/audit.py); the GUI
+    # must start even if the listeners can't be attached
+    try:
+        installActorHooks(db_engine)
+    except Exception as ex:
+        IO.logwarn('audit: @dsip_actor listeners not installed: {}'.format(type(ex).__name__))
 
     mapper = registry(metadata=MetaData(schema=db_engine.url.database))
 
