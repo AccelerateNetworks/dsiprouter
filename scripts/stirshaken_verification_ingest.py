@@ -38,18 +38,35 @@ import fcntl
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 
 KAMAILIO_LOG = "/var/log/kamailio.log"
 NGINX_LOG = os.environ.get("STIRSHAKEN_NGINX_LOG", "/var/log/nginx/certs.example.net/access.log")
 # State lives with the host's data, not in the code tree: /opt/dsiprouter is
-# root-owned code (and audited), and a checkout must not touch it.
-STATE_FILE = os.environ.get("STIRSHAKEN_INGEST_STATE", "/var/lib/dsiprouter/stirshaken_ingest_state.json")
-# where older versions kept it: read once, so the move keeps the offsets
-OLD_STATE_FILE = "/opt/dsiprouter/scripts/.stirshaken_ingest_state.json"
-LOCK_FILE = "/tmp/.stirshaken_ingest.lock"
+# root-owned code (and audited), and a checkout must not touch it. The
+# directory is root:root 0700 and checked on every run: this runs as root, and
+# /var/lib/dsiprouter is writable by the unprivileged dsiprouter user on some
+# hosts, so nothing root reads or writes may live there.
+STATE_DIR_DEFAULT = "/var/lib/dsiprouter-ingest"
+_STATE_ENV = os.environ.get("STIRSHAKEN_INGEST_STATE")
+STATE_FILE = _STATE_ENV or os.path.join(STATE_DIR_DEFAULT, "stirshaken_ingest_state.json")
+# an explicit override (tests, odd hosts) turns off all legacy migration
+STATE_OVERRIDDEN = bool(_STATE_ENV)
+STATE_OWNER_UID = 0          # tests patch this to os.getuid()
+STATE_MAX_BYTES = 1024 * 1024
+# where older versions kept it: read once, so the move keeps the offsets,
+# then removed after the first successful save
+LEGACY_STATE_FILES = (
+    "/var/lib/dsiprouter/stirshaken_ingest_state.json",
+    "/opt/dsiprouter/scripts/.stirshaken_ingest_state.json",
+)
+# the lock lives in the root-only state directory: a fixed name in /tmp,
+# opened by root, is a symlink target for anyone who can write there
+LOCK_NAME = ".stirshaken_ingest.lock"
 
 # Bound the size of any single mysql invocation, regardless of how large a
 # backlog gets. Before this, one monolithic `mysql` call handled the whole
@@ -83,29 +100,139 @@ _MONTHS = {m: i + 1 for i, m in enumerate(
     "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
 
 
+class StateError(Exception):
+    """State dir/file unusable; the run must stop before touching the DB."""
+
+
+def _warn(msg):
+    sys.stderr.write(f"stirshaken_ingest: {msg}\n")
+
+
+def _state_dir():
+    return os.path.dirname(os.path.abspath(STATE_FILE))
+
+
+def _ensure_state_dir():
+    """Create (0700) if missing, then require a real directory owned by
+    STATE_OWNER_UID that nobody else can write. Raises StateError."""
+    d = _state_dir()
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+    except OSError as ex:
+        raise StateError(f"state directory {d} unusable: {ex}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise StateError(f"state directory {d} is not a real directory (symlink?)")
+    if st.st_uid != STATE_OWNER_UID:
+        raise StateError(f"state directory {d} not owned by uid {STATE_OWNER_UID}")
+    if st.st_mode & 0o022:
+        raise StateError(f"state directory {d} is group/world-writable")
+    return d
+
+
+def _read_regular(path):
+    """Read a small regular file without following a symlink or blocking on a
+    FIFO. FileNotFoundError if absent, StateError if unsafe."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as ex:
+        raise StateError(f"cannot open {path}: {ex}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise StateError(f"{path} is not a regular file")
+        if st.st_size > STATE_MAX_BYTES:
+            raise StateError(f"{path} is larger than {STATE_MAX_BYTES} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(STATE_MAX_BYTES + 1)
+        if len(data) > STATE_MAX_BYTES:
+            raise StateError(f"{path} is larger than {STATE_MAX_BYTES} bytes")
+        return data
+    except OSError as ex:
+        raise StateError(f"cannot read {path}: {ex}")
+    finally:
+        os.close(fd)
+
+
+def _parse_state(data, path):
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as ex:
+        raise StateError(f"{path} is not valid JSON: {ex}")
+    if not isinstance(obj, dict):
+        raise StateError(f"{path} does not hold a JSON object")
+    state = {}
+    for key, ent in obj.items():
+        ino = ent.get("inode") if isinstance(ent, dict) else None
+        off = ent.get("offset") if isinstance(ent, dict) else None
+        if (isinstance(ino, int) and not isinstance(ino, bool)
+                and isinstance(off, int) and not isinstance(off, bool) and off >= 0):
+            state[key] = {"inode": ino, "offset": off}
+        else:
+            _warn(f"{path}: dropping malformed entry {key!r}")
+    return state
+
+
+def _same_file(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
 def _load_state():
-    for path in (STATE_FILE, OLD_STATE_FILE):
+    """Return the saved state dict, or None for a genuine first run (no state
+    file, no usable legacy file). Raises StateError if STATE_FILE exists but
+    is unsafe or corrupt: that must not be mistaken for a first run."""
+    try:
+        return _parse_state(_read_regular(STATE_FILE), STATE_FILE)
+    except FileNotFoundError:
+        pass
+    if STATE_OVERRIDDEN:
+        return None
+    for path in LEGACY_STATE_FILES:
+        if _same_file(path, STATE_FILE):
+            continue
         try:
-            with open(path) as f:
-                return json.load(f)
+            return _parse_state(_read_regular(path), path)
         except FileNotFoundError:
             continue
-        except (OSError, ValueError):
-            return {}
-    return {}
+        except StateError as ex:
+            _warn(f"ignoring legacy state: {ex}")
+    return None
 
 
 def _save_state(state):
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, STATE_FILE)
-    # the new file now holds the offsets: drop the copy in the code tree
-    if os.path.exists(OLD_STATE_FILE):
+    d = _ensure_state_dir()
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", dir=d, prefix=".stirshaken_ingest_state.", delete=False) as f:
+            tmp = f.name
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_FILE)
+        tmp = None
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.remove(OLD_STATE_FILE)
-        except OSError:
-            pass
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    # the new file now holds the offsets: drop the legacy copies
+    if not STATE_OVERRIDDEN:
+        for path in LEGACY_STATE_FILES:
+            if os.path.lexists(path) and not _same_file(path, STATE_FILE):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 
 def _chunks(seq, size):
@@ -215,14 +342,38 @@ def _parse_fetches(lines):
 
 
 def main():
-    lock_fd = open(LOCK_FILE, "w")
+    try:
+        _main()
+    except StateError as ex:
+        _warn(str(ex))
+        sys.exit(1)
+
+
+def _main():
+    # Before any SQL: an unusable state dir/file must stop the run here, not
+    # after rows were inserted that could never be recorded (and would then be
+    # re-inserted every minute).
+    try:
+        state_dir = _ensure_state_dir()
+    except StateError as ex:
+        _warn(str(ex))
+        sys.exit(1)
+    lock_fd = os.open(os.path.join(state_dir, LOCK_NAME),
+                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        os.close(lock_fd)
         return  # another run is still in progress; skip this tick
 
-    state = _load_state()
-    first_run = not state
+    try:
+        state = _load_state()
+    except StateError as ex:
+        _warn(str(ex))
+        sys.exit(1)
+    first_run = state is None
+    if first_run:
+        state = {}
 
     kam_lines, kam_entry = _read_new_lines(KAMAILIO_LOG, state, "kamailio")
     nginx_lines, nginx_entry = _read_new_lines(NGINX_LOG, state, "nginx")

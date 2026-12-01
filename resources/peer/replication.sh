@@ -18,6 +18,8 @@
 #        on the writer: replication user for the peer's tunnel; the password
 #        goes to /root/dsip-repl.secret (root only), copy it to the peer
 #   4. replication.sh tunnel-user                 on both hosts (prints the public key)
+#        (also writes the sshd restriction block for dsiprepl; on hosts set up
+#        earlier, run just that part: replication.sh tunnel-sshd)
 #      replication.sh tunnel-allow <peer-ip> <pubkey-file>
 #        on the writer: the receiver's dsiprepl key may only forward to
 #        127.0.0.1:3306 (no shell, no command)
@@ -49,6 +51,14 @@ CNF_DIR=/etc/mysql/mariadb.conf.d
 STAGED=$CNF_DIR/60-replication.cnf.staged
 ACTIVE=$CNF_DIR/60-replication.cnf
 NODE=$(hostname -s)
+BINLOG_DIR=/var/log/mysql
+SSHD_CONFIG=/etc/ssh/sshd_config
+# paths can be pointed elsewhere only when sourced for tests
+if [[ ${1:-} == --functions-only ]]; then
+    CNF_DIR=${DSIP_CNF_DIR:-$CNF_DIR}; STAGED=$CNF_DIR/60-replication.cnf.staged; ACTIVE=$CNF_DIR/60-replication.cnf
+    BINLOG_DIR=${DSIP_BINLOG_DIR:-$BINLOG_DIR}
+    SSHD_CONFIG=${DSIP_SSHD_CONFIG:-$SSHD_CONFIG}
+fi
 
 # Table ownership: the writer of each table. Everything else stays per host.
 LCR_TABLES="dsip_lcr_carriers dsip_lcr_overrides dsip_lcr_carrier_exclusions dsip_lcr_ratedeck
@@ -109,7 +119,7 @@ cmd_stage() {
         echo "[mariadbd]"
         echo "server_id         = $id"
         echo "gtid_domain_id    = $id"
-        echo "log_bin           = /var/log/mysql/mariadb-bin"
+        echo "log_bin           = $BINLOG_DIR/mariadb-bin"
         echo "binlog_format     = ROW"
         echo "binlog_row_image  = FULL"
         echo "expire_logs_days  = 3"
@@ -121,16 +131,60 @@ cmd_stage() {
     echo "staged $STAGED"
 }
 
+# The log_bin path of a config file: MariaDB takes the last of several
+# settings, accepts log-bin as well, and ignores blanks around the line.
+# Prints it; fails unless it is one absolute path with a file name and no
+# control characters.
+log_bin_path() {
+    local v
+    v=$(sed -nE 's/^[[:space:]]*log[_-]bin[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$1" | tail -n1)
+    [[ -n $v && $v == /* && $v != */ && $v != *[[:cntrl:]]* ]] || return 1
+    printf '%s\n' "$v"
+}
+
 cmd_activate() {
     [[ -f $STAGED ]] || die "nothing staged"
     # log_bin's directory must exist or MariaDB won't start (Debian doesn't
-    # ship /var/log/mysql)
-    local bindir
-    bindir=$(sed -nE 's/^log_bin[[:space:]]*=[[:space:]]*(\/[^[:space:]]+)\/[^/[:space:]]+$/\1/p' "$STAGED")
-    [[ -n $bindir ]] || die "no absolute log_bin path in $STAGED"
-    install -d -o mysql -g adm -m 2750 "$bindir"
+    # ship /var/log/mysql). Everything is checked before the rename, so a
+    # refusal leaves the staged file in place.
+    local path bindir
+    path=$(log_bin_path "$STAGED") || die "no absolute log_bin path (one file path, no control characters) in $STAGED"
+    bindir=${path%/*}; bindir=${bindir:-/}
+    [[ -L $bindir ]] && die "log_bin directory $bindir is a symlink"
+    if [[ -e $bindir ]]; then
+        [[ -d $bindir ]] || die "log_bin directory $bindir is not a directory"
+        # an existing directory (a datadir, say) is never chowned or chmodded
+    else
+        # mysql:mysql 0750: binlogs are created 0660, so a wider group would
+        # make them group-writable
+        install -d -o mysql -g mysql -m 0750 "$bindir"
+    fi
     mv -f "$STAGED" "$ACTIVE"
     echo "now restart MariaDB in the window: systemctl restart mariadb"
+}
+
+# Hosts activated the old way have the binlog directory as mysql:adm 2750 and
+# the binlogs group adm. Make them mysql:mysql (dir 0750, files 0640). MariaDB
+# runs as mysql and keeps writing. Only the binlog files of the ACTIVE config
+# are touched (not error.log or anything else in the directory), and only a
+# directory that is currently group adm.
+cmd_fix_binlog_dir() {
+    local path bindir base f
+    [[ -f $ACTIVE ]] || die "no active replication config ($ACTIVE)"
+    path=$(log_bin_path "$ACTIVE") || die "no absolute log_bin path in $ACTIVE"
+    bindir=${path%/*}; bindir=${bindir:-/}; base=${path##*/}
+    [[ -L $bindir ]] && die "$bindir is a symlink"
+    [[ -d $bindir ]] || die "$bindir is not a directory"
+    if [[ $(stat -c %G "$bindir") != adm ]]; then
+        echo "$bindir is not group adm: nothing to do"
+        return 0
+    fi
+    chgrp mysql "$bindir"; chmod 0750 "$bindir"
+    for f in "$bindir/$base".*; do
+        [[ -f $f && ! -L $f ]] || continue
+        chgrp mysql "$f"; chmod 0640 "$f"
+    done
+    echo "$bindir and its binlogs are now group mysql (0750 / 0640)"
 }
 
 # no early-closing reader in the pipe (pipefail + SIGPIPE)
@@ -195,12 +249,100 @@ put_ssh_file() {
     fi
 }
 
+# sshd restriction for the tunnel user. `port-forwarding` in authorized_keys
+# also turns on Unix-socket forwarding, which permitopen/permitlisten do not
+# limit, and the permitlisten port-1 trick depends on
+# net.ipv4.ip_unprivileged_port_start. So sshd itself gets a Match User block
+# (the key options stay as defense in depth).
+#
+# Where the block goes: appended to the END of /etc/ssh/sshd_config between
+# BEGIN/END markers, not a drop-in in sshd_config.d. Debian's sshd_config
+# Includes sshd_config.d at the top (line 12), before the global settings.
+# Whether a Match in an included file stops at the end of that file or runs on
+# into the main file's following lines depends on the OpenSSH version, and if
+# it ran on, every global setting after the Include would apply to dsiprepl
+# only (and silently not to anyone else). At the end of the main file nothing
+# can follow the block, so that can't happen on any version. The check below
+# (sshd -T for another user, compared with before) catches a leak anyway.
+SSHD_BEGIN='# BEGIN dsiprepl (managed by replication.sh tunnel-sshd; keep this block last)'
+SSHD_END='# END dsiprepl'
+
+sshd_block() {
+    cat <<BLOCK
+$SSHD_BEGIN
+Match User $TUSR
+    AllowTcpForwarding local
+    AllowStreamLocalForwarding no
+    PermitOpen 127.0.0.1:3306
+    PermitListen none
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitUserRC no
+    ForceCommand /bin/false
+$SSHD_END
+BLOCK
+}
+
+# the effective settings these restrictions touch, for one user
+sshd_eff() {
+    sshd -T -f "$SSHD_CONFIG" -C "user=$1,host=x,addr=192.0.2.1" \
+        | grep -E '^(allowtcpforwarding|allowstreamlocalforwarding|permitopen|permitlisten|allowagentforwarding|x11forwarding|permittty|permituserrc|forcecommand) ' || true
+}
+
+cmd_tunnel_sshd() {
+    local new bak='' before after eff
+    [[ -f $SSHD_CONFIG && ! -L $SSHD_CONFIG ]] || die "$SSHD_CONFIG is missing or a symlink"
+    [[ $(grep -c -F -x "$SSHD_BEGIN" "$SSHD_CONFIG" || true) == $(grep -c -F -x "$SSHD_END" "$SSHD_CONFIG" || true) ]] \
+        || die "unbalanced dsiprepl markers in $SSHD_CONFIG: fix by hand"
+    sshd -t -f "$SSHD_CONFIG" || die "the current sshd config is already invalid; nothing changed"
+    before=$(sshd_eff root) || die "sshd -T fails on the current config"
+    new=$(mktemp "$SSHD_CONFIG.XXXXXX") || die "cannot create a temp file"
+    {
+        awk -v b="$SSHD_BEGIN" -v e="$SSHD_END" '$0 == b {skip=1} !skip {print} $0 == e {skip=0}' "$SSHD_CONFIG"
+        sshd_block
+    } > "$new" || { rm -f "$new"; die "could not build the new sshd config"; }
+    chmod 644 "$new"
+    [[ $EUID -ne 0 ]] || chown root:root "$new"
+    if cmp -s "$new" "$SSHD_CONFIG"; then
+        rm -f "$new"
+        echo "sshd block already in place"
+    else
+        bak=$SSHD_CONFIG.dsiprepl-bak.$(date +%Y%m%d%H%M%S)
+        cp -p "$SSHD_CONFIG" "$bak" || { rm -f "$new"; die "cannot back up $SSHD_CONFIG"; }
+        mv -f "$new" "$SSHD_CONFIG"
+    fi
+    # put the previous file back (atomically) and stop
+    sshd_restore() {
+        if [[ -n $bak ]]; then
+            cp -p "$bak" "$SSHD_CONFIG.restore.$$" && mv -f "$SSHD_CONFIG.restore.$$" "$SSHD_CONFIG"
+            echo "restored $SSHD_CONFIG from $bak" >&2
+        fi
+        die "$1"
+    }
+    sshd -t -f "$SSHD_CONFIG" || sshd_restore "sshd -t rejects the new config"
+    eff=$(sshd_eff "$TUSR") || sshd_restore "sshd -T failed for $TUSR"
+    { grep -qx 'allowtcpforwarding local' <<<"$eff" && grep -qx 'allowstreamlocalforwarding no' <<<"$eff" \
+        && grep -qx 'permitlisten none' <<<"$eff"; } || sshd_restore "the restrictions are not in effect for $TUSR (an earlier Match block may win):
+$eff"
+    after=$(sshd_eff root) || sshd_restore "sshd -T failed for root"
+    [[ $after == "$before" ]] || sshd_restore "the Match block leaked to other users; before:
+$before
+after:
+$after"
+    if [[ -n $bak ]]; then
+        systemctl reload ssh || die "config is valid and in place, but 'systemctl reload ssh' failed"
+    fi
+    echo "sshd restrictions for $TUSR in place ($SSHD_CONFIG, previous copy ${bak:-unchanged})"
+}
+
 cmd_tunnel_user() {
     if ! getent passwd "$TUSR" >/dev/null; then
         useradd --system --home-dir "$THOME" --create-home --shell /usr/sbin/nologin "$TUSR"
     fi
     passwd -l "$TUSR" >/dev/null
     ssh_dir_init
+    cmd_tunnel_sshd >&2
     cat "$THOME/.ssh/id_ed25519.pub"
 }
 
@@ -211,9 +353,11 @@ cmd_tunnel_allow() {
     key=$(head -1 "$file")
     [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+( [^\"]*)?$ ]] || die "expected one ssh-ed25519 public key"
     getent passwd "$TUSR" >/dev/null || die "run tunnel-user first"
-    # A "none" value for permitlisten is sshd_config syntax only: in authorized_keys it is
-    # a "bad key option" and sshd silently skips the whole line. Port 1 can't
-    # be bound by this unprivileged user, so -R is refused all the same.
+    # Defense in depth: the sshd Match block (tunnel-sshd) is the real limit.
+    # "none" for permitlisten is sshd_config syntax only: in authorized_keys it
+    # is a "bad key option" and sshd silently skips the whole line. Port 1 can't
+    # be bound by this unprivileged user (unless ip_unprivileged_port_start
+    # says otherwise), so -R is refused here as well.
     printf 'from="%s",restrict,port-forwarding,permitopen="127.0.0.1:3306",permitlisten="127.0.0.1:1",command="/bin/false" %s\n' "$ip" "$key" \
         | put_ssh_file authorized_keys
 }
@@ -323,6 +467,8 @@ case "${1:-}" in
     activate) cmd_activate ;;
     source-user) cmd_source_user ;;
     tunnel-user) cmd_tunnel_user ;;
+    tunnel-sshd) cmd_tunnel_sshd ;;
+    fix-binlog-dir) cmd_fix_binlog_dir ;;
     tunnel-allow) shift; cmd_tunnel_allow "$@" ;;
     tunnel-pin) shift; cmd_tunnel_pin "$@" ;;
     tunnel) shift; cmd_tunnel "$@" ;;
