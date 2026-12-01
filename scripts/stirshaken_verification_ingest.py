@@ -44,7 +44,11 @@ from datetime import datetime
 
 KAMAILIO_LOG = "/var/log/kamailio.log"
 NGINX_LOG = os.environ.get("STIRSHAKEN_NGINX_LOG", "/var/log/nginx/certs.example.net/access.log")
-STATE_FILE = "/opt/dsiprouter/scripts/.stirshaken_ingest_state.json"
+# State lives with the host's data, not in the code tree: /opt/dsiprouter is
+# root-owned code (and audited), and a checkout must not touch it.
+STATE_FILE = os.environ.get("STIRSHAKEN_INGEST_STATE", "/var/lib/dsiprouter/stirshaken_ingest_state.json")
+# where older versions kept it: read once, so the move keeps the offsets
+OLD_STATE_FILE = "/opt/dsiprouter/scripts/.stirshaken_ingest_state.json"
 LOCK_FILE = "/tmp/.stirshaken_ingest.lock"
 
 # Bound the size of any single mysql invocation, regardless of how large a
@@ -80,11 +84,15 @@ _MONTHS = {m: i + 1 for i, m in enumerate(
 
 
 def _load_state():
-    try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    for path in (STATE_FILE, OLD_STATE_FILE):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return {}
+    return {}
 
 
 def _save_state(state):
@@ -92,6 +100,12 @@ def _save_state(state):
     with open(tmp, "w") as f:
         json.dump(state, f)
     os.replace(tmp, STATE_FILE)
+    # the new file now holds the offsets: drop the copy in the code tree
+    if os.path.exists(OLD_STATE_FILE):
+        try:
+            os.remove(OLD_STATE_FILE)
+        except OSError:
+            pass
 
 
 def _chunks(seq, size):
