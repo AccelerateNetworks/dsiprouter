@@ -143,6 +143,12 @@ def _read_regular(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise StateError(f"{path} is not a regular file")
+        # root reads this: only trust what root wrote and nobody else can
+        # rewrite (the dsiprouter user can write /var/lib/dsiprouter)
+        if st.st_uid != STATE_OWNER_UID:
+            raise StateError(f"{path} not owned by uid {STATE_OWNER_UID}")
+        if st.st_mode & 0o022:
+            raise StateError(f"{path} is group/world-writable")
         if st.st_size > STATE_MAX_BYTES:
             raise StateError(f"{path} is larger than {STATE_MAX_BYTES} bytes")
         with os.fdopen(fd, "rb", closefd=False) as f:
@@ -171,7 +177,10 @@ def _parse_state(data, path):
                 and isinstance(off, int) and not isinstance(off, bool) and off >= 0):
             state[key] = {"inode": ino, "offset": off}
         else:
-            _warn(f"{path}: dropping malformed entry {key!r}")
+            # a dropped entry would restart that log at offset 0 and
+            # re-insert it all; stop (active file) or ignore the whole file
+            # (legacy, see _load_state) instead of partially trusting it
+            raise StateError(f"{path}: malformed entry {key!r}")
     return state
 
 

@@ -837,84 +837,225 @@ exit 0
 
     # ---- fix-binlog-dir ----
 
-    def test_fix_binlog_dir_only_touches_a_group_adm_dir(self):
+    def binlog_setup(self, files=('mariadb-bin.000001', 'error.log'), base='mariadb-bin', dmode=0o2750):
         d = os.path.join(self.tmp.name, 'logs')
         os.mkdir(d)
-        for name in ('mariadb-bin.000001', 'error.log'):
+        for name in files:
             open(os.path.join(d, name), 'w').close()
             os.chmod(os.path.join(d, name), 0o660)
+        os.chmod(d, dmode)
         with open(self.cnf, 'a') as fh:
-            fh.write('log_bin = %s/mariadb-bin\n' % d)
-        for name in ('chgrp', 'stat'):
-            with open(os.path.join(self.tmp.name, name), 'w') as fh:
-                fh.write('#!/bin/bash\necho "%s $*" >> "$STUB_LOG"\n[[ %s == stat ]] && echo "$STUB_GROUP"\nexit 0\n' % (name, name))
-            os.chmod(os.path.join(self.tmp.name, name), 0o755)
+            fh.write('log_bin = %s/%s\n' % (d, base))
+        # stat reports the owner/group from the environment; modes are real
+        with open(os.path.join(self.tmp.name, 'stat'), 'w') as fh:
+            fh.write('''#!/bin/bash
+if [[ $1 == -c && $2 == %U ]]; then echo "${STUB_OWNER:-mysql}"; exit 0; fi
+if [[ $1 == -c && $2 == %G ]]; then
+  if [[ -d $3 ]]; then echo "${STUB_GROUP:-mysql}"; else echo "${STUB_FGROUP:-${STUB_GROUP:-mysql}}"; fi
+  exit 0
+fi
+exec /usr/bin/stat "$@"
+''')
+        with open(os.path.join(self.tmp.name, 'chgrp'), 'w') as fh:
+            fh.write('#!/bin/bash\necho "chgrp $*" >> "$STUB_LOG"\nexit 0\n')
+        for n in ('stat', 'chgrp'):
+            os.chmod(os.path.join(self.tmp.name, n), 0o755)
+        return d
+
+    def mode(self, path):
+        return oct(os.stat(path).st_mode & 0o7777)
+
+    def test_fix_binlog_dir_clears_setgid_and_only_touches_binlogs(self):
+        d = self.binlog_setup()
         p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_GROUP': 'mysql'})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertNotIn('chgrp', calls)
+        self.assertEqual(self.mode(d), '0o750')   # setgid gone
         p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_GROUP': 'adm'})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('chgrp mysql %s\n' % d, calls)
         self.assertIn('chgrp mysql %s/mariadb-bin.000001' % d, calls)
         self.assertNotIn('error.log', calls)
-        self.assertEqual(oct(os.stat(d).st_mode & 0o7777), '0o750')
-        self.assertEqual(oct(os.stat(os.path.join(d, 'mariadb-bin.000001')).st_mode & 0o777), '0o640')
-        self.assertEqual(oct(os.stat(os.path.join(d, 'error.log')).st_mode & 0o777), '0o660')
+        self.assertEqual(self.mode(os.path.join(d, 'mariadb-bin.000001')), '0o640')
+        self.assertEqual(self.mode(os.path.join(d, 'error.log')), '0o660')
+
+    def test_fix_binlog_dir_refuses_a_dir_not_owned_by_mysql(self):
+        d = self.binlog_setup()
+        p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_OWNER': 'root', 'STUB_GROUP': 'adm'})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('not owned by mysql', p.stderr)
+        self.assertNotIn('chgrp', calls)
+        self.assertEqual(self.mode(d), '0o2750')
+
+    def test_fix_binlog_dir_finishes_files_after_an_interrupted_run(self):
+        d = self.binlog_setup(dmode=0o750)   # dir already fixed
+        p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_GROUP': 'mysql', 'STUB_FGROUP': 'adm'})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('chgrp mysql %s\n' % d, calls)
+        self.assertIn('chgrp mysql %s/mariadb-bin.000001' % d, calls)
+        self.assertEqual(self.mode(os.path.join(d, 'mariadb-bin.000001')), '0o640')
+        # group mysql but group-writable (0660) is fixed too
+        d2 = os.path.join(d, 'mariadb-bin.000002')
+        open(d2, 'w').close()
+        os.chmod(d2, 0o660)
+        p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_GROUP': 'mysql', 'STUB_FGROUP': 'mysql'})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.mode(d2), '0o640')
+
+    def test_fix_binlog_dir_refuses_glob_and_dot_basenames(self):
+        for base in ('mariadb-*', 'a?b', 'x[1]', '..'):
+            self.setUp()
+            d = self.binlog_setup(base=base)
+            p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_GROUP': 'adm'})
+            self.assertNotEqual(p.returncode, 0, base)
+            self.assertNotIn('chgrp', calls)
+            self.assertEqual(self.mode(d), '0o2750')
 
     # ---- tunnel-sshd ----
 
-    def sshd_setup(self, t_ok=True, leak=False, base='Port 22\nAllowTcpForwarding yes\n'):
+    MARK_B = '# BEGIN dsiprepl (managed by replication.sh tunnel-sshd; keep this block last)\n'
+    MARK_E = '# END dsiprepl\n'
+    BASE = 'Port 22\nAllowTcpForwarding yes\n'
+
+    def sshd_setup(self, t_ok=True, leak=False, base=BASE, camel=False, t_live_fail=False,
+                   root_cur_fail=False, override=False, cp_restore_fail=False):
         self.cfg = os.path.join(self.tmp.name, 'sshd_config')
         with open(self.cfg, 'w') as fh:
             fh.write(base)
         with open(os.path.join(self.tmp.name, 'sshd'), 'w') as fh:
             fh.write('''#!/bin/bash
 echo "sshd $*" >> "$STUB_LOG"
-f=""; mode=""
+f=""; mode=""; c=""
 while [[ $# -gt 0 ]]; do case "$1" in -f) f=$2; shift ;; -t) mode=t ;; -T) mode=T ;; -C) c=$2; shift ;; esac; shift; done
 has=0; grep -q "BEGIN dsiprepl" "$f" && has=1
-if [[ $mode == t ]]; then [[ $has == 1 && -n "$STUB_T_FAIL" ]] && { echo bad >&2; exit 255; }; exit 0; fi
+if [[ $mode == t ]]; then
+  [[ $has == 1 && -n "$STUB_T_FAIL" ]] && { echo bad >&2; exit 255; }
+  [[ $has == 1 && -n "$STUB_T_LIVE_FAIL" && $f == "$DSIP_SSHD_CONFIG" ]] && { echo bad >&2; exit 255; }
+  exit 0
+fi
+[[ $c == *laddr=127.0.0.1,lport=22* ]] || { echo "missing laddr/lport" >&2; exit 254; }
+out() {
+  if [[ -n "$STUB_CAMEL" ]]; then
+    sed -E 's/^allowtcpforwarding/AllowTcpForwarding/;s/^allowstreamlocalforwarding/AllowStreamLocalForwarding/;s/^permitopen/PermitOpen/;s/^permitlisten/PermitListen/;s/^allowagentforwarding/AllowAgentForwarding/;s/^x11forwarding/X11Forwarding/;s/^permittty/PermitTTY/;s/^permituserrc/PermitUserRC/;s/^forcecommand/ForceCommand/'
+  else cat; fi
+}
+if [[ $c == user=root* && -n "$STUB_ROOT_CUR_FAIL" && $f == "$DSIP_SSHD_CONFIG" ]]; then echo bad >&2; exit 255; fi
 if [[ $c == user=dsiprepl* && $has == 1 ]]; then
-  echo "allowtcpforwarding local"; echo "allowstreamlocalforwarding no"; echo "permitlisten none"; echo "forcecommand /bin/false"
+  po="127.0.0.1:3306"; [[ -n "$STUB_OVERRIDE" ]] && po="any"
+  printf '%s\\n' "allowtcpforwarding local" "allowstreamlocalforwarding no" "permitopen $po" "permitlisten none" \\
+    "allowagentforwarding no" "x11forwarding no" "permittty no" "permituserrc no" "forcecommand /bin/false" | out
 else
-  echo "allowtcpforwarding yes"; echo "allowstreamlocalforwarding yes"
+  printf '%s\\n' "allowtcpforwarding yes" "allowstreamlocalforwarding yes" "permitopen any" | out
   [[ $has == 1 && -n "$STUB_LEAK" ]] && echo "forcecommand /bin/false"
 fi
 exit 0
 ''')
         with open(os.path.join(self.tmp.name, 'systemctl'), 'w') as fh:
             fh.write('#!/bin/bash\necho "systemctl $*" >> "$STUB_LOG"\n')
-        for n in ('sshd', 'systemctl'):
+        with open(os.path.join(self.tmp.name, 'cp'), 'w') as fh:
+            fh.write('#!/bin/bash\n[[ -n "$STUB_CP_FAIL" && "$*" == *.restore.* ]] && exit 1\nexec /usr/bin/cp "$@"\n')
+        for n in ('sshd', 'systemctl', 'cp'):
             os.chmod(os.path.join(self.tmp.name, n), 0o755)
         env = {'DSIP_SSHD_CONFIG': self.cfg}
-        if not t_ok:
-            env['STUB_T_FAIL'] = '1'
-        if leak:
-            env['STUB_LEAK'] = '1'
+        for flag, var in ((not t_ok, 'STUB_T_FAIL'), (leak, 'STUB_LEAK'), (camel, 'STUB_CAMEL'),
+                          (t_live_fail, 'STUB_T_LIVE_FAIL'), (root_cur_fail, 'STUB_ROOT_CUR_FAIL'),
+                          (override, 'STUB_OVERRIDE'), (cp_restore_fail, 'STUB_CP_FAIL')):
+            if flag:
+                env[var] = '1'
         return env
 
     def cfg_text(self):
         with open(self.cfg) as fh:
             return fh.read()
 
-    def test_sshd_failing_t_restores_and_dies(self):
-        env = self.sshd_setup(t_ok=False)
+    def side_files(self):
+        return sorted(f for f in os.listdir(self.tmp.name) if f.startswith('sshd_config.'))
+
+    def assert_refused_untouched(self, env, text, msg=None):
         p, calls = self.run_fn('cmd_tunnel_sshd', env)
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn('sshd -t', p.stderr)
-        self.assertEqual(self.cfg_text(), 'Port 22\nAllowTcpForwarding yes\n')
+        if msg:
+            self.assertIn(msg, p.stderr)
+        self.assertEqual(self.cfg_text(), text)
+        self.assertEqual(self.side_files(), [])
+        self.assertNotIn('systemctl', calls)
+        return p, calls
+
+    def test_sshd_failing_t_on_the_candidate_never_replaces_the_live_file(self):
+        env = self.sshd_setup(t_ok=False)
+        p, calls = self.assert_refused_untouched(env, self.BASE, 'sshd -t')
+        # the live file was never the target of a -t that saw the block
+        self.assertNotIn('-t -f %s\n' % self.cfg, [l.split('sshd ', 1)[1] + '\n' for l in calls.splitlines() if 'BEGIN' in l])
+
+    def test_sshd_leaked_match_refused_live_unchanged(self):
+        env = self.sshd_setup(leak=True)
+        self.assert_refused_untouched(env, self.BASE, 'leak')
+
+    def test_sshd_reversed_markers_refused(self):
+        t = 'Port 22\n' + self.MARK_E + 'Match User dsiprepl\n' + self.MARK_B
+        self.assert_refused_untouched(self.sshd_setup(base=t), t)
+
+    def test_sshd_nested_markers_refused(self):
+        t = 'Port 22\n' + self.MARK_B + self.MARK_B + 'Match User dsiprepl\n' + self.MARK_E + self.MARK_E
+        self.assert_refused_untouched(self.sshd_setup(base=t), t)
+
+    def test_sshd_directive_after_end_refused_but_comments_ok(self):
+        t = 'Port 22\n' + self.MARK_B + 'Match User dsiprepl\n' + self.MARK_E + 'PermitRootLogin no\n'
+        self.assert_refused_untouched(self.sshd_setup(base=t), t, 'after the dsiprepl block')
+        self.setUp()
+        t = 'Port 22\n' + self.MARK_B + 'Match User dsiprepl\n' + self.MARK_E + '\n# note\n'
+        p, _ = self.run_fn('cmd_tunnel_sshd', self.sshd_setup(base=t))
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_sshd_root_effective_change_refused(self):
+        # an earlier Match can't be modelled by the stub; the leak flag changes root's output
+        env = self.sshd_setup(leak=True)
+        self.assert_refused_untouched(env, self.BASE)
+
+    def test_sshd_t_failure_for_root_on_current_config_refused(self):
+        env = self.sshd_setup(root_cur_fail=True)
+        self.assert_refused_untouched(env, self.BASE, 'sshd -T fails for root')
+
+    def test_sshd_earlier_match_overriding_a_directive_refused(self):
+        env = self.sshd_setup(override=True)
+        self.assert_refused_untouched(env, self.BASE, 'permitopen 127.0.0.1:3306')
+
+    def test_sshd_camelcase_output_accepted(self):
+        env = self.sshd_setup(camel=True)
+        p, calls = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('systemctl reload ssh', calls)
+        self.assertIn('laddr=127.0.0.1,lport=22', calls)
+
+    def test_sshd_permissions_of_the_live_file_preserved(self):
+        env = self.sshd_setup()
+        os.chmod(self.cfg, 0o600)
+        p, _ = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.mode(self.cfg), '0o600')
+        self.assertEqual(self.side_files().__len__(), 1)   # only the backup is left
+
+    def test_sshd_live_failure_after_replace_is_restored(self):
+        env = self.sshd_setup(t_live_fail=True)
+        p, calls = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('restored', p.stderr)
+        self.assertNotIn('FAILED', p.stderr)
+        self.assertEqual(self.cfg_text(), self.BASE)
         self.assertNotIn('systemctl', calls)
 
-    def test_sshd_leaked_match_restores_and_dies(self):
-        env = self.sshd_setup(leak=True)
+    def test_sshd_failed_restore_is_loud(self):
+        env = self.sshd_setup(t_live_fail=True, cp_restore_fail=True)
         p, calls = self.run_fn('cmd_tunnel_sshd', env)
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn('leaked', p.stderr)
-        self.assertEqual(self.cfg_text(), 'Port 22\nAllowTcpForwarding yes\n')
+        self.assertIn('RESTORE FAILED', p.stderr)
+        self.assertIn('MAY BE BROKEN', p.stderr)
+        self.assertIn('sshd_config.dsiprepl-bak.', p.stderr)
+        self.assertNotIn('restored', p.stderr)
         self.assertNotIn('systemctl', calls)
 
     def test_sshd_good_run_appends_block_reloads_and_is_idempotent(self):
         env = self.sshd_setup()
+        os.chmod(self.cfg, 0o644)
         p, calls = self.run_fn('cmd_tunnel_sshd', env)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('systemctl reload ssh', calls)
@@ -926,16 +1067,20 @@ exit 0
                      'X11Forwarding no', 'PermitTTY no', 'PermitUserRC no', 'ForceCommand /bin/false'):
             self.assertIn('    ' + line if not line.startswith('Match') else line, t)
         self.assertTrue(t.rstrip().endswith('# END dsiprepl'))
-        self.assertEqual(oct(os.stat(self.cfg).st_mode & 0o777), '0o644')
+        self.assertEqual(self.mode(self.cfg), '0o644')
         baks = [f for f in os.listdir(self.tmp.name) if f.startswith('sshd_config.dsiprepl-bak.')]
         self.assertEqual(len(baks), 1)
-        p, _ = self.run_fn('cmd_tunnel_sshd', env)
+        with open(self.log, 'w'):
+            pass
+        p, calls = self.run_fn('cmd_tunnel_sshd', env)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.cfg_text(), t)
         self.assertEqual(t.count('BEGIN dsiprepl'), 1)
+        self.assertIn('systemctl reload ssh', calls)   # reloads even when nothing changed
+        self.assertEqual(len(self.side_files()), 1)    # no new backup, no temp file
 
     def test_sshd_replaces_an_older_block_between_the_markers(self):
-        env = self.sshd_setup(base='Port 22\n# BEGIN dsiprepl (managed by replication.sh tunnel-sshd; keep this block last)\nMatch User dsiprepl\n    PermitTTY yes\n# END dsiprepl\n')
+        env = self.sshd_setup(base='Port 22\n' + self.MARK_B + 'Match User dsiprepl\n    PermitTTY yes\n' + self.MARK_E)
         p, _ = self.run_fn('cmd_tunnel_sshd', env)
         self.assertEqual(p.returncode, 0, p.stderr)
         t = self.cfg_text()
