@@ -99,8 +99,14 @@ def unload():
 class AttestRefreshSql(unittest.TestCase):
 
     def setUp(self):
-        self.mod = load('attest_cache', FakeConn())
+        self.conn = FakeConn()
+        self.mod = load('attest_cache', self.conn)
         self.addCleanup(unload)
+
+    def test_refresh_reads_committed_first(self):
+        self.mod.refresh(reload=False)
+        self.assertEqual(self.conn.log[0], 'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED')
+        self.assertIn('INSERT INTO dsip_tn_attest_cache', self.conn.log[1])
 
     def test_conditional_updated_at_first_and_null_safe(self):
         sql = ' '.join(self.mod.REFRESH_SQL.split())
