@@ -85,8 +85,8 @@ class DivPassport(unittest.TestCase):
         first = body.index('remove_hf("Identity");')
         self.assertIn('$var(div_ok) != 1', body[first - 80:first])
         self.assertLess(body.index('route(STIRSHAKEN_DIV_PREP);'), first)
-        # the delivery mark never reaches a carrier
-        self.assertIn('remove_hf("X-Div-Prov");', body)
+        # the mark is removed once per branch, by STIRSHAKEN_DIV_MARK, not here
+        self.assertNotIn('remove_hf("X-Div-Prov")', body)
         second = body.rindex('remove_hf("Identity");')
         self.assertGreater(second, body.index('route(STIRSHAKEN_DIV_SIGN);'))
         self.assertLess(second, body.index('stirshaken_add_identity_with_key'))
@@ -150,17 +150,58 @@ class DivPassport(unittest.TestCase):
         body = extract_route(self.sbc, 'STIRSHAKEN_DIV_MARK')
         self.assertIn('isbflagset(FLB_SRC_CARRIER)', body)
         self.assertIn('$avp(div_vfy) != 1', body)
-        # only a verified Identity, never for an empty secret or a non-IP PBX
+        # only the first INVITE, only to a PBX (never carrier to carrier)
+        self.assertIn('!is_method("INVITE") || has_totag()', body)
+        self.assertIn('$dlg_var(dst_gwtype) != FLT_PBX', body)
+        # no secret / multi-value Identity: no mark
         self.assertIn('stir_shaken_div_secret', body)
+        self.assertIn('$hdr(Identity) =~ ","', body)
+        # next-hop IP, IPv4 only
+        self.assertIn('$var(m_ip) = $rd;', body)
+        self.assertIn('$var(m_ip) = $dd;', body)
         self.assertIn(r'^[0-9]{1,3}(\.[0-9]{1,3}){3}$', body)
+        self.assertNotIn('+ $rd +', body)
         # whole JWT hashed, secret on both ends of the keyed hash
         self.assertIn('{s.sha256}', body)
         self.assertIn('$var(m_tok)', body)
         self.assertRegex(body, r'secret\) \+ "\|" \+ \$var\(m_msg\) \+ "\|" \+ \$ccp\(stir_shaken\.stir_shaken_div_secret\)')
+        self.assertEqual(body.count('remove_hf("X-Div-Prov")'), 1)
+        # removal comes first, before every early return, then the append
+        self.assertLess(body.index('remove_hf("X-Div-Prov")'), body.index('return;'))
         self.assertLess(body.index('remove_hf("X-Div-Prov")'), body.index('append_hf("X-Div-Prov:'))
-        # called from the branch route on both roles
         for kam in (self.lcr_kam, self.sbc_kam):
             self.assertIn('route(STIRSHAKEN_DIV_MARK);', extract_route(kam, 'MANAGE_BRANCH'))
+
+    def test_x_div_prov_removed_exactly_once_per_path(self):
+        # branch path: only in MARK; the OUTBOUND route (same branch) must not
+        # delete it again (duplicate delete lumps)
+        branch = extract_route(self.lcr_kam, 'MANAGE_BRANCH')
+        self.assertNotIn('remove_hf("X-Div-Prov")', branch)
+        self.assertEqual(self.stir.count('remove_hf("X-Div-Prov")'), 1)
+        # methods that never reach MANAGE_BRANCH are stripped in request_route
+        self.assertEqual(self.kam.count('remove_hf("X-Div-Prov")'), 1)
+        i = self.kam.index('remove_hf("X-Div-Prov")')
+        self.assertIn('!is_method("INVITE|BYE|SUBSCRIBE|UPDATE")', self.kam[i - 80:i])
+        self.assertIn('t_on_branch("MANAGE_BRANCH")', self.kam[i:i + 700])
+
+    def test_mark_call_is_inside_the_stirshaken_define(self):
+        i = self.kam.index('route(STIRSHAKEN_DIV_MARK);')
+        before = self.kam[:i].split('\n')
+        stack = []
+        for line in before:
+            m = re.match(r'#!(ifdef|ifndef|endif)\b\s*(\S*)', line)
+            if m:
+                stack.pop() if m.group(1) == 'endif' else stack.append(m.group(2))
+        self.assertIn('WITH_STIRSHAKEN', stack)
+        self.assertIn('WITH_STIRSHAKEN_DIV', stack)
+        # likewise the request_route strip
+        j = self.kam.index('remove_hf("X-Div-Prov")')
+        stack = []
+        for line in self.kam[:j].split('\n'):
+            m = re.match(r'#!(ifdef|ifndef|endif)\b\s*(\S*)', line)
+            if m:
+                stack.pop() if m.group(1) == 'endif' else stack.append(m.group(2))
+        self.assertIn('WITH_STIRSHAKEN', stack)
 
     def test_verified_flag_set_only_after_check_identity(self):
         i = self.stir.index('stirshaken_check_identity() == 1')
