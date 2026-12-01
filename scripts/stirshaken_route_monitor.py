@@ -74,6 +74,7 @@ is keyed by LRN rather than by route. The Enhanced CDR grid derives the
 import fcntl
 import math
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -88,7 +89,11 @@ INGEST_STATE_FILES = (
         "/var/lib/dsiprouter/stirshaken_ingest_state.json",
         "/opt/dsiprouter/scripts/.stirshaken_ingest_state.json",
     ])
-LOCK_FILE = "/tmp/.stirshaken_route_monitor.{mode}.lock"
+# The lock lives in the ingest job's root-only directory (a fixed name in
+# /tmp, opened by root, is a symlink target for anyone who can write there).
+LOCK_DIR = "/var/lib/dsiprouter-ingest"
+LOCK_NAME = ".stirshaken_route_monitor.{mode}.lock"
+STATE_OWNER_UID = 0  # tests patch this
 
 PROMPT_WINDOW_S = 60
 
@@ -376,11 +381,22 @@ def _chunks(seq, size):
         yield seq[i:i + size]
 
 
+def _safe_root_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != STATE_OWNER_UID or st.st_mode & 0o022:
+        raise RuntimeError(f"{path} is not a root-owned directory closed to others; refusing to lock there")
+    return path
+
+
 def _lock(mode):
-    fd = open(LOCK_FILE.format(mode=mode), "w")
+    d = _safe_root_dir(LOCK_DIR)
+    fd = os.open(os.path.join(d, LOCK_NAME.format(mode=mode)),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        os.close(fd)
         return None
     return fd
 
@@ -643,14 +659,23 @@ def _evaluate_dest(where, flag_missing):
 
 
 def _ingest_saved_at():
-    """mtime of the newest ingest state file found, or None."""
-    times = []
+    """Save time of the ingest state, from the FIRST location that has a file
+    (newest location first), or None. Older locations are never consulted
+    once a newer one exists, and the file must be a regular file owned by
+    root and not writable by others: /var/lib/dsiprouter is writable by the
+    dsiprouter user on some hosts, who must not be able to fake freshness."""
     for path in INGEST_STATE_FILES:
         try:
-            times.append(os.stat(path).st_mtime)
-        except OSError:
+            st = os.lstat(path)
+        except FileNotFoundError:
             continue
-    return max(times) if times else None
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != STATE_OWNER_UID or st.st_mode & 0o022:
+            _log(f"ingest state {path} is not a root-owned regular file; ignoring it")
+            return None
+        return st.st_mtime
+    return None
 
 
 def evaluate():

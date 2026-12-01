@@ -180,7 +180,9 @@ cmd_fix_binlog_dir() {
     [[ -L $bindir ]] && die "$bindir is a symlink"
     [[ -d $bindir ]] || die "$bindir is not a directory"
     [[ $(stat -c %U "$bindir") == mysql ]] || die "$bindir is not owned by mysql: not touching it"
-    if [[ $(stat -c %G "$bindir") == adm || $(stat -c %a "$bindir") != 750 ]]; then
+    # fix group adm, special bits, group write or any access for others; a
+    # stricter mode (e.g. 0700) is left as it is
+    if [[ $(stat -c %G "$bindir") == adm ]] || (( 8#$(stat -c %a "$bindir") & 8#7027 )); then
         chgrp mysql "$bindir" && chmod 00750 "$bindir" || die "cannot fix $bindir"
     fi
     for f in "$bindir/$base".*; do
@@ -303,8 +305,14 @@ sshd_eff() {
 # only when the live file is the backup again and sshd accepts it.
 sshd_restore() {
     local bak=$1 r="$SSHD_CONFIG.restore.$$"
-    cp -p "$bak" "$r" || return 1
-    mv -f "$r" "$SSHD_CONFIG" || { rm -f "$r"; return 1; }
+    # a copy keeps the backup; if the disk is full, moving the backup itself
+    # needs no new blocks
+    if ! { cp -p "$bak" "$r" && mv -f "$r" "$SSHD_CONFIG"; }; then
+        rm -f "$r"
+        mv -f "$bak" "$SSHD_CONFIG" || return 1
+        sshd -t -f "$SSHD_CONFIG" || return 1
+        return 0
+    fi
     cmp -s "$bak" "$SSHD_CONFIG" || return 1
     sshd -t -f "$SSHD_CONFIG" || return 1
 }
@@ -363,7 +371,7 @@ $after"
         echo "sshd block already in place"
     else
         bak=$(mktemp "$SSHD_CONFIG.dsiprepl-bak.XXXXXX") || die "cannot create a backup file; $SSHD_CONFIG unchanged"
-        cp -p "$SSHD_CONFIG" "$bak" || die "cannot back up $SSHD_CONFIG; unchanged"
+        cp -p "$SSHD_CONFIG" "$bak" || { rm -f "$bak"; die "cannot back up $SSHD_CONFIG; unchanged"; }
         mv -f "$SSHD_TMP" "$SSHD_CONFIG" || die "cannot replace $SSHD_CONFIG; unchanged (backup $bak)"
         SSHD_TMP=''
         if ! sshd -t -f "$SSHD_CONFIG"; then

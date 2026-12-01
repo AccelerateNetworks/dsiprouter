@@ -917,7 +917,8 @@ exec /usr/bin/stat "$@"
     BASE = 'Port 22\nAllowTcpForwarding yes\n'
 
     def sshd_setup(self, t_ok=True, leak=False, base=BASE, camel=False, t_live_fail=False,
-                   root_cur_fail=False, override=False, cp_restore_fail=False):
+                   root_cur_fail=False, override=False, cp_restore_fail=False,
+                   mv_restore_fail=False):
         self.cfg = os.path.join(self.tmp.name, 'sshd_config')
         with open(self.cfg, 'w') as fh:
             fh.write(base)
@@ -953,12 +954,16 @@ exit 0
             fh.write('#!/bin/bash\necho "systemctl $*" >> "$STUB_LOG"\n')
         with open(os.path.join(self.tmp.name, 'cp'), 'w') as fh:
             fh.write('#!/bin/bash\n[[ -n "$STUB_CP_FAIL" && "$*" == *.restore.* ]] && exit 1\nexec /usr/bin/cp "$@"\n')
-        for n in ('sshd', 'systemctl', 'cp'):
+        with open(os.path.join(self.tmp.name, 'mv'), 'w') as fh:
+            # fails only when the backup itself is moved back (the fallback)
+            fh.write('#!/bin/bash\n[[ -n "$STUB_MV_FAIL" && "$*" == *dsiprepl-bak.* ]] && exit 1\nexec /usr/bin/mv "$@"\n')
+        for n in ('sshd', 'systemctl', 'cp', 'mv'):
             os.chmod(os.path.join(self.tmp.name, n), 0o755)
         env = {'DSIP_SSHD_CONFIG': self.cfg}
         for flag, var in ((not t_ok, 'STUB_T_FAIL'), (leak, 'STUB_LEAK'), (camel, 'STUB_CAMEL'),
                           (t_live_fail, 'STUB_T_LIVE_FAIL'), (root_cur_fail, 'STUB_ROOT_CUR_FAIL'),
-                          (override, 'STUB_OVERRIDE'), (cp_restore_fail, 'STUB_CP_FAIL')):
+                          (override, 'STUB_OVERRIDE'), (cp_restore_fail, 'STUB_CP_FAIL'),
+                          (mv_restore_fail, 'STUB_MV_FAIL')):
             if flag:
                 env[var] = '1'
         return env
@@ -1043,8 +1048,18 @@ exit 0
         self.assertEqual(self.cfg_text(), self.BASE)
         self.assertNotIn('systemctl', calls)
 
-    def test_sshd_failed_restore_is_loud(self):
+    def test_sshd_restore_falls_back_to_moving_the_backup(self):
+        # the copy fails (e.g. /etc full): moving the backup back needs no space
         env = self.sshd_setup(t_live_fail=True, cp_restore_fail=True)
+        p, calls = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('restored', p.stderr)
+        self.assertNotIn('RESTORE FAILED', p.stderr)
+        self.assertEqual(self.cfg_text(), self.BASE)
+        self.assertNotIn('systemctl', calls)
+
+    def test_sshd_failed_restore_is_loud(self):
+        env = self.sshd_setup(t_live_fail=True, cp_restore_fail=True, mv_restore_fail=True)
         p, calls = self.run_fn('cmd_tunnel_sshd', env)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('RESTORE FAILED', p.stderr)
