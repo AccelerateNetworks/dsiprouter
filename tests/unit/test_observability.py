@@ -40,17 +40,31 @@ class KamailioHep(unittest.TestCase):
             self.assertTrue('modparam("siptrace", "hep_mode_on", 1)' in t, 'modparam("siptrace", "hep_mode_on", 1)')
             self.assertTrue('modparam("siptrace", "trace_to_database", 0)' in t, 'modparam("siptrace", "trace_to_database", 0)')
 
-    def test_all_sip_traced_on_both_roles_by_default(self):
-        for role in ('LCR', 'SBC'):
-            t = preprocess_roles(CFG, role)
-            self.assertTrue('modparam("siptrace", "trace_on", 1)' in t, 'modparam("siptrace", "trace_on", 1)')
-            self.assertTrue('modparam("siptrace", "trace_mode", 1)' in t, 'modparam("siptrace", "trace_mode", 1)')
-            code = re.sub(r'#!ifdef WITH_HOMER_EXPLICIT_CID.*?#!endif\n#!endif\n', '', t, flags=re.S)
+    def test_trace_default_lcr_on_sbc_off_until_forwarder_exists(self):
+        lcr = preprocess_roles(CFG, 'LCR')
+        sbc = preprocess_roles(CFG, 'SBC')
+        # preprocess_roles resolves roles only; WITH_HOMER_TRACE_ON stays an #!ifdef
+        self.assertTrue('"trace_to_database", 0)\nmodparam("siptrace", "trace_on", 1)\n' in lcr)
+        self.assertTrue('#!ifdef WITH_HOMER_TRACE_ON\nmodparam("siptrace", "trace_on", 1)\n#!else' in sbc)
+        self.assertTrue('modparam("siptrace", "trace_on", 0)' in sbc)
+        self.assertTrue('modparam("siptrace", "trace_mode", 1)' in lcr)
+        for t_ in (lcr, sbc):
+            code = re.sub(r'#!ifdef WITH_HOMER_EXPLICIT_CID.*?#!endif\n#!endif\n', '', t_, flags=re.S)
             self.assertIsNone(re.search(r'(?m)^[^#\n]*sip_trace\(', code))   # explicit mode is opt-in
+
+    def test_trace_on_define_documented_and_off(self):
+        rx(r'(?m)^##!define WITH_HOMER_TRACE_ON')
+        self.assertNotIn('WITH_HOMER_TRACE_OFF', CFG)
+
+    def test_explicit_sip_trace_runs_after_reqinit(self):
+        self.assertLess(CFG.index('route(REQINIT);'), CFG.index('sip_trace("sip:HOMER_HOST'))
+
+    def test_hep_transport_overridable_from_local_cfg(self):
+        rx(r'#!ifndef HEP_TRANSPORT\n#!substdef "!HEP_TRANSPORT!udp!g"\n#!endif')
 
     def test_explicit_correlation_id_mode_does_not_double_trace(self):
         """sip_trace() on top of trace_mode 1 would send every message twice."""
-        rx(r'#!ifdef WITH_HOMER_EXPLICIT_CID\n#!ifdef WITH_HOMER\n(?:\t#[^\n]*\n)?\tsip_trace\([^\n]*"\$ci", "t"\);')
+        rx(r'#!ifdef WITH_HOMER_EXPLICIT_CID\n#!ifdef WITH_HOMER\n(?:\t#[^\n]*\n)*\tsip_trace\([^\n]*"\$ci", "t"\);')
         rx(r'#!ifdef WITH_HOMER_EXPLICIT_CID\n(?:#[^\n]*\n)*modparam\("siptrace", "trace_mode", 0\)')
         rx(r'(?m)^##!define WITH_HOMER_EXPLICIT_CID')
 
@@ -66,14 +80,25 @@ class KamailioPrometheus(unittest.TestCase):
         rx(r'#!ifdef WITH_PROMETHEUS\nloadmodule "xhttp_prom.so"\n#!endif')
         self.assertLess(CFG.index('loadmodule "xhttp.so"'), CFG.index('loadmodule "xhttp_prom.so"'))
 
-    def test_metrics_endpoint_is_loopback_only(self):
+    def test_metrics_endpoint_is_loopback_only_and_self_contained(self):
         i = CFG.index('event_route[xhttp:request]')
         block = CFG[i:CFG.index('\n}\n', i)]
-        m = re.search(r'else if \(prom_check_uri\(\)\) \{(.*?)\n\t\}\n', block, re.S)
-        self.assertTrue(m, 'no /metrics branch')
-        self.assertIn('src_ip==127.0.0.1 && dst_ip==127.0.0.1', m.group(1))
-        self.assertIn('prom_dispatch()', m.group(1))
-        self.assertIn('xhttp_reply("403"', m.group(1))
+        m = re.search(r'#!ifdef WITH_PROMETHEUS\n(.*?)#!endif\n', block, re.S)
+        self.assertTrue(m, 'no /metrics block')
+        body = m.group(1)
+        self.assertIn('if (prom_check_uri()) {', body)
+        self.assertIn('src_ip==127.0.0.1 && dst_ip==127.0.0.1', body)
+        self.assertIn('prom_dispatch()', body)
+        self.assertIn('xhttp_reply("403"', body)
+        self.assertIn('exit;', body)
+        # the existing chain after it is untouched: still begins with the jsonrpc test
+        self.assertTrue(block[m.end():].lstrip().startswith('if ($hu =~ "^/api/kamailio"'))
+
+    def test_tcp_accept_no_cl_also_when_only_prometheus(self):
+        rx(r'#!ifdef WITH_PROMETHEUS\n#!ifndef WITH_TLS\n[^\n]*\ntcp_accept_no_cl = true\n#!endif\n#!endif')
+
+    def test_initial_invite_counted_after_reqinit(self):
+        self.assertLess(CFG.index('route(REQINIT);'), CFG.index('prom_counter_inc("invite_initial_total"'))
 
     def test_counters_declared_before_use(self):
         declared = set(re.findall(r'"prom_counter", "name=(\w+);', CFG))
@@ -149,7 +174,9 @@ class HealthParsing(unittest.TestCase):
         self.assertEqual(d[0]['latency_avg'], 12)
         self.assertEqual(d[0]['timeout'], 2)
         self.assertEqual([hc.dest_state(x['flags']) for x in d], ['active', 'inactive', 'inactive'])
-        self.assertEqual(hc.dest_state('AP'), 'probing')
+        # ds_probing_mode 3 keeps P on healthy keepalive gateways: AP/AX are active
+        self.assertEqual([hc.dest_state(f) for f in ('AP', 'AX', 'A', 'TP', 'T', 'ID', 'DX', 'P')],
+                         ['active', 'active', 'active', 'probing', 'probing', 'inactive', 'disabled', 'probing'])
         self.assertEqual(hc.uri_host('sip:user@gw.example.net:5060;transport=tls'), 'gw.example.net')
 
     def test_dispatcher_check_fails_on_set_without_active(self):
@@ -258,6 +285,30 @@ def udp_server(handler):
     return s.getsockname()[1], t
 
 
+class DuplicateSeries(unittest.TestCase):
+
+    def test_two_ports_on_one_host_stay_distinct(self):
+        ds = KAMCMD_DS.replace('sip:gw2.example.net:5060', 'sip:gw1.example.net:5061;transport=tls')
+
+        class A:
+            kamcmd = 'kamcmd'
+            ds_ignore_sets = ''
+        m = hc.Metrics()
+        with unittest.mock.patch.object(hc, 'run', return_value=(0, ds, '')):
+            hc.check_dispatcher(A, m)
+        lines = [l for l in m.render().splitlines() if l.startswith('callpipe_dispatcher_latency')]
+        self.assertEqual(len(lines), len(set(l.rsplit(' ', 1)[0] for l in lines)))
+        lines = [l for l in m.render().splitlines() if l.startswith('callpipe_dispatcher_ping_timeouts')]
+        self.assertEqual(len(lines), len(set(l.rsplit(' ', 1)[0] for l in lines)))
+        self.assertEqual(len(lines), 2)
+
+    def test_render_drops_identical_series(self):
+        m = hc.Metrics()
+        m.add('x', 1, {'a': 'b'})
+        m.add('x', 2, {'a': 'b'})
+        self.assertEqual(m.render().count('x{a="b"}'), 1)
+
+
 class HealthNetwork(unittest.TestCase):
 
     def test_ng_ping(self):
@@ -310,6 +361,28 @@ class HealthNetwork(unittest.TestCase):
             self.assertEqual(hc.sip_options('tcp', '127.0.0.1', srv.getsockname()[1], 2)[0], 404)
         finally:
             srv.close()
+
+    def test_sip_options_tcp_skips_provisional_in_same_segment(self):
+        srv = socket.socket()
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(1)
+        srv.settimeout(5)
+
+        def run():
+            c, _ = srv.accept()
+            c.recv(4096)
+            c.sendall(b'SIP/2.0 100 Trying\r\nContent-Length: 0\r\n\r\nSIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n')
+            c.close()
+        threading.Thread(target=run, daemon=True).start()
+        try:
+            self.assertEqual(hc.sip_options('tcp', '127.0.0.1', srv.getsockname()[1], 2)[0], 200)
+        finally:
+            srv.close()
+
+    def test_ip_literals_get_no_sni(self):
+        self.assertTrue(hc.is_ip_literal('192.0.2.1'))
+        self.assertTrue(hc.is_ip_literal('2001:db8::1'))
+        self.assertFalse(hc.is_ip_literal('sip.example.net'))
 
     def test_tls_peer_rejection_counts_as_alive(self):
         import ssl
@@ -365,60 +438,156 @@ class SyntheticCall(unittest.TestCase):
                 self.assertEqual(hc.main(['--stdout']), 0)
             call.assert_not_called()
 
-    def _uas(self, final):
-        log = []
+    def test_hostport_parsing(self):
+        self.assertEqual(hc.split_hostport('192.0.2.5', 5060), ('192.0.2.5', 5060))
+        self.assertEqual(hc.split_hostport('192.0.2.5:5070', 5060), ('192.0.2.5', 5070))
+        self.assertEqual(hc.split_hostport('[2001:db8::1]:5070', 5060), ('2001:db8::1', 5070))
+        self.assertEqual(hc.split_hostport('[2001:db8::1]', 5060), ('2001:db8::1', 5060))
+        self.assertEqual(hc.split_hostport('2001:db8::1', 5060), ('2001:db8::1', 5060))
+
+    RR = (b'Contact: <sip:peer@192.0.2.77:5099>\r\n'
+          b'Record-Route: <sip:p1.example.net;lr>, <sip:p2.example.net;lr>\r\n'
+          b'Record-Route: <sip:p3.example.net;lr>\r\n')
+
+    def _uas(self, behaviour):
+        """Fake far end. behaviour(method, send, n) runs per received request, send(status, ...)
+        answers it; returning True stops the server. Returns (port, thread, seen) where
+        seen is a list of (method, request-uri, [Route headers])."""
+        seen = []
 
         def h(s):
             while True:
                 data, a = s.recvfrom(65535)
-                line = data.split(b'\r\n')[0].split(b' ')[0].decode()
-                log.append(line)
-                hdr = b'\r\n'.join(l for l in data.split(b'\r\n')[1:] if l.split(b':')[0].lower()
-                                   in (b'via', b'from', b'to', b'call-id', b'cseq'))
-                if line == 'INVITE':
-                    s.sendto(b'SIP/2.0 100 Trying\r\n' + hdr + b'\r\n\r\n', a)
-                    to = hdr.replace(b'\r\nTo: <', b'\r\nTo: <')
-                    resp = (b'SIP/2.0 ' + final + b'\r\n' + hdr + b';tag=uas\r\n\r\n') if False else None
-                    # add to-tag on the To header
-                    h2 = re.sub(rb'(?im)^(To:.*)$', rb'\1;tag=uas', hdr.decode().replace('\r\n', '\n').replace('\n', '\r\n').encode())
-                    s.sendto(b'SIP/2.0 ' + final + b'\r\n' + h2 + b'\r\nContent-Length: 0\r\n\r\n', a)
-                elif line == 'CANCEL':
-                    s.sendto(b'SIP/2.0 200 OK\r\n' + hdr + b'\r\n\r\n', a)
-                    h2 = re.sub(rb'(?im)^CSeq:.*$', b'CSeq: 1 INVITE', re.sub(rb'(?im)^(To:.*)$', rb'\1;tag=uas', hdr))
-                    s.sendto(b'SIP/2.0 487 Request Terminated\r\n' + h2 + b'\r\n\r\n', a)
-                elif line in ('BYE', 'ACK'):
-                    if line == 'BYE':
-                        return
+                lines = data.split(b'\r\n')
+                first = lines[0].split(b' ')
+                routes = [l for l in lines if l.lower().startswith(b'route:')]
+                seen.append((first[0].decode(), first[1].decode(), routes))
+
+                def send(status, to_tag=True, cseq_method=None, extra=b''):
+                    keep = [l for l in lines[1:] if l.split(b':')[0].lower() in (b'via', b'from', b'call-id')]
+                    to = [l for l in lines if l.lower().startswith(b'to:')][0]
+                    cs = [l for l in lines if l.lower().startswith(b'cseq:')][0]
+                    if cseq_method:
+                        cs = b'CSeq: 1 ' + cseq_method
+                    if to_tag and b'tag=' not in to:
+                        to += b';tag=uas'
+                    s.sendto(b'SIP/2.0 ' + status + b'\r\n' + b'\r\n'.join(keep) + b'\r\n' + to + b'\r\n' + cs
+                             + b'\r\n' + extra + b'Content-Length: 0\r\n\r\n', a)
+                if behaviour(first[0].decode(), send, len(seen)):
+                    return
         port, t = udp_server(h)
-        return port, t, log
+        return port, t, seen
 
     def test_ringing_is_cancelled_not_answered(self):
-        port, t, log = self._uas(b'180 Ringing')
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'100 Trying', to_tag=False)
+                send(b'180 Ringing')
+            elif meth == 'CANCEL':
+                send(b'200 OK')
+                send(b'487 Request Terminated', cseq_method=b'INVITE')
+            elif meth == 'ACK':
+                return True
+        port, t, seen = self._uas(b)
         r = hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=5)
         self.assertEqual((r['result'], r['final_code']), ('ringing', 180))
-        self.assertIn('CANCEL', log)
-        self.assertNotIn('BYE', log)
+        self.assertEqual([m for m, _, _ in seen][:2], ['INVITE', 'CANCEL'])
+        self.assertNotIn('BYE', [m for m, _, _ in seen])
 
-    def test_answered_call_is_acked_and_hung_up(self):
-        port, t, log = self._uas(b'200 OK')
+    def test_200_racing_the_cancel_is_acked_and_byed_over_the_route_set(self):
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'180 Ringing')
+            elif meth == 'CANCEL':
+                send(b'200 OK')
+                send(b'200 OK', extra=self.RR, cseq_method=b'INVITE')    # answered as we cancelled
+            elif meth == 'BYE':
+                send(b'200 OK')
+                return True
+        port, t, seen = self._uas(b)
+        r = hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=5)
+        t.join(3)
+        self.assertEqual(r['result'], 'answered')
+        self.assertEqual([m for m, _, _ in seen][-2:], ['ACK', 'BYE'])
+        bye = seen[-1]
+        self.assertEqual(bye[1], 'sip:peer@192.0.2.77:5099')            # peer's Contact, not the original R-URI
+        self.assertEqual([x.decode().split(': ')[1] for x in bye[2]],
+                         ['<sip:p3.example.net;lr>', '<sip:p2.example.net;lr>', '<sip:p1.example.net;lr>'])
+
+    def test_plain_answer_is_acked_and_hung_up(self):
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'200 OK', extra=self.RR)
+            elif meth == 'BYE':
+                send(b'200 OK')
+                return True
+        port, t, seen = self._uas(b)
         r = hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=5)
         t.join(3)
         self.assertEqual((r['result'], r['final_code']), ('answered', 200))
-        self.assertEqual(log[-2:], ['ACK', 'BYE'])
+        self.assertEqual([m for m, _, _ in seen][-2:], ['ACK', 'BYE'])
+
+    def test_bye_is_retransmitted_until_answered(self):
+        count = {'bye': 0}
+
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'200 OK', extra=self.RR)
+            elif meth == 'BYE':
+                count['bye'] += 1
+                if count['bye'] == 2:
+                    send(b'200 OK')
+                    return True
+        port, t, seen = self._uas(b)
+        r = hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=5)
+        t.join(8)
+        self.assertEqual(r['result'], 'answered')
+        self.assertGreaterEqual(count['bye'], 2)
+
+    def test_ring_wait_expiry_after_100_sends_cancel(self):
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'100 Trying', to_tag=False)
+            elif meth == 'CANCEL':
+                send(b'200 OK')
+                send(b'487 Request Terminated', cseq_method=b'INVITE')
+            elif meth == 'ACK':
+                return True
+        port, t, seen = self._uas(b)
+        r = hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=0.5)
+        t.join(3)
+        self.assertIn('CANCEL', [m for m, _, _ in seen])
+        self.assertEqual(r['result'], 'timeout')
+
+    def test_invite_not_retransmitted_after_100(self):
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'100 Trying', to_tag=False)
+        port, t, seen = self._uas(b)
+        hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=3)
+        self.assertEqual([m for m, _, _ in seen].count('INVITE'), 1)
 
     def test_rejected(self):
-        port, t, log = self._uas(b'404 Not Found')
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'404 Not Found')
+            elif meth == 'ACK':
+                return True
+        port, t, seen = self._uas(b)
         r = hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=5)
         self.assertEqual((r['result'], r['final_code']), ('rejected', 404))
 
     def test_digest_rfc2617_vector(self):
-        # RFC 2617 section 3.5 (qop-less form from RFC 2069 equivalent): verify structure
         h = hc.digest_header('u', 'p', 'INVITE', 'sip:x@y', 'Digest realm="r", nonce="abc"')
         self.assertRegex(h, r'^Digest username="u", realm="r", nonce="abc", uri="sip:x@y", response="[0-9a-f]{32}"')
         import hashlib
         ha1 = hashlib.md5(b'u:r:p').hexdigest()
         ha2 = hashlib.md5(b'INVITE:sip:x@y').hexdigest()
         self.assertIn(hashlib.md5(f'{ha1}:abc:{ha2}'.encode()).hexdigest(), h)
+
+    def test_digest_without_nonce_is_a_value_error(self):
+        with self.assertRaises(ValueError):
+            hc.digest_header('u', 'p', 'INVITE', 'sip:x@y', 'Digest realm="r"')
 
 
 class MainExit(unittest.TestCase):
@@ -492,7 +661,8 @@ class Resources(unittest.TestCase):
         self.assertIn('sip_health_check.py', svc)
         self.assertNotIn('--place-test-call', svc)
         self.assertNotIn('--place-test-call', tim)
-        self.assertIn('OnUnitActiveSec=', tim)
+        self.assertIn('OnCalendar=minutely', tim)
+        self.assertNotRegex(tim, r'(?m)^OnUnitActiveSec')
         self.assertIn('WantedBy=timers.target', tim)
 
     def test_scrape_and_alert_yaml_shape(self):
@@ -518,8 +688,22 @@ class Resources(unittest.TestCase):
         self.assertRegex(t, r'(?m)^listen-http = 127\.0\.0\.1:\d+$')
         self.assertRegex(t, r'(?m)^#homer = 127\.0\.0\.1:9062$')
 
+    def test_nginx_pins_client_identity(self):
+        t = open(os.path.join(MON, 'nginx-metrics.conf')).read()
+        self.assertIn('ssl_verify_client       on;', t)
+        self.assertIn('$ssl_client_s_dn !~', t)
+
+    def test_alert_edge_cases(self):
+        t = open(os.path.join(MON, 'prometheus-alerts.yml')).read()
+        self.assertIn('state!="disabled"', t)
+        self.assertIn('or vector(0)', t)
+        self.assertIn('up{job="heplify"} == 0', t)
+        self.assertIn('kamailio_tmx_5xx_transactions', t)
+
     def test_hep_forwarder_is_mutual_tls(self):
         t = open(os.path.join(MON, 'hep-tls-forward.service')).read()
+        self.assertNotRegex(t, r'socat -u')
+        self.assertIn('keepalive', t)
         for want in ('verify=1', 'cert=${HEP_CERT}', 'key=${HEP_KEY}', 'cafile=${HEP_CA}', 'bind=127.0.0.1'):
             self.assertIn(want, t)
 

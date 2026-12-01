@@ -837,7 +837,7 @@
   {
    "id": 23,
    "type": "stat",
-   "title": "AX destinations",
+   "title": "Active (A*) destinations",
    "datasource": {
     "type": "prometheus",
     "uid": "${DS_PROMETHEUS}"
@@ -855,7 +855,7 @@
       "type": "prometheus",
       "uid": "${DS_PROMETHEUS}"
      },
-     "expr": "callpipe_dispatcher_flags{sip_host=~\"$sip_host\",flags=\"AX\"}",
+     "expr": "sum by (sip_host) (callpipe_dispatcher_flags{sip_host=~\"$sip_host\",flags=~\"A.*\"})",
      "legendFormat": "{{sip_host}}"
     }
    ],

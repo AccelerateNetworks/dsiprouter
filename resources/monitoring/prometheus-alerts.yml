@@ -32,7 +32,10 @@ groups:
         annotations:
           summary: "{{ $labels.sip_host }}: less than 10% shared memory free"
       - alert: DispatcherSetWithoutActiveDestination
-        expr: sum by (sip_host, set) (callpipe_dispatcher_destinations{state="active"}) == 0
+        expr: |
+          sum by (sip_host, set) (callpipe_dispatcher_destinations{state="active"}) == 0
+          and
+          sum by (sip_host, set) (callpipe_dispatcher_destinations{state!="disabled"}) > 0
         for: 3m
         labels: {severity: critical}
         annotations:
@@ -55,15 +58,23 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "{{ $labels.sip_host }}: replication lag over 60s"
+      # Kamailio-originated and relayed 5xx: tm transactions plus stateless replies.
+      # kamailio_invite_final_reply_total{code} is per upstream branch (see dashboard).
       - alert: InviteServerErrors
-        expr: sum by (sip_host) (rate(kamailio_invite_final_reply_total{code=~"5.."}[5m])) > 0.2
+        expr: sum by (sip_host) (rate(kamailio_tmx_5xx_transactions[5m]) + rate(kamailio_sl_5xx_replies[5m])) > 0.2
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.sip_host }}: INVITE 5xx rate above 0.2/s"
+          summary: "{{ $labels.sip_host }}: 5xx reply rate above 0.2/s"
       - alert: HepNotArriving
-        expr: sum(rate(heplify_packets_total[10m])) == 0
+        expr: (sum(rate(heplify_packets_total[10m])) or vector(0)) == 0
         for: 10m
         labels: {severity: warning}
         annotations:
           summary: "Homer receives no HEP packets"
+      - alert: HeplifyMetricsDown
+        expr: up{job="heplify"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "heplify-server metrics not scrapable"
