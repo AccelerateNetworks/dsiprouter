@@ -116,6 +116,12 @@ DID_REPUTATION_MONTHLY_BUDGET = 20000
 # HTTP timeout (seconds) of the real-time lookup Kamailio waits on while a
 # never-seen caller's call is suspended (/api/v1/reputation/<tn>).
 DID_REPUTATION_REALTIME_TIMEOUT = 3.0
+# The lookup service Kamailio calls (gui/didrep_service.py, resources/systemd/
+# dsiprouter-didrep.service): loopback port (must match did_reputation.lookup_url
+# in kamailio.cfg) and how many lookups it runs at once (more are refused, and
+# Kamailio lets those calls through unchecked).
+DID_REPUTATION_SERVICE_PORT = 5071
+DID_REPUTATION_SERVICE_MAX_INFLIGHT = 8
 
 # Homer settings
 HOMER_ID = None

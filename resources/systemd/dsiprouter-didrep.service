@@ -1,0 +1,34 @@
+# Real-time caller-ID reputation lookup service (gui/didrep_service.py).
+# Kamailio (sbc role) asks it for a never-seen caller's reputation while the
+# call is suspended. Loopback only, token-authenticated, threaded; kept out of
+# the single-threaded GUI so CallerAPI latency cannot stall it.
+#
+# Install on the sbc host:
+#   cp resources/systemd/dsiprouter-didrep.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now dsiprouter-didrep
+# Port: DID_REPUTATION_SERVICE_PORT in settings.py (default 5071); it must match
+# did_reputation.lookup_url in kamailio.cfg. If the service is down, calls from
+# unknown callers proceed unchecked (the per-minute cron warm job still runs).
+[Unit]
+Description=dSIPRouter real-time caller-ID reputation lookup
+After=network.target mariadb.service
+Wants=mariadb.service
+
+[Service]
+Type=simple
+User=dsiprouter
+Group=dsiprouter
+Environment='DSIP_PROJECT_DIR=/opt/dsiprouter'
+Environment='DSIP_SYSTEM_CONFIG_DIR=/etc/dsiprouter'
+EnvironmentFile=-/etc/defaults/dsiprouter.conf
+EnvironmentFile=-/etc/defaults/dsiprouter.d/*.conf
+ExecStart=/opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/didrep_service.py
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

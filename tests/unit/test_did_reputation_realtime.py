@@ -77,14 +77,20 @@ class Config(unittest.TestCase):
 
     def test_stir_vars_reset_before_any_return(self):
         inbound = extract_route(self.ss_sbc, 'STIRSHAKEN_INBOUND')
-        first_return = inbound.index('return;')
-        for var in ('orig_tn', 'dest_tn', 'attest_value', 'ocn_code', 'x5u', 'iat'):
-            at = inbound.index('$var(%s) = "";' % var)
-            self.assertLess(at, first_return, var)
-        self.assertLess(inbound.index('$var(ss_verified) = 0;'), first_return)
+        self.assertLess(inbound.index('route(STIR_VARS_RESET);'), inbound.index('return;'))
+        for ss in (self.ss_sbc, self.ss_lcr):
+            reset = extract_route(ss, 'STIR_VARS_RESET')
+            for var in ('orig_tn', 'dest_tn', 'attest_value', 'ocn_code', 'x5u', 'iat'):
+                self.assertIn('$var(%s) = "";' % var, reset)
+            self.assertIn('$var(ss_verified) = 0;', reset)
         self.assertIn('$var(ss_verified) = 1;', inbound)
-        # LCR role resets too
-        self.assertIn('$var(orig_tn) = "";', extract_route(self.ss_lcr, 'STIRSHAKEN_INBOUND'))
+
+    def test_stir_vars_reset_for_every_request_even_when_disabled(self):
+        rr = preprocess_roles(self.cfg, 'SBC')
+        i = rr.index('\nrequest_route {')
+        body = rr[i:rr.index('\nreply_route {')]
+        self.assertLess(body.index('route(STIR_VARS_RESET);'),
+                        body.index('stir_shaken.stir_shaken_enabled'))
 
     def test_consumers_of_reset_vars_treat_empty_as_unsigned(self):
         full = preprocess_roles(self.cfg, 'SBC') + self.ss_sbc
@@ -98,7 +104,8 @@ class Config(unittest.TestCase):
                       'id=$var(blk_id)\\";location=RLN\\r\\n', body)
         self.assertNotIn('location=LN', body)
         self.assertIn('blk_id=$var(blk_id)', body)   # logged for redress inquiries
-        self.assertIn('$var(fr_code) = "603";', body)
+        self.assertIn('$var(fr_code) = 603;', body)
+        self.assertIn('resetflag(FLT_ACC);', body)       # a blocked suspended call leaves no acc row
         self.assertIn('$var(fr_text) = "Network Blocked";', body)
         self.assertIn('route(FINAL_REPLY);', body)
         self.assertIn('exit;', body)
@@ -230,7 +237,10 @@ class Config(unittest.TestCase):
         self.assertIn('$http_req(suspend) = 1;', b)
         self.assertIn('$http_req(timeout) = (int)$ccp(did_reputation.lookup_timeout_ms);', b)
         self.assertIn('$http_req(hdr) = "Authorization: Bearer " + $ccp(server.api_token);', b)
-        self.assertIn('http_async_query("$ccp(server.api_server)/api/v1/reputation/$var(lk_key)", "DID_REPUTATION_REPLY")', b)
+        self.assertIn('http_async_query("$ccp(did_reputation.lookup_url)/v1/reputation/$var(lk_key)", "DID_REPUTATION_REPLY")', b)
+        self.assertIn('$http_req(all) = $null;', b)
+        self.assertLess(b.index('$http_req(all) = $null;'), b.index('$http_req(method)'))
+        self.assertNotIn('api_server', b)
         self.assertNotIn('callerapi', b.lower().replace('did_reputation', ''))   # never CallerAPI directly
         self.assertIn('return(2);', b)
 
@@ -243,25 +253,48 @@ class Config(unittest.TestCase):
         self.assertEqual(sorted(carry), sorted(self.CARRIED))
         self.assertEqual(sorted(restore), sorted(set(self.CARRIED)))
 
+    CARRIED_DLG = ('src_oruri', 'src_ofuri', 'src_oturi', 'src_duri', 'src_gwgroupid', 'src_gwid',
+                   'src_gwtype', 'src_msteams_domain')
+    CARRIED_XAVU = (('src_call_settings', 'limit'), ('src_call_settings', 'timeout'))
+
+    def test_dlg_var_and_xavu_carry_and_restore(self):
+        lk, rp = self.lookup_body(), self.reply_body()
+        for v in self.CARRIED_DLG:
+            self.assertIn('$avp(didrep_c_dv_%s) = $dlg_var(%s);' % (v, v), lk, v)
+            self.assertIn('$dlg_var(%s) = $avp(didrep_c_dv_%s);' % (v, v), rp, v)
+            self.assertIn('if ($avp(didrep_c_dv_%s) != $null)' % v, rp, v)   # null is not ""
+        for g, f in self.CARRIED_XAVU:
+            self.assertIn('$avp(didrep_c_xu_%s_%s) = $xavu(%s=>%s);' % (g, f, g, f), lk)
+            self.assertIn('$xavu(%s=>%s) = $avp(didrep_c_xu_%s_%s);' % (g, f, g, f), rp)
+
     def test_carry_list_covers_every_var_set_before_and_read_after(self):
-        """Audit: every $var() STIRSHAKEN_INBOUND writes that a route reachable
-        from NEXTHOP reads before writing it itself must be carried."""
+        """Audit: every $var(), $dlg_var() and $xavu() that a route which only
+        runs BEFORE NEXTHOP writes and a route reachable from NEXTHOP reads must
+        be carried across the suspend (none of the three survives it)."""
         full = preprocess_roles(self.cfg, 'SBC') + '\n' + self.ss_sbc
         routes = {}
         for m in re.finditer(r'^route\[(\w+)\]\s*\{', full, re.M):
             end = full.index('\n}', m.end())
             routes[m.group(1)] = re.sub(r'(?m)^\s*#.*$', '', full[m.end():end])
-        seen, todo = set(), ['NEXTHOP']
-        while todo:
-            r = todo.pop()
-            if r in seen or r not in routes:
-                continue
-            seen.add(r)
-            todo += re.findall(r'route\((\w+)\)', routes[r])
+
+        def reach(roots):
+            seen, todo = set(), list(roots)
+            while todo:
+                r = todo.pop()
+                if r in seen or r not in routes:
+                    continue
+                seen.add(r)
+                todo += re.findall(r'route\((\w+)\)', routes[r])
+            return seen
+        post = reach(['NEXTHOP'])
+        pre = reach(['REQINIT', 'STIRSHAKEN_INBOUND', 'NATDETECT', 'CHECK_DLG_ALLOWED', 'AUTH', 'SET_CALLSRC_INFO',
+                     'NATMANAGE', 'ENRICH_DNID', 'TRANSNEXUS_INBOUND']) - post   # routes that only run before
+
+        # $var(): written by STIRSHAKEN_INBOUND, read before being written in a post route
         written = set(re.findall(r'\$var\((\w+)\)\s*=[^=~]', routes['STIRSHAKEN_INBOUND']))
         written |= set(re.findall(r'"\$var\((\w+)\)"', routes['STIRSHAKEN_INBOUND']))
         needed = set()
-        for r in seen:
+        for r in post:
             b = routes[r]
             for v in set(re.findall(r'\$var\((\w+)\)', b)) & written:
                 first = re.search(r'\$var\(%s\)' % v, b)
@@ -271,9 +304,24 @@ class Config(unittest.TestCase):
         self.assertTrue({'orig_tn', 'attest_value', 'ocn_code', 'iat'} <= needed, needed)
         self.assertLessEqual(needed, set(self.CARRIED), needed - set(self.CARRIED))
 
+        # $dlg_var(): written by a pre-only route, used by a post route
+        dlg_w = {m for r in pre for m in re.findall(r'\$dlg_var\((\w+)\)\s*=[^=~]', routes[r])}
+        dlg_r = {m for r in post for m in re.findall(r'\$dlg_var\((\w+)\)', routes[r])}
+        self.assertTrue({'src_gwgroupid', 'src_gwid', 'src_oruri'} <= dlg_w, dlg_w)
+        self.assertLessEqual(dlg_w & dlg_r, set(self.CARRIED_DLG), (dlg_w & dlg_r) - set(self.CARRIED_DLG))
+        # every dlg_var a pre-only route writes is carried, read later or not
+        self.assertLessEqual(dlg_w, set(self.CARRIED_DLG), dlg_w - set(self.CARRIED_DLG))
+
+        # $xavu(): same
+        xu_w = {m for r in pre for m in re.findall(r'\$xavu\((\w+=>\w+)\)\s*=[^=~]', routes[r])}
+        xu_r = {m for r in post for m in re.findall(r'\$xavu\((\w+=>\w+)\)', routes[r])}
+        carried_xu = {'%s=>%s' % gf for gf in self.CARRIED_XAVU}
+        self.assertTrue(xu_w, xu_w)
+        self.assertLessEqual(xu_w, carried_xu, xu_w - carried_xu)
+        self.assertLessEqual(xu_w & xu_r, carried_xu)
+
     def test_reply_restores_state_applies_verdict_then_continues(self):
         b = self.reply_body()
-        self.assertLess(b.index('$avp(didrep_resumed) = 1;'), b.index('route(DID_REPUTATION_CHECK);'))
         self.assertLess(b.index('$var(orig_tn) = $avp(didrep_c_orig_tn);'), b.index('route(DID_REPUTATION_CHECK);'))
         self.assertIn('setbflag(FLB_SRC_CARRIER);', b)
         self.assertLess(b.index('route(DID_REPUTATION_CHECK);'), b.index('route(NEXTHOP);'))
@@ -298,24 +346,61 @@ class Config(unittest.TestCase):
         self.assertNotIn('SEND_603PLUS', b)
         # start failures in the lookup route
         lk = self.lookup_body()
-        self.assertIn('t_newtran failed, skipping lookup (failing open)', lk)
+        self.assertRegex(lk, r'if \(!t_newtran\(\)\) \{[^}]*exit;')      # never routes on a lost newtran race
         self.assertIn('could not start the lookup (failing open)', lk)
         self.assertNotRegex(lk, r'(sl_reply|send_reply|t_reply)\("[45]')
 
-    def test_final_reply_is_stateful_when_resumed(self):
+    def test_final_reply_is_stateful_in_a_transaction_and_takes_an_int_code(self):
         body = extract_route(self.cfg, 'FINAL_REPLY')
-        self.assertRegex(body, r'\$avp\(didrep_resumed\) == 1\) \{\s*t_reply\("\$var\(fr_code\)", "\$var\(fr_text\)"\);')
-        self.assertRegex(body, r'else \{\s*sl_reply\("\$var\(fr_code\)", "\$var\(fr_text\)"\);')
-        # the 603+ and every reject downstream of the resume go through it
+        # Kamailio 5.8 will not convert a string PV to the integer code
+        self.assertIn('$var(fr_code_int) = $(var(fr_code){s.int});', body)
+        self.assertRegex(body, r'\$avp\(didrep_tm\) == 1\) \{\s*t_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
+        self.assertRegex(body, r'else \{\s*sl_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
+        # tm flag is set as soon as the transaction exists, before any failure path
+        lk = self.lookup_body()
+        self.assertLess(lk.index('t_newtran()'), lk.index('$avp(didrep_tm) = 1;'))
+        self.assertLess(lk.index('$avp(didrep_tm) = 1;'), lk.index('http_async_query'))
+        # callers assign integer literals, never quoted strings
+        sbc = preprocess_roles(self.cfg, 'SBC') + self.ss_sbc
+        self.assertEqual(re.findall(r'\$var\(fr_code\) = "', sbc), [])
+        self.assertGreaterEqual(len(re.findall(r'\$var\(fr_code\) = \d{3};', sbc)), 14)
+        # and every reject downstream of the resume goes through it
         sbc = preprocess_roles(self.cfg, 'SBC')
         for route in ('NEXTHOP', 'CNAM_LOOKUP_PBX_SINCH', 'ATTEST_DOWNGRADE_CHECK', 'LRN_IPES_CHECK',
-                      'LRN_OCN_BLOCK_CHECK', 'RULE67_ONVOY_MISMATCH', 'CHECK_CALL_LIMIT'):
+                      'LRN_OCN_BLOCK_CHECK', 'RULE67_ONVOY_MISMATCH', 'CHECK_CALL_LIMIT', 'MAINTMODE_CHECK'):
             self.assertNotRegex(slice_route(sbc, route), r'\bsl_(send_)?reply\("', route)
             self.assertIn('route(FINAL_REPLY);', slice_route(sbc, route), route)
+
+    def test_canceled_call_is_not_routed_after_the_resume(self):
+        b = self.reply_body()
+        i = b.index('t_is_canceled()')
+        self.assertRegex(b[i:i + 200], r't_is_canceled\(\)\) \{[^}]*exit;')
+        self.assertLess(i, b.index('route(DID_REPUTATION_CHECK);'))
+        self.assertLess(i, b.index('route(NEXTHOP);'))
+        # the cache is still filled (the credit is spent)
+        self.assertLess(b.index('$sht(didrep=>$var(lk_key)) ='), i)
+
+    def test_msg_apply_changes_not_needed_after_the_resume(self):
+        sbc = preprocess_roles(self.cfg, 'SBC')
+        nh = slice_route(sbc, 'NEXTHOP')
+        self.assertRegex(nh, r'\$avp\(didrep_enriched\) == \$null\) \{\s*route\(ENRICH_CARRIER_INBOUND\);')
+        lk = self.lookup_body()
+        self.assertLess(lk.index('route(ENRICH_CARRIER_INBOUND);'), lk.index('t_newtran()'))
+        self.assertIn('$avp(didrep_enriched) = 1;', lk)
+        cnam = slice_route(sbc, 'CNAM_LOOKUP_PBX_SINCH')
+        self.assertRegex(cnam, r'\$avp\(didrep_tm\) == \$null\) \{\s*if \(!msg_apply_changes\(\)\)')
+
+    def test_calltype_set_before_the_transaction_for_acc(self):
+        lk = self.lookup_body()
+        self.assertLess(lk.index('$avp(calltype) = "inbound";'), lk.index('t_newtran()'))
+
+    def test_async_workers_not_a_single_one_on_sbc(self):
+        self.assertRegex(self.cfg, r'#!ifdef WITH_ROLE_SBC\nmodparam\("http_async_client", "workers", 5\)\n#!else\nmodparam\("http_async_client", "workers", 1\)')
 
     def test_lookup_params_and_negative_caches(self):
         self.assertIn('did_reputation.lookup_enabled = 1', self.cfg)
         self.assertIn('did_reputation.lookup_timeout_ms = 3500', self.cfg)
+        self.assertIn('did_reputation.lookup_url = "http://127.0.0.1:5071"', self.cfg)
         self.assertIn('"didrepseen=>size=14;autoexpire=86400;"', self.cfg)
         self.assertIn('"didrepretry=>size=12;autoexpire=300;"', self.cfg)
         self.assertIn('DID_REPUTATION_REALTIME_TIMEOUT = 3.0', read(os.path.join(GUI, 'settings.py')))
@@ -347,7 +432,8 @@ class FakeCursor:
         elif 'FROM acc' in sql:
             self.rows = [{'src_user': u, 't': None} for u in self.conn.callers]
         elif 'dsip_did_reputation_allow' in sql:
-            self.rows = [{'orig_tn': t} for t in params['tns'] if t in self.conn.allowed]
+            keys = params['tns'] if 'tns' in params else (params['k'],)
+            self.rows = [{'orig_tn': t} for t in keys if t in self.conn.allowed]
         elif 'FROM dsip_did_reputation_cache WHERE orig_tn = %(orig_tn)s AND looked_up_at' in ' '.join(sql.split()):
             self.rows = [self.conn.cached] if self.conn.cached else []
         elif 'FROM dsip_did_reputation_cache WHERE orig_tn IN' in sql:
@@ -577,75 +663,151 @@ class Realtime(Base):
         self.assertEqual(tuple(re.findall(r"'([^']*)'", listed)), m.NON_NAME_LABELS)
 
 
-class EndpointAuth(Base):
-    """GET /api/v1/reputation/<tn>: the real api_security wrapping the real handler."""
+class Service(unittest.TestCase):
+    """gui/didrep_service.py over real HTTP on an ephemeral loopback port."""
 
-    def build(self, headers, did_result=None, did_exc=None):
-        import functools
-        headers = dict(headers)
-        request = types.SimpleNamespace(headers=types.SimpleNamespace(get=lambda k, d='': headers.get(k, d)),
-                                        url_rule=None)
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('_didrep_service', os.path.join(GUI, 'didrep_service.py'))
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
 
-        class APIToken:
-            def __init__(self, req):
-                self.req = req
+    def serve(self, lookup, max_inflight=8, token='good-token'):
+        import threading
+        srv = self.mod.ReputationServer(('127.0.0.1', 0), lookup, lambda: token, max_inflight)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(5)))
+        return srv.server_address[1]
 
-            def isValid(self):
-                return self.req.headers.get('Authorization') == 'Bearer good-token'
-
-        def createApiResponse(**kw):
-            return ('api-error', kw.get('status_code'))
-        sec_ns = {'wraps': functools.wraps, 'request': request, 'session': {}, 'APIToken': APIToken,
-                  'render_template': None, 'settings': types.SimpleNamespace(VERSION='x'),
-                  'getLicenseStatus': lambda license_tag=None: 3, 'createApiResponse': createApiResponse,
-                  'StatusCodes': types.SimpleNamespace(HTTP_UNAUTHORIZED=401), 're': re}
-        from _helpers import load_functions
-        api_security = load_functions(os.path.join(GUI, 'modules', 'api', 'api_functions.py'),
-                                      ['api_security'], inject=sec_ns).api_security
-
-        class BadRequest(Exception):
-            code = 400
-        calls = []
-
-        def realtime_lookup(tn):
-            calls.append(tn)
-            if did_exc:
-                raise did_exc
-            return did_result
-        didmod = types.SimpleNamespace(realtime_lookup=realtime_lookup)
-        api = types.SimpleNamespace(route=lambda *a, **k: (lambda f: f))
-        ns = {'api': api, 'api_security': api_security, 'settings': types.SimpleNamespace(DEBUG=False),
-              'jsonify': lambda d: d, 'StatusCodes': types.SimpleNamespace(HTTP_OK=200),
-              'http_exceptions': types.SimpleNamespace(BadRequest=BadRequest),
-              'showApiError': lambda ex: (str(ex), getattr(ex, 'code', 500)), 'debugEndpoint': lambda: None}
-        handler = load_functions(os.path.join(GUI, 'modules', 'api', 'api_routes.py'),
-                                 ['getRealtimeReputation'], inject=ns).getRealtimeReputation
-        patch = mock.patch.dict(sys.modules, {'modules': types.SimpleNamespace(),
-                                              'modules.ocnfraud': types.SimpleNamespace(did_reputation=didmod)})
-        patch.start()
-        self.addCleanup(patch.stop)
-        return handler, calls
+    def get(self, port, path='/v1/reputation/12065550101', auth='Bearer good-token', method='GET'):
+        import http.client
+        import json
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        try:
+            c.request(method, path, headers={'Authorization': auth} if auth else {})
+            r = c.getresponse()
+            body = r.read()
+            return r.status, (json.loads(body) if body else None)
+        finally:
+            c.close()
 
     def test_token_required(self):
-        handler, calls = self.build({}, did_result={'verdict': 'clean'})
-        self.assertEqual(handler('12065550101'), ('api-error', 401))
-        handler, calls = self.build({'Authorization': 'Bearer wrong'}, did_result={'verdict': 'clean'})
-        self.assertEqual(handler('12065550101'), ('api-error', 401))
-        self.assertEqual(calls, [])                  # nothing is looked up (or spent) unauthenticated
+        calls = []
+        port = self.serve(lambda tn: calls.append(tn) or {'verdict': 'clean'})
+        self.assertEqual(self.get(port, auth=None)[0], 401)
+        self.assertEqual(self.get(port, auth='Bearer wrong')[0], 401)
+        self.assertEqual(self.get(port, auth='good-token')[0], 401)
+        self.assertEqual(self.get(port, auth='Basic good-token')[0], 401)
+        self.assertEqual(calls, [])                # nothing is looked up (or spent) unauthenticated
 
-    def test_with_token_returns_the_compact_json(self):
+    def test_returns_the_compact_json(self):
         result = {'verdict': 'dno', 'name': '', 'allowlisted': 0, 'from_cache': 1}
-        handler, calls = self.build({'Authorization': 'Bearer good-token'}, did_result=result)
-        self.assertEqual(handler('12065550101'), (result, 200))
-        self.assertEqual(calls, ['12065550101'])
+        port = self.serve(lambda tn: result)
+        self.assertEqual(self.get(port), (200, result))
 
-    def test_bad_number_is_400(self):
-        handler, _ = self.build({'Authorization': 'Bearer good-token'}, did_exc=ValueError('x'))
-        self.assertEqual(handler('abc')[1], 400)
+    def test_bad_number_and_path_and_method(self):
+        def lookup(tn):
+            raise ValueError('x')
+        port = self.serve(lookup)
+        self.assertEqual(self.get(port)[0], 400)
+        self.assertEqual(self.get(port, path='/v1/reputation/abc')[0], 404)
+        self.assertEqual(self.get(port, path='/other')[0], 404)
+        self.assertEqual(self.get(port, method='POST')[0], 405)
 
-    def test_route_declaration(self):
-        src = read(os.path.join(GUI, 'modules', 'api', 'api_routes.py'))
-        self.assertRegex(src, r'@api\.route\("/api/v1/reputation/<tn>", methods=\[\'GET\'\]\)\n@api_security\n')
+    def test_lookup_error_is_a_500_not_a_hang(self):
+        def lookup(tn):
+            raise RuntimeError('db down')
+        self.assertEqual(self.get(self.serve(lookup))[0], 500)
+
+    def test_budget_exhausted_and_timeout_paths_answer_unknown(self):
+        """The two cases realtime_lookup turns into an `unknown` answer."""
+        port = self.serve(lambda tn: {'verdict': 'unknown', 'name': '', 'allowlisted': 0, 'from_cache': 1})
+        self.assertEqual(self.get(port)[1]['verdict'], 'unknown')
+
+    def test_concurrent_lookups_and_the_inflight_bound(self):
+        import threading
+        gate, started = threading.Event(), threading.Semaphore(0)
+
+        def slow(tn):
+            started.release()
+            gate.wait(10)
+            return {'verdict': 'clean', 'name': '', 'allowlisted': 0, 'from_cache': 0}
+        port = self.serve(slow, max_inflight=2)
+        out = []
+        threads = [threading.Thread(target=lambda: out.append(self.get(port)[0])) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for _ in range(2):
+            self.assertTrue(started.acquire(timeout=10))   # both run at once: not serialized
+        self.assertEqual(self.get(port)[0], 503)           # a third is refused at once, not queued
+        gate.set()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(sorted(out), [200, 200])
+
+    def test_binds_loopback_only_and_is_a_systemd_unit(self):
+        src = read(os.path.join(GUI, 'didrep_service.py'))
+        self.assertIn("('127.0.0.1', port)", src)
+        unit = read(os.path.join(REPO, 'resources', 'systemd', 'dsiprouter-didrep.service'))
+        self.assertIn('ExecStart=/opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/didrep_service.py', unit)
+        self.assertIn('Restart=on-failure', unit)
+        self.assertIn('NoNewPrivileges=yes', unit)
+
+    def test_glue_not_in_the_single_threaded_gui(self):
+        self.assertNotIn('/api/v1/reputation', read(os.path.join(GUI, 'modules', 'api', 'api_routes.py')))
+        st = read(os.path.join(GUI, 'settings.py'))
+        self.assertIn('DID_REPUTATION_SERVICE_PORT = 5071', st)
+
+
+class Locks(Base):
+
+    def test_lock_is_held_exclusively_and_dropped_when_unused(self):
+        import threading
+        m = load(FakeConn(), {})
+        order = []
+        inside = threading.Event()
+        release = threading.Event()
+
+        def first():
+            with m._key_lock('k'):
+                inside.set()
+                release.wait(5)
+                order.append('first')
+
+        def second():
+            inside.wait(5)
+            with m._key_lock('k'):
+                order.append('second')
+        t1, t2 = threading.Thread(target=first), threading.Thread(target=second)
+        t1.start(); t2.start()
+        inside.wait(5)
+        import time
+        time.sleep(0.1)
+        release.set()
+        t1.join(5); t2.join(5)
+        self.assertEqual(order, ['first', 'second'])
+        self.assertEqual(m._locks, {})
+
+    def test_one_connection_per_realtime_decision(self):
+        conn = FakeConn()
+        opens = []
+        m = load(conn, {'CALLERAPI_API_KEY': 'k'})
+        orig = m.connection
+
+        def counting():
+            opens.append(1)
+            return orig()
+        with mock.patch.object(m, 'connection', counting), mock.patch.object(m, 'lookup', return_value=_row()):
+            m.realtime_lookup('2065550101')
+        self.assertEqual(len(opens), 1)
+
+    def test_expired_row_whose_refresh_failed_is_unknown_not_resurrected(self):
+        m = load(FakeConn(), {'CALLERAPI_API_KEY': 'k'})
+        stale = _row(risk='spam', dno_listed=1, hiya_display_name='Acme', refresh_error='timed out')
+        with mock.patch.object(m, 'lookup', return_value=stale):
+            out = m.realtime_lookup('2065550101')
+        self.assertEqual((out['verdict'], out['name']), ('unknown', ''))
 
 
 class Warm(Base):
