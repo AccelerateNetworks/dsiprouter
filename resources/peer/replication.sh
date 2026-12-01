@@ -123,6 +123,12 @@ cmd_stage() {
 
 cmd_activate() {
     [[ -f $STAGED ]] || die "nothing staged"
+    # log_bin's directory must exist or MariaDB won't start (Debian doesn't
+    # ship /var/log/mysql)
+    local bindir
+    bindir=$(sed -nE 's/^log_bin[[:space:]]*=[[:space:]]*(\/[^[:space:]]+)\/[^/[:space:]]+$/\1/p' "$STAGED")
+    [[ -n $bindir ]] || die "no absolute log_bin path in $STAGED"
+    install -d -o mysql -g adm -m 2750 "$bindir"
     mv -f "$STAGED" "$ACTIVE"
     echo "now restart MariaDB in the window: systemctl restart mariadb"
 }
@@ -205,7 +211,10 @@ cmd_tunnel_allow() {
     key=$(head -1 "$file")
     [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+( [^\"]*)?$ ]] || die "expected one ssh-ed25519 public key"
     getent passwd "$TUSR" >/dev/null || die "run tunnel-user first"
-    printf 'from="%s",restrict,port-forwarding,permitopen="127.0.0.1:3306",permitlisten="none",command="/bin/false" %s\n' "$ip" "$key" \
+    # A "none" value for permitlisten is sshd_config syntax only: in authorized_keys it is
+    # a "bad key option" and sshd silently skips the whole line. Port 1 can't
+    # be bound by this unprivileged user, so -R is refused all the same.
+    printf 'from="%s",restrict,port-forwarding,permitopen="127.0.0.1:3306",permitlisten="127.0.0.1:1",command="/bin/false" %s\n' "$ip" "$key" \
         | put_ssh_file authorized_keys
 }
 

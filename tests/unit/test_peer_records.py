@@ -655,7 +655,9 @@ class Replication(unittest.TestCase):
     def test_tunnel_key_cannot_listen_and_ssh_files_are_root_owned(self):
         with open(REPL) as fh:
             text = fh.read()
-        self.assertIn('permitlisten="none"', text)
+        # "none" is not valid in authorized_keys (sshd skips the line)
+        self.assertNotIn('permitlisten="none"', text)
+        self.assertIn('permitlisten="127.0.0.1:1"', text)
         # not a mariadb-dump option: the dump would fail at once
         self.assertNotIn('--lock-wait-timeout', text)
         for f in (REPL, SETUP):
