@@ -91,9 +91,20 @@ CHANGED_CREATE_SQL = """
 
 COLS = "sip_call_id, call_start_time, duration, dst_username, is_missed"
 
-# 60-bit hash of a row's full tuple (15 hex digits of its MD5)
-ROW_HASH = ("CAST(CONV(LEFT(MD5(CONCAT_WS(0x1f, call_start_time, duration, "
-            "IFNULL(dst_username, 0x00), is_missed)), 15), 16, 10) AS UNSIGNED)")
+# 60-bit hash of a row's full tuple (15 hex digits of its MD5). sip_call_id
+# is in it, length-prefixed: the column's collation is case-insensitive, so
+# call ids that differ only in case or trailing spaces share a group, and
+# only the raw bytes in the hash tell them apart. dst_username's NULL is an
+# explicit flag, not a sentinel value.
+ROW_HASH = ("CAST(CONV(LEFT(MD5(CONCAT_WS(0x1f, OCTET_LENGTH(sip_call_id), sip_call_id, "
+            "call_start_time, duration, dst_username IS NULL, IFNULL(dst_username, ''), "
+            "is_missed)), 15), 16, 10) AS UNSIGNED)")
+
+# READ COMMITTED: the INSERT ... SELECT from the live view then reads its
+# source tables (cdrs, missed_calls, dsip_shaken_log) without the shared
+# next-key locks REPEATABLE READ takes, which would hold up Kamailio's
+# inserts into them. Safe with row-based binary logging.
+ISOLATION_SQL = "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
 
 TMP_NEW = 'tmp_ocn_cdrs_new'
 TMP_FP_NEW = 'tmp_ocn_cdrs_fp_new'
@@ -135,7 +146,7 @@ def _count(cur, name):
 def _delta_refresh(conn, cur):
     """
     Update the table in place for only the call ids whose rows changed.
-    Returns True if the result verified, False if a full rebuild is needed.
+    Returns the verified row count, or None if a full rebuild is needed.
     """
     cur.execute(TEMP_CREATE_SQL.format(name=TMP_NEW))
     cur.execute(f"INSERT INTO `{TMP_NEW}` SELECT {COLS} FROM `{LIVE_VIEW}`")
@@ -156,7 +167,8 @@ def _delta_refresh(conn, cur):
                 f"LEFT JOIN `{TMP_FP_NEW}` n ON n.sip_call_id = o.sip_call_id "
                 f"WHERE n.sip_call_id IS NULL")
     # the connection is autocommit: begin explicitly so readers never see the
-    # delete without the insert
+    # delete without the insert. The count is checked inside the transaction,
+    # so a wrong result is rolled back, never committed or binlogged.
     conn.begin()
     try:
         cur.execute(f"DELETE t FROM `{TABLE}` t JOIN `{TMP_CHANGED}` c "
@@ -164,16 +176,21 @@ def _delta_refresh(conn, cur):
         cur.execute(f"INSERT INTO `{TABLE}` ({COLS}) SELECT s.sip_call_id, s.call_start_time, "
                     f"s.duration, s.dst_username, s.is_missed FROM `{TMP_NEW}` s "
                     f"JOIN `{TMP_CHANGED}` c ON c.sip_call_id = s.sip_call_id")
+        have, want = _count(cur, TABLE), _count(cur, TMP_NEW)
+        if have != want:
+            conn.rollback()
+            _eprint(f"ocnfraud cdr_cache: delta refresh would leave {have} rows, expected {want}; "
+                    f"rolled back, rebuilding {TABLE} in full")
+            return None
         conn.commit()
+        return have
     except BaseException:
-        conn.rollback()
+        # a dropped connection must not replace the original error
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
-    have, want = _count(cur, TABLE), _count(cur, TMP_NEW)
-    if have != want:
-        _eprint(f"ocnfraud cdr_cache: delta refresh left {have} rows, expected {want}; "
-                f"rebuilding {TABLE} in full")
-        return False
-    return True
 
 
 def refresh():
@@ -191,19 +208,19 @@ def refresh():
         try:
             with connection() as conn:
                 with conn.cursor() as cur:
+                    cur.execute(ISOLATION_SQL)
                     exists = _table_exists(cur, TABLE)
                     if not exists:
                         return _full_rebuild(cur, False)
                     try:
-                        ok = _delta_refresh(conn, cur)
-                        count = _count(cur, TABLE) if ok else None
+                        count = _delta_refresh(conn, cur)
                     finally:
                         for name in (TMP_CHANGED, TMP_FP_OLD, TMP_FP_NEW, TMP_NEW):
                             try:
                                 cur.execute(f"DROP TEMPORARY TABLE IF EXISTS `{name}`")
                             except Exception:
                                 pass
-                    if not ok:
+                    if count is None:
                         count = _full_rebuild(cur, True)
             return count
         finally:
