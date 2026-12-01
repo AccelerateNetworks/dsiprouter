@@ -607,7 +607,7 @@ def synthetic_call(via_host, via_port, to_num, from_user, user=None, pw=None, ri
     def bra():
         return 'z9hG4bK' + secrets.token_hex(6)
 
-    state = {'cseq': 1, 'branch': bra(), 'sent_cancel': False, 'ended': False}
+    state = {'cseq': 1, 'branch': bra(), 'sent_cancel': False, 'cancel_acked': False, 'ended': False}
     res = {'result': 'timeout', 'final_code': 0, 'pdd': 0.0}
     t0 = time.monotonic()
 
@@ -654,6 +654,7 @@ def synthetic_call(via_host, via_port, to_num, from_user, user=None, pw=None, ri
     def answered(data, code):
         res.update(result='answered', final_code=code, pdd=res['pdd'] or time.monotonic() - t0)
         end_answered(data)
+        res['ended'] = state['ended']    # False: no 200 to our BYE, the call may still be up
         return res
 
     def do_cancel():
@@ -682,7 +683,8 @@ def synthetic_call(via_host, via_port, to_num, from_user, user=None, pw=None, ri
                 # UDP retransmits: INVITE until any 1xx, CANCEL until its answer
                 if time.monotonic() - last_tx >= 2:
                     if state['sent_cancel']:
-                        do_cancel()
+                        if not state['cancel_acked']:
+                            do_cancel()
                     elif not got_1xx:
                         s.send(invite)
                     last_tx = time.monotonic()
@@ -691,7 +693,9 @@ def synthetic_call(via_host, via_port, to_num, from_user, user=None, pw=None, ri
             if data == 'skip' or code is None:
                 continue
             if meth == 'CANCEL':
-                continue     # 200 to CANCEL: keep waiting for 487 / a racing 200
+                if code >= 200:
+                    state['cancel_acked'] = True    # stop retransmitting; still wait for 487 / a racing 200
+                continue
             if meth != 'INVITE':
                 continue
             if code < 200:
@@ -742,10 +746,13 @@ def check_synthetic(args, m):
                        os.environ.get('HEALTH_SIP_USER'), os.environ.get('HEALTH_SIP_PASS'))
     lab = {'direction': args.call_direction}
     ok = r['result'] in ('ringing', 'answered')
+    unended = r['result'] == 'answered' and not r.get('ended')
+    if unended:
+        ok = False      # an answered call whose BYE was never acknowledged may still be up and billed
     m.add('callpipe_synthetic_call_ok', int(ok), lab, 'Synthetic test call reached ringing/answer')
     m.add('callpipe_synthetic_call_final_code', r['final_code'], lab, 'Last SIP status seen by the test call')
     m.add('callpipe_synthetic_call_pdd_seconds', round(r['pdd'], 3), lab, 'Post-dial delay of the test call')
-    return ok, f"{r['result']} (SIP {r['final_code']}, {r['pdd']:.2f}s)"
+    return ok, f"{r['result']} (SIP {r['final_code']}, {r['pdd']:.2f}s)" + ('; BYE UNACKNOWLEDGED, call may still be up' if unended else '')
 
 
 # --------------------------------------------------------------- main
