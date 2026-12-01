@@ -62,6 +62,7 @@ import argparse
 import json
 import re
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 
 import requests
@@ -611,9 +612,10 @@ def warm_inbound(minutes=INBOUND_WINDOW_MINUTES, per_run=INBOUND_PER_RUN):
 
 
 # --- real-time lookup (first call from a never-seen number) ----------------
-# Kamailio suspends the call and asks the local GUI (GET /api/v1/reputation/<tn>,
-# gui/modules/api/api_routes.py) -- never CallerAPI directly, so the key, the
-# risk/DNO logic, the cache row and the monthly budget all stay here.
+# Kamailio suspends the call and asks the local lookup service (gui/didrep_service.py,
+# a threaded loopback server -- NOT the single-threaded GUI) -- never CallerAPI
+# directly, so the key, the risk/DNO logic, the cache row and the monthly budget
+# all stay here.
 REALTIME_TIMEOUT_DEFAULT = 3.0   # DID_REPUTATION_REALTIME_TIMEOUT in settings.py
 
 # Hiya's category and reputation labels are not names. Must match the NOT IN
@@ -638,15 +640,26 @@ def safe_name(display_name):
     return re.sub(r"[^A-Za-z0-9 .,&'-]", '', display_name).strip()[:32].strip()
 
 
+# Per-number locks with a reference count: a lock is dropped only once nobody
+# holds or waits on it (clearing a shared dict would orphan a held lock and let
+# a second thread lock the same number again).
 _locks = {}
 _locks_mutex = threading.Lock()
 
 
+@contextmanager
 def _key_lock(key):
     with _locks_mutex:
-        if len(_locks) > 4096:
-            _locks.clear()
-        return _locks.setdefault(key, threading.Lock())
+        entry = _locks.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _locks_mutex:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _locks.pop(key, None)
 
 
 def realtime_timeout():
@@ -656,8 +669,14 @@ def realtime_timeout():
         return REALTIME_TIMEOUT_DEFAULT
 
 
+def _usable(row):
+    """A row that is a real, current reading: not a failure, and not a stale row
+    a failed refresh handed back."""
+    return bool(row) and not row.get('lookup_error') and not row.get('refresh_error')
+
+
 def _verdict(row):
-    if row is None or row.get('lookup_error'):
+    if not _usable(row):
         return 'unknown'
     if row.get('dno_listed'):
         return 'dno'
@@ -677,31 +696,42 @@ def realtime_lookup(tn):
     looked up. Otherwise one CallerAPI lookup with the short realtime timeout,
     unless the monthly budget (or the daily soft max) is spent, in which case
     this answers from cache only. A timeout or any transport failure is
-    reported as `unknown` and not cached.
+    reported as `unknown` and not cached; so is a failed refresh of an expired
+    row (its old verdict is past the freshness window the views enforce).
     """
     key = normalize_tn(tn)
     if key is None:
         raise ValueError('not a NANP number')
-    allowed = key in allowlisted([key])
 
     # one lookup per number at a time: a burst of first calls from the same new
     # number would otherwise each buy it before the first row lands
     with _key_lock(key):
+        # every read the decision needs, on one connection (call-setup latency)
         with connection() as conn:
             with conn.cursor() as cur:
+                allowed = False
+                try:
+                    cur.execute("SELECT orig_tn FROM dsip_did_reputation_allow WHERE orig_tn = %(k)s",
+                                {'k': key})
+                    allowed = cur.fetchone() is not None
+                except Exception as ex:
+                    # allowlist table not created yet: nothing is allowlisted
+                    sys.stderr.write(f'did_reputation: allowlist unavailable: {ex}\n')
                 cur.execute(GET_CACHED_SQL, {'orig_tn': key, 'max_age_days': CACHE_MAX_AGE_DAYS})
                 cached = cur.fetchone()
+                spend_ok = False
+                if cached is None and not allowed and configured():
+                    remaining = monthly_budget() - _count_since(cur, "DATE_FORMAT(CURDATE(), '%Y-%m-01')")
+                    headroom = daily_soft_max() - _count_since(cur, "CURDATE()")
+                    spend_ok = min(remaining, headroom) > 0
 
         row, from_cache = cached, True
-        if cached is None and not allowed and configured():
-            allowance, _ = run_allowance(1)
-            if allowance > 0:
-                row = lookup(key, timeout=realtime_timeout(), persist_errors=False)
-                from_cache = False
-    verdict = _verdict(row)
+        if spend_ok:
+            row = lookup(key, timeout=realtime_timeout(), persist_errors=False)
+            from_cache = False
     return {
-        'verdict': verdict,
-        'name': safe_name(row.get('hiya_display_name')) if row and not row.get('lookup_error') else '',
+        'verdict': _verdict(row),
+        'name': safe_name(row.get('hiya_display_name')) if _usable(row) else '',
         'allowlisted': int(allowed),
         'from_cache': int(from_cache),
     }
