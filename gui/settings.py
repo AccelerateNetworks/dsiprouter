@@ -113,6 +113,9 @@ CALLERAPI_API_URL = 'https://api.callerapi.com'
 DID_REPUTATION_MONTHLY_BUDGET = 20000
 # Soft pacing limit per day. Unset: 3x an even daily share of the monthly budget.
 # DID_REPUTATION_DAILY_SOFT_MAX = 2000
+# HTTP timeout (seconds) of the real-time lookup Kamailio waits on while a
+# never-seen caller's call is suspended (/api/v1/reputation/<tn>).
+DID_REPUTATION_REALTIME_TIMEOUT = 3.0
 
 # Homer settings
 HOMER_ID = None

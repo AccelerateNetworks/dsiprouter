@@ -585,6 +585,30 @@ def handleInboundMapping():
         db.close()
 
 
+@api.route("/api/v1/reputation/<tn>", methods=['GET'])
+@api_security
+def getRealtimeReputation(tn):
+    """
+    Caller-ID reputation for a call in progress. Kamailio (route[DID_REPUTATION_LOOKUP])
+    calls this with the API token while the call is suspended: cache first, then
+    one CallerAPI lookup inside the monthly budget, else cache only.
+    Returns {verdict, name, allowlisted, from_cache}; see did_reputation.realtime_lookup.
+    """
+    try:
+        if (settings.DEBUG):
+            debugEndpoint()
+
+        from modules.ocnfraud import did_reputation
+        try:
+            result = did_reputation.realtime_lookup(tn)
+        except ValueError:
+            raise http_exceptions.BadRequest('Not a NANP number')
+        return jsonify(result), StatusCodes.HTTP_OK
+
+    except Exception as ex:
+        return showApiError(ex)
+
+
 @api.route("/api/v1/notification/gwgroup", methods=['POST'])
 @api_security
 def handleNotificationRequest():

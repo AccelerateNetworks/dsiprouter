@@ -19,6 +19,13 @@ VIEWS = os.path.join(REPO, 'kamailio', 'defaults', 'dsip_did_reputation_views.sq
 PKG = '_didrep_rt_pkg'
 
 
+def slice_route(text, name):
+    """route[NAME] up to its column-0 closing brace. extract_route's brace
+    counter cannot parse the SBC render of NEXTHOP (quotes it mis-tracks)."""
+    i = text.index('\nroute[%s] {' % name)
+    return text[i:text.index('\n}', i) + 2]
+
+
 def read(path):
     with open(path) as fh:
         return fh.read()
@@ -46,7 +53,7 @@ class Config(unittest.TestCase):
         self.assertRegex(self.cfg, r'#!ifndef WITHOUT_DID_REPUTATION\n#!trydef WITH_DID_REPUTATION\n#!endif')
         m = re.search(r'#!ifdef WITH_DID_REPUTATION\n((?:(?!#!endif).*\n)*?)#!endif', self.cfg)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1).count('modparam("htable"'), 3)
+        self.assertEqual(m.group(1).count('modparam("htable"'), 5)
         i = self.cfg.index('route(DID_REPUTATION_CHECK);')
         self.assertIn('#!ifdef WITH_DID_REPUTATION', self.cfg[i - 400:i])
         self.assertIn('#!ifdef WITH_DID_REPUTATION', read(SS))
@@ -91,7 +98,9 @@ class Config(unittest.TestCase):
                       'id=$var(blk_id)\\";location=RLN\\r\\n', body)
         self.assertNotIn('location=LN', body)
         self.assertIn('blk_id=$var(blk_id)', body)   # logged for redress inquiries
-        self.assertIn('sl_reply("603", "Network Blocked");', body)
+        self.assertIn('$var(fr_code) = "603";', body)
+        self.assertIn('$var(fr_text) = "Network Blocked";', body)
+        self.assertIn('route(FINAL_REPLY);', body)
         self.assertIn('exit;', body)
 
     def test_redress_url_regex_is_strict(self):
@@ -175,6 +184,142 @@ class Config(unittest.TestCase):
         for table in ('acc', 'missed_calls'):
             self.assertRegex(sql, r'ALTER TABLE `%s`\s+ADD INDEX IF NOT EXISTS `\w+` \(`calltype`, `method`, `time`\),\s+ALGORITHM=INPLACE, LOCK=NONE;' % table)
 
+    # ---- real-time first-call lookup ----------------------------------
+
+    def lookup_body(self):
+        return extract_route(self.ss_sbc, 'DID_REPUTATION_LOOKUP')
+
+    def reply_body(self):
+        return extract_route(self.ss_sbc, 'DID_REPUTATION_REPLY')
+
+    CARRIED = ('orig_tn', 'dest_tn', 'attest_value', 'ocn_code', 'x5u', 'iat', 'ss_verified')
+
+    def test_lookup_lives_in_nexthop_not_request_route(self):
+        sbc = preprocess_roles(self.cfg, 'SBC')
+        rr = sbc[sbc.index('\nrequest_route {'):sbc.index('\nreply_route {')]
+        self.assertNotIn('DID_REPUTATION_LOOKUP', rr)
+        self.assertNotIn('t_newtran', rr)
+        nh = slice_route(sbc, 'NEXTHOP')
+        i = nh.index('route(DID_REPUTATION_LOOKUP);')
+        self.assertRegex(nh[i:i + 80], r'route\(DID_REPUTATION_LOOKUP\);\s*if \(\$rc == 2\) \{\s*exit;')
+        self.assertLess(i, nh.index('do_routing('))
+        # LCR role never sees it
+        self.assertNotIn('DID_REPUTATION_LOOKUP', slice_route(preprocess_roles(self.cfg, 'LCR'), 'NEXTHOP'))
+        # gated by the toggle
+        self.assertIn('#!ifdef WITH_DID_REPUTATION', nh[max(0, i - 400):i])
+
+    def test_suspends_only_for_unknown_initial_carrier_invites(self):
+        b = self.lookup_body()
+        self.assertIn('!is_method("INVITE") || has_totag()', b)
+        self.assertIn('!isbflagset(FLB_SRC_CARRIER)', b)
+        self.assertIn('$avp(didrep_state) != $null', b)      # once per call (resume / failover re-entry)
+        for table in ('didrep', 'didrepseen', 'didrepretry', 'didrepallow'):
+            self.assertIn('$sht(%s=>$var(lk_a)) == $null' % table, b)
+            self.assertIn('$sht(%s=>$var(lk_b)) == $null' % table, b)
+        # a known caller returns before anything that creates a transaction
+        known = b.index('if (strempty($var(lk_key))) {')
+        self.assertLess(known, b.index('t_newtran()'))
+        self.assertLess(known, b.index('http_async_query'))
+        self.assertRegex(b[known:known + 80], r'strempty\(\$var\(lk_key\)\)\) \{\s*return\(1\);')
+
+    def test_transaction_set_up_like_lcr_lnp_query(self):
+        b = self.lookup_body()
+        self.assertLess(b.index('setflag(FLT_ACC);'), b.index('t_newtran()'))
+        self.assertLess(b.index('setflag(FLT_ACCMISSED);'), b.index('t_newtran()'))
+        self.assertLess(b.index('t_newtran()'), b.index('http_async_query'))
+        self.assertIn('$http_req(suspend) = 1;', b)
+        self.assertIn('$http_req(timeout) = (int)$ccp(did_reputation.lookup_timeout_ms);', b)
+        self.assertIn('$http_req(hdr) = "Authorization: Bearer " + $ccp(server.api_token);', b)
+        self.assertIn('http_async_query("$ccp(server.api_server)/api/v1/reputation/$var(lk_key)", "DID_REPUTATION_REPLY")', b)
+        self.assertNotIn('callerapi', b.lower().replace('did_reputation', ''))   # never CallerAPI directly
+        self.assertIn('return(2);', b)
+
+    def test_avp_carry_and_restore_lists_match(self):
+        for v in self.CARRIED:
+            self.assertIn('$avp(didrep_c_%s) = $var(%s);' % (v, v), self.lookup_body(), v)
+            self.assertIn('$var(%s) = $avp(didrep_c_%s);' % (v, v), self.reply_body(), v)
+        carry = [c for c in re.findall(r'\$avp\(didrep_c_(\w+)\) = \$var', self.lookup_body()) if c != 'key']
+        restore = [c for c in re.findall(r'\$var\((\w+)\) = \$avp\(didrep_c_', self.reply_body()) if c != 'lk_key']
+        self.assertEqual(sorted(carry), sorted(self.CARRIED))
+        self.assertEqual(sorted(restore), sorted(set(self.CARRIED)))
+
+    def test_carry_list_covers_every_var_set_before_and_read_after(self):
+        """Audit: every $var() STIRSHAKEN_INBOUND writes that a route reachable
+        from NEXTHOP reads before writing it itself must be carried."""
+        full = preprocess_roles(self.cfg, 'SBC') + '\n' + self.ss_sbc
+        routes = {}
+        for m in re.finditer(r'^route\[(\w+)\]\s*\{', full, re.M):
+            end = full.index('\n}', m.end())
+            routes[m.group(1)] = re.sub(r'(?m)^\s*#.*$', '', full[m.end():end])
+        seen, todo = set(), ['NEXTHOP']
+        while todo:
+            r = todo.pop()
+            if r in seen or r not in routes:
+                continue
+            seen.add(r)
+            todo += re.findall(r'route\((\w+)\)', routes[r])
+        written = set(re.findall(r'\$var\((\w+)\)\s*=[^=~]', routes['STIRSHAKEN_INBOUND']))
+        written |= set(re.findall(r'"\$var\((\w+)\)"', routes['STIRSHAKEN_INBOUND']))
+        needed = set()
+        for r in seen:
+            b = routes[r]
+            for v in set(re.findall(r'\$var\((\w+)\)', b)) & written:
+                first = re.search(r'\$var\(%s\)' % v, b)
+                is_write = re.match(r'\s*=[^=~]', b[first.end():first.end() + 4]) or b[first.start() - 1] == '"'
+                if not is_write:
+                    needed.add(v)
+        self.assertTrue({'orig_tn', 'attest_value', 'ocn_code', 'iat'} <= needed, needed)
+        self.assertLessEqual(needed, set(self.CARRIED), needed - set(self.CARRIED))
+
+    def test_reply_restores_state_applies_verdict_then_continues(self):
+        b = self.reply_body()
+        self.assertLess(b.index('$avp(didrep_resumed) = 1;'), b.index('route(DID_REPUTATION_CHECK);'))
+        self.assertLess(b.index('$var(orig_tn) = $avp(didrep_c_orig_tn);'), b.index('route(DID_REPUTATION_CHECK);'))
+        self.assertIn('setbflag(FLB_SRC_CARRIER);', b)
+        self.assertLess(b.index('route(DID_REPUTATION_CHECK);'), b.index('route(NEXTHOP);'))
+        self.assertRegex(b, r'route\(NEXTHOP\);\s*exit;')
+        # htables are filled so the next call needs no lookup
+        for tbl in ('didrep', 'didrepseen', 'didname', 'didrepallow', 'didrepretry'):
+            self.assertIn('$sht(%s=>$var(lk_key)) =' % tbl, b)
+
+    def test_every_failure_fails_open_with_a_log_line(self):
+        b = self.reply_body()
+        # transport/non-200
+        self.assertIn('$http_ok && $http_rs == 200', b)
+        self.assertRegex(b, r'xlog\("L_WARN", "\[DID_REPUTATION_REPLY\][^"]*lookup for \$var\(lk_key\) failed \(err=\'\$http_err\' status=\$http_rs\), failing open')
+        # bad JSON / unexpected values
+        self.assertIn('unusable lookup response', b)
+        self.assertIn('^(dno|spam|clean|unknown)$', b)
+        self.assertIn('^[A-Za-z0-9 .,&\'-]{1,32}$', b)
+        # failure: negative-cache and never call the verdict route
+        fail = b[b.index('if ($var(lk_ok) == 0) {'):b.index('else {', b.index('if ($var(lk_ok) == 0) {'))]
+        self.assertIn('$sht(didrepretry=>$var(lk_key)) = "1";', fail)
+        self.assertNotIn('DID_REPUTATION_CHECK', fail)
+        self.assertNotIn('SEND_603PLUS', b)
+        # start failures in the lookup route
+        lk = self.lookup_body()
+        self.assertIn('t_newtran failed, skipping lookup (failing open)', lk)
+        self.assertIn('could not start the lookup (failing open)', lk)
+        self.assertNotRegex(lk, r'(sl_reply|send_reply|t_reply)\("[45]')
+
+    def test_final_reply_is_stateful_when_resumed(self):
+        body = extract_route(self.cfg, 'FINAL_REPLY')
+        self.assertRegex(body, r'\$avp\(didrep_resumed\) == 1\) \{\s*t_reply\("\$var\(fr_code\)", "\$var\(fr_text\)"\);')
+        self.assertRegex(body, r'else \{\s*sl_reply\("\$var\(fr_code\)", "\$var\(fr_text\)"\);')
+        # the 603+ and every reject downstream of the resume go through it
+        sbc = preprocess_roles(self.cfg, 'SBC')
+        for route in ('NEXTHOP', 'CNAM_LOOKUP_PBX_SINCH', 'ATTEST_DOWNGRADE_CHECK', 'LRN_IPES_CHECK',
+                      'LRN_OCN_BLOCK_CHECK', 'RULE67_ONVOY_MISMATCH', 'CHECK_CALL_LIMIT'):
+            self.assertNotRegex(slice_route(sbc, route), r'\bsl_(send_)?reply\("', route)
+            self.assertIn('route(FINAL_REPLY);', slice_route(sbc, route), route)
+
+    def test_lookup_params_and_negative_caches(self):
+        self.assertIn('did_reputation.lookup_enabled = 1', self.cfg)
+        self.assertIn('did_reputation.lookup_timeout_ms = 3500', self.cfg)
+        self.assertIn('"didrepseen=>size=14;autoexpire=86400;"', self.cfg)
+        self.assertIn('"didrepretry=>size=12;autoexpire=300;"', self.cfg)
+        self.assertIn('DID_REPUTATION_REALTIME_TIMEOUT = 3.0', read(os.path.join(GUI, 'settings.py')))
+
     def test_fork_schema_not_hand_edited(self):
         self.assertNotIn('dsip_did_reputation_h', read(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')))
 
@@ -203,20 +348,23 @@ class FakeCursor:
             self.rows = [{'src_user': u, 't': None} for u in self.conn.callers]
         elif 'dsip_did_reputation_allow' in sql:
             self.rows = [{'orig_tn': t} for t in params['tns'] if t in self.conn.allowed]
+        elif 'FROM dsip_did_reputation_cache WHERE orig_tn = %(orig_tn)s AND looked_up_at' in ' '.join(sql.split()):
+            self.rows = [self.conn.cached] if self.conn.cached else []
         elif 'FROM dsip_did_reputation_cache WHERE orig_tn IN' in sql:
             self.rows = [{'orig_tn': t} for t in params['tns'] if t in self.conn.fresh]
         else:
             self.rows = []
 
     def fetchone(self):
-        return self.rows[0]
+        return self.rows[0] if self.rows else None
 
     def fetchall(self):
         return self.rows
 
 
 class FakeConn:
-    def __init__(self, today=0, month=0, callers=(), allowed=(), fresh=()):
+    def __init__(self, today=0, month=0, callers=(), allowed=(), fresh=(), cached=None):
+        self.cached = cached
         self.today, self.month, self.callers = today, month, list(callers)
         self.allowed, self.fresh, self.log = set(allowed), set(fresh), []
 
@@ -332,6 +480,172 @@ def m_days():
     from datetime import datetime
     n = datetime.now()
     return calendar.monthrange(n.year, n.month)[1]
+
+
+def _row(**kw):
+    row = {'orig_tn': '12065550101', 'risk': 'clean', 'hiya_display_name': '', 'dno_listed': 0,
+           'lookup_error': ''}
+    row.update(kw)
+    return row
+
+
+class Realtime(Base):
+
+    def setup_module(self, conn, **attrs):
+        m = load(conn, {'CALLERAPI_API_KEY': 'k', 'DID_REPUTATION_MONTHLY_BUDGET': 20000, **attrs})
+        return m
+
+    def run_rt(self, conn=None, lookup_row=None, tn='+12065550101', **attrs):
+        conn = conn or FakeConn()
+        m = self.setup_module(conn, **attrs)
+        with mock.patch.object(m, 'lookup', return_value=lookup_row) as lk:
+            return m.realtime_lookup(tn), lk
+
+    def test_cache_hit_never_dips(self):
+        out, lk = self.run_rt(FakeConn(cached=_row(risk='spam', hiya_display_name='Acme Corp')))
+        lk.assert_not_called()
+        self.assertEqual(out, {'verdict': 'spam', 'name': 'Acme Corp', 'allowlisted': 0, 'from_cache': 1})
+
+    def test_miss_looks_up_with_short_timeout_and_does_not_cache_failures(self):
+        out, lk = self.run_rt(lookup_row=_row(dno_listed=1, risk='spam', hiya_display_name='Scam Likely'))
+        self.assertEqual(lk.call_args.kwargs, {'timeout': 3.0, 'persist_errors': False})
+        self.assertEqual(out['verdict'], 'dno')          # DNO outranks the derived risk
+        self.assertEqual(out['name'], '')                # a label is not a name
+        self.assertEqual(out['from_cache'], 0)
+
+    def test_timeout_setting(self):
+        _, lk = self.run_rt(lookup_row=_row(), DID_REPUTATION_REALTIME_TIMEOUT=1.5)
+        self.assertEqual(lk.call_args.kwargs['timeout'], 1.5)
+
+    def test_timeout_path_is_unknown_and_never_written(self):
+        out, _ = self.run_rt(lookup_row=_row(lookup_error='Read timed out', transient_error=True))
+        self.assertEqual((out['verdict'], out['name']), ('unknown', ''))
+        # and lookup() itself does not persist a transient failure
+        conn = FakeConn()
+        m = self.setup_module(conn)
+        with mock.patch.object(m, '_fetch', side_effect=RuntimeError('Read timed out')), \
+                mock.patch.object(m, 'get_cached', return_value=None):
+            row = m.lookup('2065550101', timeout=3.0, persist_errors=False)
+        self.assertTrue(row['transient_error'])
+        self.assertFalse(any('INSERT' in q for q in conn.log))
+        with mock.patch.object(m, '_fetch', side_effect=RuntimeError('boom')), \
+                mock.patch.object(m, 'get_cached', side_effect=[None, None]):
+            m.lookup('2065550101')
+        self.assertTrue(any('INSERT' in q for q in conn.log))     # batch callers still cache failures
+
+    def test_budget_exhausted_answers_from_cache_only(self):
+        out, lk = self.run_rt(FakeConn(month=20000))
+        lk.assert_not_called()
+        self.assertEqual(out, {'verdict': 'unknown', 'name': '', 'allowlisted': 0, 'from_cache': 1})
+        out, lk = self.run_rt(FakeConn(month=20000, cached=_row(risk='spam')))
+        lk.assert_not_called()
+        self.assertEqual(out['verdict'], 'spam')
+
+    def test_daily_soft_max_also_stops_lookups(self):
+        soft = int(20000 / m_days() * 3)
+        _, lk = self.run_rt(FakeConn(today=soft))
+        lk.assert_not_called()
+
+    def test_allowlisted_is_reported_and_never_looked_up(self):
+        out, lk = self.run_rt(FakeConn(allowed={'12065550101'}))
+        lk.assert_not_called()
+        self.assertEqual((out['allowlisted'], out['verdict']), (1, 'unknown'))
+
+    def test_unconfigured_key_never_dips(self):
+        conn = FakeConn()
+        m = load(conn, {})
+        with mock.patch.object(m, 'lookup') as lk:
+            self.assertEqual(m.realtime_lookup('2065550101')['verdict'], 'unknown')
+        lk.assert_not_called()
+
+    def test_not_nanp_raises(self):
+        with self.assertRaises(ValueError):
+            self.run_rt(tn='anonymous')
+
+    def test_name_sanitised_like_the_view(self):
+        m = load(FakeConn(), {})
+        self.assertEqual(m.safe_name('  Acme <b>Corp</b>; "x"\r\n'), 'Acme bCorpb x')
+        self.assertEqual(m.safe_name('A' * 40 + ' '), 'A' * 32)
+        self.assertEqual(m.safe_name('Scam Likely'), '')
+        self.assertEqual(m.safe_name('!!!'), '')
+        self.assertEqual(m.safe_name(None), '')
+
+    def test_label_list_matches_the_view(self):
+        m = load(FakeConn(), {})
+        sql = read(VIEWS)
+        listed = re.search(r'NOT IN \(([^)]*)\)', sql).group(1)
+        self.assertEqual(tuple(re.findall(r"'([^']*)'", listed)), m.NON_NAME_LABELS)
+
+
+class EndpointAuth(Base):
+    """GET /api/v1/reputation/<tn>: the real api_security wrapping the real handler."""
+
+    def build(self, headers, did_result=None, did_exc=None):
+        import functools
+        headers = dict(headers)
+        request = types.SimpleNamespace(headers=types.SimpleNamespace(get=lambda k, d='': headers.get(k, d)),
+                                        url_rule=None)
+
+        class APIToken:
+            def __init__(self, req):
+                self.req = req
+
+            def isValid(self):
+                return self.req.headers.get('Authorization') == 'Bearer good-token'
+
+        def createApiResponse(**kw):
+            return ('api-error', kw.get('status_code'))
+        sec_ns = {'wraps': functools.wraps, 'request': request, 'session': {}, 'APIToken': APIToken,
+                  'render_template': None, 'settings': types.SimpleNamespace(VERSION='x'),
+                  'getLicenseStatus': lambda license_tag=None: 3, 'createApiResponse': createApiResponse,
+                  'StatusCodes': types.SimpleNamespace(HTTP_UNAUTHORIZED=401), 're': re}
+        from _helpers import load_functions
+        api_security = load_functions(os.path.join(GUI, 'modules', 'api', 'api_functions.py'),
+                                      ['api_security'], inject=sec_ns).api_security
+
+        class BadRequest(Exception):
+            code = 400
+        calls = []
+
+        def realtime_lookup(tn):
+            calls.append(tn)
+            if did_exc:
+                raise did_exc
+            return did_result
+        didmod = types.SimpleNamespace(realtime_lookup=realtime_lookup)
+        api = types.SimpleNamespace(route=lambda *a, **k: (lambda f: f))
+        ns = {'api': api, 'api_security': api_security, 'settings': types.SimpleNamespace(DEBUG=False),
+              'jsonify': lambda d: d, 'StatusCodes': types.SimpleNamespace(HTTP_OK=200),
+              'http_exceptions': types.SimpleNamespace(BadRequest=BadRequest),
+              'showApiError': lambda ex: (str(ex), getattr(ex, 'code', 500)), 'debugEndpoint': lambda: None}
+        handler = load_functions(os.path.join(GUI, 'modules', 'api', 'api_routes.py'),
+                                 ['getRealtimeReputation'], inject=ns).getRealtimeReputation
+        patch = mock.patch.dict(sys.modules, {'modules': types.SimpleNamespace(),
+                                              'modules.ocnfraud': types.SimpleNamespace(did_reputation=didmod)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return handler, calls
+
+    def test_token_required(self):
+        handler, calls = self.build({}, did_result={'verdict': 'clean'})
+        self.assertEqual(handler('12065550101'), ('api-error', 401))
+        handler, calls = self.build({'Authorization': 'Bearer wrong'}, did_result={'verdict': 'clean'})
+        self.assertEqual(handler('12065550101'), ('api-error', 401))
+        self.assertEqual(calls, [])                  # nothing is looked up (or spent) unauthenticated
+
+    def test_with_token_returns_the_compact_json(self):
+        result = {'verdict': 'dno', 'name': '', 'allowlisted': 0, 'from_cache': 1}
+        handler, calls = self.build({'Authorization': 'Bearer good-token'}, did_result=result)
+        self.assertEqual(handler('12065550101'), (result, 200))
+        self.assertEqual(calls, ['12065550101'])
+
+    def test_bad_number_is_400(self):
+        handler, _ = self.build({'Authorization': 'Bearer good-token'}, did_exc=ValueError('x'))
+        self.assertEqual(handler('abc')[1], 400)
+
+    def test_route_declaration(self):
+        src = read(os.path.join(GUI, 'modules', 'api', 'api_routes.py'))
+        self.assertRegex(src, r'@api\.route\("/api/v1/reputation/<tn>", methods=\[\'GET\'\]\)\n@api_security\n')
 
 
 class Warm(Base):
