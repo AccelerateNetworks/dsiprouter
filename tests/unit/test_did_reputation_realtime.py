@@ -106,6 +106,8 @@ class Config(unittest.TestCase):
         self.assertIn('blk_id=$var(blk_id)', body)   # logged for redress inquiries
         self.assertIn('$var(fr_code) = 603;', body)
         self.assertIn('resetflag(FLT_ACC);', body)       # a blocked suspended call leaves no acc row
+        self.assertLess(body.index('resetflag(FLT_ACCMISSED);'), body.index('t_flush_flags();'))
+        self.assertLess(body.index('t_flush_flags();'), body.index('route(FINAL_REPLY);'))
         self.assertIn('$var(fr_text) = "Network Blocked";', body)
         self.assertIn('route(FINAL_REPLY);', body)
         self.assertIn('exit;', body)
@@ -257,15 +259,33 @@ class Config(unittest.TestCase):
                    'src_gwtype', 'src_msteams_domain')
     CARRIED_XAVU = (('src_call_settings', 'limit'), ('src_call_settings', 'timeout'))
 
-    def test_dlg_var_and_xavu_carry_and_restore(self):
+    def test_xavu_carry_and_restore(self):
         lk, rp = self.lookup_body(), self.reply_body()
-        for v in self.CARRIED_DLG:
-            self.assertIn('$avp(didrep_c_dv_%s) = $dlg_var(%s);' % (v, v), lk, v)
-            self.assertIn('$dlg_var(%s) = $avp(didrep_c_dv_%s);' % (v, v), rp, v)
-            self.assertIn('if ($avp(didrep_c_dv_%s) != $null)' % v, rp, v)   # null is not ""
         for g, f in self.CARRIED_XAVU:
             self.assertIn('$avp(didrep_c_xu_%s_%s) = $xavu(%s=>%s);' % (g, f, g, f), lk)
             self.assertIn('$xavu(%s=>%s) = $avp(didrep_c_xu_%s_%s);' % (g, f, g, f), rp)
+
+    def test_dlg_vars_bridged_by_avp_and_written_after_setup_dialog(self):
+        """A $dlg_var() can be neither read nor written before dlg_manage():
+        carrying it inside the lookup route (both ends before SETUP_DIALOG) is a
+        no-op. SET_CALLSRC_INFO mirrors each value in an AVP and
+        PERSIST_SRC_DLGVARS writes the dialog var after SETUP_DIALOG."""
+        lk, rp = self.lookup_body(), self.reply_body()
+        self.assertNotRegex(lk, r'\$dlg_var\(\w+\)')
+        self.assertNotRegex(rp, r'\$dlg_var\(\w+\)')
+        sbc = preprocess_roles(self.cfg, 'SBC')
+        src = slice_route(sbc, 'SET_CALLSRC_INFO')
+        persist = slice_route(sbc, 'PERSIST_SRC_DLGVARS')
+        for v in self.CARRIED_DLG:
+            self.assertIn('$avp(pending_%s) = ' % v, src, v)
+            self.assertIn('$dlg_var(%s) = $avp(pending_%s);' % (v, v), persist, v)
+            self.assertIn('if ($avp(pending_%s) != $null)' % v, persist, v)   # null is not ""
+        self.assertIn('$avp(didrep_tm) != 1', persist)
+        nh = slice_route(sbc, 'NEXTHOP')
+        i = nh.index('route(PERSIST_SRC_DLGVARS);')
+        self.assertEqual(nh[:i].rstrip().split('\n')[-1].strip(), 'route(SETUP_DIALOG);')
+        # LCR keeps its own bridge untouched
+        self.assertNotIn('$dlg_var(', slice_route(preprocess_roles(self.cfg, 'LCR'), 'PERSIST_SRC_DLGVARS'))
 
     def test_carry_list_covers_every_var_set_before_and_read_after(self):
         """Audit: every $var(), $dlg_var() and $xavu() that a route which only
@@ -308,9 +328,13 @@ class Config(unittest.TestCase):
         dlg_w = {m for r in pre for m in re.findall(r'\$dlg_var\((\w+)\)\s*=[^=~]', routes[r])}
         dlg_r = {m for r in post for m in re.findall(r'\$dlg_var\((\w+)\)', routes[r])}
         self.assertTrue({'src_gwgroupid', 'src_gwid', 'src_oruri'} <= dlg_w, dlg_w)
-        self.assertLessEqual(dlg_w & dlg_r, set(self.CARRIED_DLG), (dlg_w & dlg_r) - set(self.CARRIED_DLG))
-        # every dlg_var a pre-only route writes is carried, read later or not
-        self.assertLessEqual(dlg_w, set(self.CARRIED_DLG), dlg_w - set(self.CARRIED_DLG))
+        # every dlg_var a pre-only route writes has an AVP mirror written back after
+        # SETUP_DIALOG (a carry inside the lookup route would run before dlg_manage())
+        mirrored = set(re.findall(r'\$avp\(pending_(\w+)\) = ', routes['SET_CALLSRC_INFO']))
+        restored = set(re.findall(r'\$dlg_var\((\w+)\) = \$avp\(pending_', routes['PERSIST_SRC_DLGVARS']))
+        self.assertLessEqual(dlg_w, mirrored, dlg_w - mirrored)
+        self.assertLessEqual(dlg_w, restored, dlg_w - restored)
+        self.assertNotIn('$dlg_var(', routes['DID_REPUTATION_LOOKUP'] + routes['DID_REPUTATION_REPLY'])
 
         # $xavu(): same
         xu_w = {m for r in pre for m in re.findall(r'\$xavu\((\w+=>\w+)\)\s*=[^=~]', routes[r])}
@@ -354,7 +378,7 @@ class Config(unittest.TestCase):
         body = extract_route(self.cfg, 'FINAL_REPLY')
         # Kamailio 5.8 will not convert a string PV to the integer code
         self.assertIn('$var(fr_code_int) = $(var(fr_code){s.int});', body)
-        self.assertRegex(body, r'\$avp\(didrep_tm\) == 1\) \{\s*t_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
+        self.assertRegex(body, r'\$avp\(didrep_tm\) == 1 \|\| isflagset\(FLT_FAILOVER\)\) \{\s*t_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
         self.assertRegex(body, r'else \{\s*sl_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
         # tm flag is set as soon as the transaction exists, before any failure path
         lk = self.lookup_body()
@@ -388,7 +412,13 @@ class Config(unittest.TestCase):
         self.assertLess(lk.index('route(ENRICH_CARRIER_INBOUND);'), lk.index('t_newtran()'))
         self.assertIn('$avp(didrep_enriched) = 1;', lk)
         cnam = slice_route(sbc, 'CNAM_LOOKUP_PBX_SINCH')
-        self.assertRegex(cnam, r'\$avp\(didrep_tm\) == \$null\) \{\s*if \(!msg_apply_changes\(\)\)')
+        self.assertRegex(cnam, r'\$avp\(didrep_tm\) == 1\) \{[^}]*\$avp\(cnam_display\) = \$var\(cnam_name\);\s*\}\s*else \{\s*\$fn = [^\n]*\n\s*if \(!msg_apply_changes\(\)\)')
+        # resumed call: the name goes on every branch, and never on top of STIR's From lump
+        br = sbc[sbc.index('\nbranch_route[MANAGE_BRANCH] {'):]
+        br = br[:br.index('\n}')]
+        self.assertRegex(br, r'\$avp\(cnam_display\) != \$null\) \{\s*if \(\$avp\(stir_from_replaced\) == 1\) \{[^}]*\}\s*else \{\s*\$fn = ')
+        stir = extract_route(self.ss_sbc, 'STIRSHAKEN_INBOUND')
+        self.assertEqual(stir.count('$avp(stir_from_replaced) = 1;'), 2)   # verified and invalid branches
 
     def test_calltype_set_before_the_transaction_for_acc(self):
         lk = self.lookup_body()
@@ -745,6 +775,50 @@ class Service(unittest.TestCase):
         for t in threads:
             t.join(10)
         self.assertEqual(sorted(out), [200, 200])
+
+    def test_none_or_empty_expected_token_never_authenticates(self):
+        for tok in (None, '', b'bytes'):
+            port = self.serve(lambda tn: {'verdict': 'clean'}, token=tok)
+            self.assertEqual(self.get(port, auth='Bearer None')[0], 401)
+            self.assertEqual(self.get(port, auth='Bearer ')[0], 401)
+            self.assertEqual(self.get(port, auth="Bearer b'bytes'")[0], 401)
+
+    def test_start_refuses_without_a_token(self):
+        src = read(os.path.join(GUI, 'didrep_service.py'))
+        self.assertIn("refusing to start", src)
+        self.assertLess(src.index('refusing to start'), src.index("ReputationServer(('127.0.0.1'"))
+
+    def test_stalled_client_is_dropped_by_the_socket_timeout(self):
+        self.assertEqual(self.mod.Handler.timeout, self.mod.SOCKET_TIMEOUT)
+        self.assertLessEqual(self.mod.SOCKET_TIMEOUT, 10)
+
+    def test_client_that_hangs_up_is_not_an_error(self):
+        class Boom:
+            def write(self, data):
+                raise BrokenPipeError()
+        h = self.mod.Handler.__new__(self.mod.Handler)
+        h.wfile = Boom()
+        h.close_connection = False
+        h.send_response = lambda *a, **k: None
+        h.send_header = lambda *a, **k: None
+        h.end_headers = lambda: (_ for _ in ()).throw(ConnectionResetError())
+        h._send(200, {})          # must not raise
+        self.assertTrue(h.close_connection)
+
+    def test_open_connections_are_capped_at_accept(self):
+        import socket
+        import time
+        port = self.serve(lambda tn: {'verdict': 'clean'}, max_inflight=1)   # CONNS_PER_SLOT connections
+        held = [socket.create_connection(('127.0.0.1', port)) for _ in range(self.mod.CONNS_PER_SLOT)]
+        try:
+            time.sleep(0.3)
+            extra = socket.create_connection(('127.0.0.1', port))
+            extra.settimeout(5)
+            self.assertEqual(extra.recv(1), b'')     # closed at accept: no thread, no answer
+            extra.close()
+        finally:
+            for c in held:
+                c.close()
 
     def test_binds_loopback_only_and_is_a_systemd_unit(self):
         src = read(os.path.join(GUI, 'didrep_service.py'))
