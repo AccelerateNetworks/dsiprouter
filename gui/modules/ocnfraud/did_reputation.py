@@ -328,6 +328,8 @@ def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False):
         previous = get_cached(orig_tn)
         if previous is not None and not previous['lookup_error']:
             previous['refresh_error'] = str(ex)[:255]
+            if isinstance(ex, GlobalLookupError):
+                previous['global_error'] = True   # warm() stops on it, as for a fresh row
             return previous
         row = _error_row(orig_tn, ex)
         if isinstance(ex, GlobalLookupError):
@@ -345,6 +347,11 @@ def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False):
     with connection() as conn:
         with conn.cursor() as cur:
             cur.execute(UPSERT_SQL, row)
+
+    if force:
+        # a deliberate refresh (CLI, /ocnfraud/did-lookup) should reach Kamailio
+        # now rather than whenever the cron job next learns something
+        reload_htables()
 
     return get_cached(orig_tn)
 
@@ -406,6 +413,10 @@ def warm(tns, max_age_days=CACHE_MAX_AGE_DAYS, limit=None):
         return 0, 0, 0
 
     keys = list(dict.fromkeys(k for k in (normalize_tn(t) for t in tns) if k))
+    # an allowlisted number is one an operator cleared: never buy it again
+    # (the allowlist table may not exist on a host without the reputation views)
+    allowed = allowlisted(keys)
+    keys = [k for k in keys if k not in allowed]
     fresh = set()
     if keys:
         with connection() as conn:
@@ -426,7 +437,9 @@ def warm(tns, max_age_days=CACHE_MAX_AGE_DAYS, limit=None):
         row = lookup(orig_tn, max_age_days=max_age_days)
         if row is None:
             continue
-        if row.get('lookup_error'):
+        # refresh_error: a stale row whose re-read failed comes back as the old
+        # reading with lookup_error empty -- still a failure, not a lookup
+        if row.get('lookup_error') or row.get('refresh_error'):
             failed += 1
             # A bad key or an empty account fails identically for every number,
             # so continuing would make one pointless request per number on the
@@ -450,36 +463,123 @@ def warm(tns, max_age_days=CACHE_MAX_AGE_DAYS, limit=None):
 # never-seen number is therefore not blocked; every later one is.
 INBOUND_WINDOW_MINUTES = 15
 INBOUND_PER_RUN = 60
-DAILY_CAP_DEFAULT = 300   # credits/day; DID_REPUTATION_DAILY_CAP in settings.py
+# CallerAPI is a monthly plan (credits per month), so the budget is monthly. The
+# daily soft max only keeps one bad day (a traffic spike or a scan of random
+# numbers) from burning the month: by default 3x an even daily share.
+MONTHLY_BUDGET_DEFAULT = 20000   # DID_REPUTATION_MONTHLY_BUDGET in settings.py
+DAILY_SOFT_MAX_FACTOR = 3
+DID_REPUTATION_HTABLES = ('didrep', 'didname', 'didrepallow')
 
 
-def daily_cap():
+def reload_htables():
+    """Reload every Kamailio htable fed by the reputation cache, each on its
+    own so one failure cannot skip the rest. Returns True if all reloaded."""
+    ok = True
     try:
-        return max(0, int(getattr(settings, 'DID_REPUTATION_DAILY_CAP', DAILY_CAP_DEFAULT)))
+        from .htable_reload import reload_htable
+    except Exception as ex:
+        sys.stderr.write(f'did_reputation: htable reload unavailable: {ex}\n')
+        return False
+    for name in DID_REPUTATION_HTABLES:
+        try:
+            reload_htable(name)
+        except Exception as ex:
+            ok = False
+            sys.stderr.write(f'did_reputation: reload of htable {name} failed: {ex}\n')
+    return ok
+
+
+def _days_in_month(now=None):
+    now = now or datetime.now()
+    nxt = datetime(now.year + (now.month == 12), now.month % 12 + 1, 1)
+    return (nxt - datetime(now.year, now.month, 1)).days
+
+
+def monthly_budget():
+    try:
+        return max(0, int(getattr(settings, 'DID_REPUTATION_MONTHLY_BUDGET', MONTHLY_BUDGET_DEFAULT)))
     except (TypeError, ValueError):
-        return DAILY_CAP_DEFAULT
+        return MONTHLY_BUDGET_DEFAULT
+
+
+def daily_soft_max(now=None):
+    """Most lookups one day may spend: DID_REPUTATION_DAILY_SOFT_MAX, else
+    3x the even daily share of this month's budget."""
+    configured_max = getattr(settings, 'DID_REPUTATION_DAILY_SOFT_MAX', None)
+    if configured_max is not None:
+        try:
+            return max(0, int(configured_max))
+        except (TypeError, ValueError):
+            pass
+    return int(monthly_budget() / _days_in_month(now) * DAILY_SOFT_MAX_FACTOR)
+
+
+def _count_since(cur, since_sql):
+    # looked_up_at is compared bare against a constant so its index can be used
+    cur.execute("SELECT COUNT(*) AS n FROM dsip_did_reputation_cache "
+                "WHERE looked_up_at >= " + since_sql)
+    return int(cur.fetchone()['n'])
 
 
 def lookups_today():
-    """Rows read from CallerAPI since midnight: the credits already spent today
-    (a number re-read twice in one day counts once, so this can only undercount
-    by re-reads, which warm() never does inside the cache's freshness window)."""
+    """Rows read from CallerAPI since midnight (a number re-read twice in one
+    day counts once, so this can only undercount by re-reads, which warm()
+    never does inside the cache's freshness window)."""
     with connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM dsip_did_reputation_cache "
-                        "WHERE looked_up_at >= CURDATE()")
-            return int(cur.fetchone()['n'])
+            return _count_since(cur, "CURDATE()")
+
+
+def lookups_this_month():
+    """Credits spent since the 1st of the current month."""
+    with connection() as conn:
+        with conn.cursor() as cur:
+            return _count_since(cur, "DATE_FORMAT(CURDATE(), '%Y-%m-01')")
+
+
+def run_allowance(per_run):
+    """How many lookups one automated run may spend: the per-run cap, what is
+    left of the monthly budget, and what is left of today's soft max."""
+    remaining = monthly_budget() - lookups_this_month()
+    headroom = daily_soft_max() - lookups_today()
+    return max(0, min(int(per_run), remaining, headroom)), max(0, remaining)
+
+
+def allowlisted(keys):
+    """The subset of `keys` on the operator allowlist (dsip_did_reputation_allow)."""
+    keys = list(keys)
+    if not keys:
+        return set()
+    try:
+        with connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT orig_tn FROM dsip_did_reputation_allow WHERE orig_tn IN %(tns)s",
+                            {'tns': tuple(keys)})
+                return {r['orig_tn'] for r in cur.fetchall()}
+    except Exception as ex:
+        # table not created yet: nothing is allowlisted
+        sys.stderr.write(f'did_reputation: allowlist unavailable: {ex}\n')
+        return set()
 
 
 def recent_inbound_callers(minutes=INBOUND_WINDOW_MINUTES):
-    """Caller IDs of inbound INVITEs in the last `minutes`, newest first."""
+    """Caller IDs of inbound INVITEs in the last `minutes`, newest first --
+    answered calls (acc) and unanswered ones (missed_calls: ring-no-answer,
+    cancelled, rejected), since a robocall is mostly the latter. Both filter on
+    a bare time column so idx_didrep_recent (kamailio/defaults/
+    dsip_did_reputation_views.sql) can range-scan."""
     with connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT src_user, MAX(time) AS t FROM acc "
+                "SELECT src_user, MAX(t) AS t FROM ("
+                "SELECT src_user, time AS t FROM acc "
                 "WHERE method = 'INVITE' AND calltype = 'inbound' "
                 "AND time >= NOW() - INTERVAL %(m)s MINUTE "
-                "GROUP BY src_user ORDER BY t DESC",
+                "UNION ALL "
+                "SELECT src_user, time AS t FROM missed_calls "
+                "WHERE method = 'INVITE' AND calltype = 'inbound' "
+                "AND time >= NOW() - INTERVAL %(m)s MINUTE"
+                ") u GROUP BY src_user ORDER BY t DESC",
                 {'m': int(minutes)},
             )
             rows = cur.fetchall()
@@ -487,15 +587,15 @@ def recent_inbound_callers(minutes=INBOUND_WINDOW_MINUTES):
 
 
 def warm_inbound(minutes=INBOUND_WINDOW_MINUTES, per_run=INBOUND_PER_RUN):
-    """Look up new inbound callers within today's credit budget.
-    Returns (looked_up, failed, skipped, budget_left_before_run)."""
+    """Look up new inbound callers within the monthly budget.
+    Returns (looked_up, failed, skipped, month_budget_left_before_run)."""
     if not configured():
         return 0, 0, 0, 0
-    budget = max(0, daily_cap() - lookups_today())
-    if budget == 0:
-        return 0, 0, 0, 0
-    looked_up, failed, skipped = warm(recent_inbound_callers(minutes), limit=min(per_run, budget))
-    return looked_up, failed, skipped, budget
+    allowance, remaining = run_allowance(per_run)
+    if allowance == 0:
+        return 0, 0, 0, remaining
+    looked_up, failed, skipped = warm(recent_inbound_callers(minutes), limit=allowance)
+    return looked_up, failed, skipped, remaining
 
 
 if __name__ == '__main__':
