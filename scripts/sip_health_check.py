@@ -66,8 +66,12 @@ class Metrics:
         return str(v).replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
 
     def render(self):
-        out, seen = [], set()
+        out, seen, series = [], set(), set()
         for name, labels, value in sorted(self._samples, key=lambda s: s[0]):
+            key = (name, tuple(sorted(labels.items())))
+            if key in series:      # node_exporter rejects the whole file on a duplicate series
+                continue
+            series.add(key)
             if name not in seen:
                 seen.add(name)
                 if name in self._help:
@@ -141,16 +145,11 @@ def parse_dispatcher_list(text):
 
 
 def dest_state(flags):
-    f = flags.upper()
-    if 'D' in f:
-        return 'disabled'
-    if 'I' in f:
-        return 'inactive'
-    if 'P' in f:
-        return 'probing'
-    if 'A' in f:
-        return 'active'
-    return 'inactive'
+    """Primary state is the FIRST flag: A active, I inactive, T trying (failing, not yet
+    inactive), D disabled, P probing. The rest are modifiers: with ds_probing_mode 3 a
+    healthy keepalive gateway reads AP (or AX), so a trailing P/X must not change it."""
+    f = flags.upper()[:1]
+    return {'A': 'active', 'D': 'disabled', 'I': 'inactive', 'T': 'probing', 'P': 'probing'}.get(f, 'inactive')
 
 
 def uri_host(uri):
@@ -195,7 +194,7 @@ def check_dispatcher(args, m):
         st = dest_state(d['flags'])
         sets.setdefault(d['set'], {'active': 0, 'inactive': 0, 'probing': 0, 'disabled': 0})[st] += 1
         flagcount[d['flags']] = flagcount.get(d['flags'], 0) + 1
-        lab = {'set': d['set'], 'dest': uri_host(d['uri'])}
+        lab = {'set': d['set'], 'dest': d['uri']}   # full URI: two ports/transports on one host stay distinct
         if d['latency_avg'] is not None:
             m.add('callpipe_dispatcher_latency_avg_ms', d['latency_avg'], lab,
                   'Average OPTIONS ping latency to the destination (ds_ping_latency_stats)')
@@ -209,7 +208,7 @@ def check_dispatcher(args, m):
         if c['active'] == 0 and sid not in ignore and sum(c.values()) > c['disabled']:
             bad.append(sid)
     for fl, n in sorted(flagcount.items()):
-        m.add('callpipe_dispatcher_flags', n, {'flags': fl}, 'Dispatcher destinations by raw flags (AX = active)')
+        m.add('callpipe_dispatcher_flags', n, {'flags': fl}, 'Dispatcher destinations by raw flags (A* = active)')
     total_active = sum(c['active'] for c in sets.values())
     msg = f'{total_active}/{len(dests)} active in {len(sets)} sets'
     if bad:
@@ -417,6 +416,25 @@ TLS_PEER_REJECT = ('CERTIFICATE_REQUIRED', 'certificate required', 'BAD_CERTIFIC
                    'UNKNOWN_CA', 'unknown ca', 'HANDSHAKE_FAILURE')
 
 
+def is_ip_literal(host):
+    try:
+        socket.inet_pton(socket.AF_INET6 if ':' in host else socket.AF_INET, host)
+        return True
+    except OSError:
+        return False
+
+
+def split_hostport(text, default_port):
+    """'host', 'host:port', '[v6]', '[v6]:port', bare 'v6::addr' -> (host, port)."""
+    m = re.match(r'^\[([^\]]+)\](?::(\d+))?$', text)
+    if m:
+        return m.group(1), int(m.group(2) or default_port)
+    if text.count(':') == 1:
+        h, _, p = text.partition(':')
+        return h, int(p)
+    return text, default_port
+
+
 def tls_peer_rejected(exc):
     """True if the TLS peer is alive but refused us (e.g. mandatory client cert)."""
     return isinstance(exc, ssl.SSLError) and any(t in str(exc) for t in TLS_PEER_REJECT)
@@ -451,19 +469,25 @@ def sip_options(proto, host, port, timeout=3.0, tls_cert=None, tls_key=None):
             ctx.verify_mode = ssl.CERT_NONE
             if tls_cert:
                 ctx.load_cert_chain(tls_cert, tls_key or None)
-            s = ctx.wrap_socket(s, server_hostname=host if ':' not in host else None)
+            s = ctx.wrap_socket(s, server_hostname=None if is_ip_literal(host) else host)
         lip, lport = s.getsockname()[:2]
         s.sendall(build_options(host, port, proto, lip, lport))
         buf = b''
-        while b'\r\n\r\n' not in buf:
-            chunk = s.recv(65535)
-            if not chunk:
-                break
-            buf += chunk
-        code = parse_status(buf)
-        if code is None:
-            raise ValueError('no SIP status line')
-        return code, time.monotonic() - t0
+        while True:
+            while b'\r\n\r\n' not in buf:
+                chunk = s.recv(65535)
+                if not chunk:
+                    raise ValueError('connection closed before a final response')
+                buf += chunk
+            code = parse_status(buf)
+            if code is None:
+                raise ValueError('no SIP status line')
+            if code >= 200:
+                return code, time.monotonic() - t0
+            # 1xx: drop it (headers + Content-Length body) and wait for the final answer
+            head, _, rest = buf.partition(b'\r\n\r\n')
+            cl = re.search(rb'(?im)^(?:Content-Length|l):\s*(\d+)', head)
+            buf = rest[int(cl.group(1)) if cl else 0:]
     finally:
         s.close()
 
@@ -513,6 +537,8 @@ def check_sip(args, m):
 def digest_header(user, pw, method, uri, challenge):
     """RFC 2617 MD5 digest from a 401/407 challenge line value."""
     p = dict(re.findall(r'(\w+)="?([^",]*)"?', challenge))
+    if not p.get('nonce'):
+        raise ValueError('digest challenge without a nonce')
     ha1 = hashlib.md5(f'{user}:{p.get("realm", "")}:{pw}'.encode()).hexdigest()
     ha2 = hashlib.md5(f'{method}:{uri}'.encode()).hexdigest()
     if 'qop' in p:
@@ -530,104 +556,189 @@ def _hdr(data, name):
     return m.group(1).decode() if m else ''
 
 
+def _all_hdrs(data, name):
+    return [m.decode().strip() for m in re.findall(rb'(?im)^' + name + rb':\s*(.+?)\r?$', data)]
+
+
+def _uri_of(value):
+    m = re.search(r'<([^>]+)>', value)
+    return m.group(1) if m else value.split(';')[0].strip()
+
+
+def _tag(value):
+    m = re.search(r';tag=([^;>\s]+)', value)
+    return m.group(1) if m else ''
+
+
 def synthetic_call(via_host, via_port, to_num, from_user, user=None, pw=None, ring_wait=20.0):
     """One INVITE over UDP. Returns dict(result, final_code, pdd).
 
-    result: ringing (CANCELled before answer) | answered (ACK+BYE sent, may be
-    billed) | rejected | timeout | error."""
+    result: ringing (CANCELled, call ended unanswered) | answered (a 2xx arrived: it
+    was ACKed and BYEd at once, may be billed) | rejected | timeout | error.
+
+    Never leaves a call up: any 2xx to the INVITE, whenever it arrives (also after
+    our CANCEL, or when ring_wait expires), is ACKed and ended with a BYE routed over
+    the dialog's Record-Route set to the peer's Contact. A ring_wait expiry after a
+    1xx sends CANCEL as well."""
     fam = socket.AF_INET6 if ':' in via_host else socket.AF_INET
     s = socket.socket(fam, socket.SOCK_DGRAM)
-    s.settimeout(2.0)
+    s.settimeout(1.0)
     s.connect((via_host, via_port))
     lip, lport = s.getsockname()[:2]
     lh = f'[{lip}]' if ':' in lip else lip
     h = f'[{via_host}]' if ':' in via_host else via_host
     call_id = f'hc-{secrets.token_hex(8)}@{lip}'
     ftag = secrets.token_hex(4)
-    ruri = f'sip:{to_num}@{h}:{via_port}'
+    ruri0 = f'sip:{to_num}@{h}:{via_port}'
     sdp = ('v=0\r\no=hc 1 1 IN IP4 127.0.0.1\r\ns=hc\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n'
            'm=audio 40000 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n'
            'a=sendrecv\r\n')
 
-    def msg(method, cseq, branch, to_tag='', extra='', body='', ctype=''):
+    def msg(method, ruri, cseq, branch, to_tag='', routes=(), extra='', body='', ctype=''):
         to = f'<sip:{to_num}@{h}:{via_port}>' + (f';tag={to_tag}' if to_tag else '')
+        rt = ''.join(f'Route: {r}\r\n' for r in routes)
         return (f'{method} {ruri} SIP/2.0\r\nVia: SIP/2.0/UDP {lh}:{lport};branch={branch};rport\r\n'
-                f'Max-Forwards: 5\r\nFrom: <sip:{from_user}@{lh}>;tag={ftag}\r\nTo: {to}\r\n'
+                f'Max-Forwards: 5\r\n{rt}From: <sip:{from_user}@{lh}>;tag={ftag}\r\nTo: {to}\r\n'
                 f'Call-ID: {call_id}\r\nCSeq: {cseq} {method}\r\nContact: <sip:{from_user}@{lh}:{lport}>\r\n'
                 f'User-Agent: callpipe-health\r\n{extra}'
                 + (f'Content-Type: {ctype}\r\n' if ctype else '')
                 + f'Content-Length: {len(body)}\r\n\r\n{body}').encode()
 
-    t0 = time.monotonic()
-    cseq, branch = 1, 'z9hG4bK' + secrets.token_hex(6)
-    invite = msg('INVITE', cseq, branch, body=sdp, ctype='application/sdp')
-    sent_auth = False
+    def bra():
+        return 'z9hG4bK' + secrets.token_hex(6)
+
+    state = {'cseq': 1, 'branch': bra(), 'sent_cancel': False, 'ended': False}
     res = {'result': 'timeout', 'final_code': 0, 'pdd': 0.0}
+    t0 = time.monotonic()
+
+    def recv_ours():
+        """next datagram of our dialog as (data, status, cseq_method) or None on timeout"""
+        try:
+            data = s.recv(65535)
+        except socket.timeout:
+            return None
+        if _hdr(data, b'Call-ID') != call_id:
+            return ('skip', None, '')
+        mm = re.search(r'\d+\s+(\w+)', _hdr(data, b'CSeq'))
+        return (data, parse_status(data), mm.group(1) if mm else '')
+
+    def end_answered(data):
+        """ACK the 2xx and BYE it through the route set; retry BYE until 200/481."""
+        to_tag = _tag(_hdr(data, b'To'))
+        contact = _uri_of(_hdr(data, b'Contact')) or ruri0
+        # a Record-Route header may carry several comma separated entries
+        flat = []
+        for rr in _all_hdrs(data, b'Record-Route'):
+            flat += [x.strip() for x in re.findall(r'<[^>]+>(?:;[^,]*)?', rr)]
+        routes = list(reversed(flat))
+        s.send(msg('ACK', contact, state['cseq'], bra(), to_tag, routes))
+        bye_cseq = state['cseq'] + 1
+        bye_branch = bra()
+        for _ in range(4):
+            s.send(msg('BYE', contact, bye_cseq, bye_branch, to_tag, routes))
+            end = time.monotonic() + 2
+            while time.monotonic() < end:
+                r = recv_ours()
+                if r is None:
+                    break
+                d2, code2, meth = r
+                if d2 == 'skip':
+                    continue
+                if meth == 'BYE' and code2 is not None and code2 >= 200:
+                    state['ended'] = True
+                    return
+                if meth == 'INVITE' and code2 is not None and 200 <= code2 < 300:
+                    s.send(msg('ACK', contact, state['cseq'], bra(), to_tag, routes))   # 2xx retransmit
+        state['ended'] = False
+
+    def answered(data, code):
+        res.update(result='answered', final_code=code, pdd=res['pdd'] or time.monotonic() - t0)
+        end_answered(data)
+        return res
+
+    def do_cancel():
+        s.send(msg('CANCEL', ruri0, state['cseq'], state['branch']))
+        state['sent_cancel'] = True
+
+    invite = msg('INVITE', ruri0, state['cseq'], state['branch'], body=sdp, ctype='application/sdp')
+    sent_auth = False
+    got_1xx = False
     try:
         s.send(invite)
         deadline = t0 + ring_wait
-        while time.monotonic() < deadline:
-            try:
-                data = s.recv(65535)
-            except socket.timeout:
-                s.send(invite)   # UDP retransmit
+        cancel_deadline = None
+        last_tx = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if cancel_deadline is None and now >= deadline:
+                if got_1xx or res['final_code'] == 0:
+                    do_cancel()
+                    last_tx = now
+                cancel_deadline = now + 6
+            if cancel_deadline is not None and now >= cancel_deadline:
+                break
+            r = recv_ours()
+            if r is None:
+                # UDP retransmits: INVITE until any 1xx, CANCEL until its answer
+                if time.monotonic() - last_tx >= 2:
+                    if state['sent_cancel']:
+                        do_cancel()
+                    elif not got_1xx:
+                        s.send(invite)
+                    last_tx = time.monotonic()
                 continue
-            if _hdr(data, b'Call-ID') != call_id:
+            data, code, meth = r
+            if data == 'skip' or code is None:
                 continue
-            code = parse_status(data)
-            if code is None:
+            if meth == 'CANCEL':
+                continue     # 200 to CANCEL: keep waiting for 487 / a racing 200
+            if meth != 'INVITE':
                 continue
-            if code == 100:
+            if code < 200:
+                got_1xx = True
+                if code in (180, 183) and not state['sent_cancel']:
+                    res.update(result='ringing', final_code=code, pdd=time.monotonic() - t0)
+                    do_cancel()
+                    last_tx = time.monotonic()
+                    cancel_deadline = time.monotonic() + 6
                 continue
-            to_tag = re.search(r';tag=([^;>\s]+)', _hdr(data, b'To'))
-            to_tag = to_tag.group(1) if to_tag else ''
-            if code in (180, 183):
-                res.update(result='ringing', final_code=code, pdd=time.monotonic() - t0)
-                s.send(msg('CANCEL', cseq, branch))
-                end = time.monotonic() + 4
-                while time.monotonic() < end:     # absorb 200/487, ACK the 487
-                    try:
-                        d2 = s.recv(65535)
-                    except socket.timeout:
-                        break
-                    if parse_status(d2) == 487 and _hdr(d2, b'Call-ID') == call_id:
-                        tag2 = re.search(r';tag=([^;>\s]+)', _hdr(d2, b'To'))
-                        s.send(msg('ACK', cseq, branch, to_tag=tag2.group(1) if tag2 else ''))
-                        break
-                return res
-            if code in (401, 407) and user and pw and not sent_auth:
-                s.send(msg('ACK', cseq, branch, to_tag=to_tag))
+            if 200 <= code < 300:
+                return answered(data, code)
+            to_tag = _tag(_hdr(data, b'To'))
+            if code in (401, 407) and user and pw and not sent_auth and not state['sent_cancel']:
+                s.send(msg('ACK', ruri0, state['cseq'], state['branch'], to_tag))
                 chal = _hdr(data, b'WWW-Authenticate' if code == 401 else b'Proxy-Authenticate')
                 hn = 'Authorization' if code == 401 else 'Proxy-Authorization'
-                cseq += 1
-                branch = 'z9hG4bK' + secrets.token_hex(6)
-                invite = msg('INVITE', cseq, branch, body=sdp, ctype='application/sdp',
-                             extra=f'{hn}: {digest_header(user, pw, "INVITE", ruri, chal)}\r\n')
+                state['cseq'] += 1
+                state['branch'] = bra()
+                invite = msg('INVITE', ruri0, state['cseq'], state['branch'], body=sdp, ctype='application/sdp',
+                             extra=f'{hn}: {digest_header(user, pw, "INVITE", ruri0, chal)}\r\n')
                 sent_auth = True
+                got_1xx = False
                 s.send(invite)
+                last_tx = time.monotonic()
                 continue
-            if code >= 200:
-                res['final_code'] = code
-                res['pdd'] = time.monotonic() - t0
-                if code < 300:
-                    s.send(msg('ACK', cseq, 'z9hG4bK' + secrets.token_hex(6), to_tag=to_tag))
-                    s.send(msg('BYE', cseq + 1, 'z9hG4bK' + secrets.token_hex(6), to_tag=to_tag))
-                    res['result'] = 'answered'
-                else:
-                    s.send(msg('ACK', cseq, branch, to_tag=to_tag))
-                    res['result'] = 'rejected'
-                return res
-    except OSError as e:
+            # final non-2xx (incl. 487 after our CANCEL): ACK it and stop
+            s.send(msg('ACK', ruri0, state['cseq'], state['branch'], to_tag))
+            if not state['sent_cancel']:     # a 487 to our own CANCEL keeps ringing/timeout
+                res.update(result='rejected', final_code=code, pdd=time.monotonic() - t0)
+            return res
+    except (OSError, ValueError) as e:
         res['result'] = 'error'
         res['error'] = str(e)
+        if state['sent_cancel'] is False and got_1xx:
+            try:
+                do_cancel()
+            except OSError:
+                pass
     finally:
         s.close()
     return res
 
 
 def check_synthetic(args, m):
-    host, _, port = args.call_via.partition(':')
-    r = synthetic_call(host, int(port or 5060), args.call_to, args.call_from,
+    host, port = split_hostport(args.call_via, 5060)
+    r = synthetic_call(host, port, args.call_to, args.call_from,
                        os.environ.get('HEALTH_SIP_USER'), os.environ.get('HEALTH_SIP_PASS'))
     lab = {'direction': args.call_direction}
     ok = r['result'] in ('ringing', 'answered')
