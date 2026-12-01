@@ -1,0 +1,20 @@
+# /etc/systemd/system/callpipe-health.service
+# Runs the host health checks and writes callpipe_health.prom for node_exporter's
+# textfile collector.  Exit status 1 = a check failed (the unit shows failed in
+# systemctl --failed; the metrics are still written, alerts use callpipe_health_check_ok).  Options go in /etc/default/callpipe-health, e.g.
+#   HEALTH_ARGS="--require-replication --ds-ignore-sets 99"
+# The synthetic call is never enabled here; it needs explicit flags by hand.
+
+[Unit]
+Description=SIP host health checks (Kamailio, RTPEngine, MariaDB, GUI, SIP OPTIONS)
+After=kamailio.service rtpengine.service mariadb.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/callpipe-health
+ExecStart=/usr/bin/python3 /opt/dsiprouter/scripts/sip_health_check.py $HEALTH_ARGS
+TimeoutStartSec=60
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes

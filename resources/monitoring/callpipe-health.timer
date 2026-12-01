@@ -1,0 +1,12 @@
+# /etc/systemd/system/callpipe-health.timer
+[Unit]
+Description=Run the SIP host health checks every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

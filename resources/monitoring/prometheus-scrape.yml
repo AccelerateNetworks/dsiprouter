@@ -1,0 +1,70 @@
+# Prometheus scrape-config snippet for the SIP hosts (LCR / SBC).
+# Merge under scrape_configs: in prometheus.yml.  Hostnames and IPs are placeholders.
+#
+# Transport: mutual TLS from the internal CA, the same pattern as an existing
+# node_exporter-over-mTLS job.  Every job carries a `sip_host` label so the Grafana
+# dashboard can join kamailio_*, rtpengine_*, node_* and callpipe_* series even
+# though they come from different ports.  The client cert/key paths are on the
+# Prometheus server.
+
+  # Kamailio (xhttp_prom) and RTPEngine, both behind the host nginx on 9105
+  - job_name: kamailio
+    scheme: https
+    metrics_path: /metrics/kamailio
+    tls_config: &sip_mtls
+      ca_file: /etc/step/ca.crt
+      cert_file: /etc/step/prometheus.example.net.crt
+      key_file: /etc/step/prometheus.example.net.key
+    static_configs:
+      - targets: ['lcr.example.net:9105']
+        labels: {sip_host: lcr, role: lcr}
+      - targets: ['sbc.example.net:9105']
+        labels: {sip_host: sbc, role: sbc}
+
+  - job_name: rtpengine
+    scheme: https
+    metrics_path: /metrics/rtpengine
+    tls_config: *sip_mtls
+    static_configs:
+      - targets: ['lcr.example.net:9105']
+        labels: {sip_host: lcr}
+      - targets: ['sbc.example.net:9105']
+        labels: {sip_host: sbc}
+
+  # node_exporter with the textfile collector: host metrics plus callpipe_health_*
+  - job_name: sip_node
+    scheme: https
+    tls_config: *sip_mtls
+    static_configs:
+      - targets: ['lcr.example.net:9100']
+        labels: {sip_host: lcr}
+      - targets: ['sbc.example.net:9100']
+        labels: {sip_host: sbc}
+
+  # mysqld_exporter (optional; the health script already covers liveness and replication)
+  - job_name: mariadb
+    scheme: https
+    tls_config: *sip_mtls
+    static_configs:
+      - targets: ['lcr.example.net:9104']
+        labels: {sip_host: lcr}
+      - targets: ['sbc.example.net:9104']
+        labels: {sip_host: sbc}
+
+  # Homer's heplify-server: bind PromAddr on a private address and put the same
+  # kind of mTLS proxy in front, or scrape over the private network
+  - job_name: heplify
+    static_configs:
+      - targets: ['homer.example.net:9066']
+        labels: {sip_host: homer}
+
+  # Black-box SIP-port TLS handshakes (module tls_connect already exists upstream)
+  - job_name: sip-tls
+    metrics_path: /probe
+    params: {module: [tls_connect]}
+    static_configs:
+      - targets: ['lcr.example.net:5061', 'sbc.example.net:5061']
+    relabel_configs:
+      - {source_labels: [__address__], target_label: __param_target}
+      - {source_labels: [__param_target], target_label: instance}
+      - {target_label: __address__, replacement: '127.0.0.1:9115'}
