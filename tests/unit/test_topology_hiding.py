@@ -1,7 +1,8 @@
 """Topology hiding toward carriers (WITH_TOPOLOGY_HIDING, topoh) and its audit
 line. Structural checks on the template and the rsyslog/logrotate files: the
-feature is off by default, hides only carrier destinations, keeps state out of
-the database and writes one compact JSON line per carrier-facing dialog."""
+feature is off by default, masks only messages the script tags for a carrier,
+keeps state out of the database and writes one compact JSON line per
+carrier-facing dialog."""
 import os
 import re
 import unittest
@@ -9,7 +10,7 @@ import unittest
 from _helpers import REPO, preprocess_roles, extract_route
 
 CFG = os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')
-RSYSLOG = os.path.join(REPO, 'resources', 'syslog', 'sip-topology-audit.conf')
+RSYSLOG = os.path.join(REPO, 'resources', 'syslog', '10-sip-topology-audit.conf')
 LOGROTATE = os.path.join(REPO, 'resources', 'logrotate', 'sip-topology-audit')
 DEFINE = 'WITH_TOPOLOGY_HIDING'
 
@@ -69,7 +70,9 @@ class TopologyHiding(unittest.TestCase):
                          len(re.findall(r'(?m)^#!endif\b', self.cfg)))
 
     def test_requires_ipauth(self):
-        self.assertRegex(self.cfg, r'#!ifndef WITH_IPAUTH\n#!error "WITH_TOPOLOGY_HIDING needs WITH_IPAUTH')
+        # #!error is ignored by 5.8.3, so the guard is a deliberate syntax error
+        self.assertRegex(self.cfg, r'#!ifndef WITH_IPAUTH\n(?:#.*\n)*WITH_TOPOLOGY_HIDING_needs_WITH_IPAUTH\w*\n#!endif')
+        self.assertNotIn('#!error', self.cfg)
 
     def test_topoh_not_topos(self):
         self.assertIn('loadmodule "topoh.so"', self.cfg)
@@ -79,40 +82,80 @@ class TopologyHiding(unittest.TestCase):
 
     def test_module_params(self):
         self.assertIn('modparam("topoh", "mask_key", "TOPOH_MASK_KEY")', self.cfg)
-        # only the real-message event route runs: msg-outgoing precedes cookie removal
-        self.assertIn('modparam("topoh", "event_mode", 2)', self.cfg)
-        self.assertNotIn('event_route[topoh:msg-outgoing]', self.cfg)
+        # no topoh event routes: a drop there leaks the TH: cookie header
+        self.assertIn('modparam("topoh", "event_mode", 0)', self.cfg)
+        self.assertNotRegex(self.cfg, r'(?m)^event_route\[topoh:')
         self.assertIn('modparam("topoh", "mask_callid", 0)', self.cfg)
-        # reachable Contact host, and a marker name phones do not send
-        self.assertIn('modparam("topoh", "mask_ip", "")', self.cfg)
+        # a "myself" mask address, so topoh can tell our r2=on Record-Routes apart
+        self.assertIn('modparam("topoh", "mask_ip", "EXTERNAL_IP_ADDR")', self.cfg)
         self.assertIn('modparam("topoh", "uparam_name", "tph")', self.cfg)
+        self.assertIn('modparam("topoh", "uri_prefix_checks", 0)', self.cfg)
 
-    def test_mask_key_is_only_a_placeholder(self):
-        keys = re.findall(r'(?m)^#!substdef "!TOPOH_MASK_KEY!(.*)!g"', self.cfg)
-        self.assertEqual(keys, ['CHANGE_ME_TOPOH_MASK_KEY'])
-        # a site value overrides it from kamailio_local.cfg
-        self.assertRegex(self.cfg, r'#!ifndef TOPOH_MASK_KEY\n#!substdef')
+    def test_mask_key_has_no_default(self):
+        self.assertNotRegex(self.cfg, r'(?m)^#!substdef "!TOPOH_MASK_KEY!')
+        self.assertRegex(self.cfg, r'#!ifndef TOPOH_MASK_KEY\n(?:#.*\n)*WITH_TOPOLOGY_HIDING_needs_TOPOH_MASK_KEY\w*\n#!endif')
+        self.assertNotIn('CHANGE_ME', self.cfg)
 
-    def test_event_route_masks_only_carrier_destinations(self):
-        body = extract_route(self.cfg, 'topoh:msg-sending')
-        # our own hosts, then anything that is not a carrier, then PBX/Teams: unmasked
-        drops = [m.start() for m in re.finditer(r'\bdrop;', body)]
-        self.assertEqual(len(drops), 3)
-        self.assertIn('is_myself("$sndto(ip)")', body)
-        self.assertRegex(body, r'!allow_address\(FLT_CARRIER, "\$sndto\(ip\)", "\$sndto\(port\)"\)')
-        self.assertIn('allow_address(FLT_PBX, "$sndto(ip)", "$sndto(port)")', body)
-        self.assertIn('allow_address(FLT_MSTEAMS, "$sndto(ip)", "$sndto(port)")', body)
-        # no path ends in an explicit "mask" decision: falling through masks
-        self.assertNotIn('return', body)
+    def test_only_tagged_messages_are_masked(self):
+        # every received request loses the TH cookie before routing
+        self.assertRegex(self.cfg, r'request_route \{\n#!ifdef WITH_TOPOLOGY_HIDING\n\troute\(TOPOH_STRIP\);')
+        self.assertRegex(extract_route(self.lcr, 'TOPOH_STRIP'), r'remove_hf\("TH"\);')
+        # requests are tagged in RELAY, right before t_relay
+        relay = extract_route(self.lcr, 'RELAY')
+        self.assertRegex(relay, r'route\(TOPOH_TAG_REQ\);\n#?!?e?n?d?i?f?\s*xlog\("L_INFO", "Attempting to route call')
+        self.assertLess(relay.index('route(TOPOH_TAG_REQ);'), relay.index('t_relay()'))
+        tag = extract_route(self.lcr, 'TOPOH_TAG_REQ')
+        self.assertIn('t_on_reply("TOPOH_REPLY");', tag)
+        self.assertIn('append_hf("TH: dch\\r\\n");', tag)
+        # a request from the carrier goes elsewhere: never tagged in-dialog
+        self.assertIn('isbflagset(FLB_SRC_CARRIER)', tag)
+        # replies: MANAGE_REPLY strips then tags; others strip only
+        for role in (self.lcr, self.sbc):
+            reply = extract_route(role, 'MANAGE_REPLY')
+            self.assertTrue(reply.index('route(TOPOH_REPLY_TAG);') < reply.index('route(TOPOH_AUDIT_REPLY);'))
+        rtag = extract_route(self.lcr, 'TOPOH_REPLY_TAG')
+        self.assertLess(rtag.index('remove_hf("TH");'), rtag.index('append_hf('))
+        self.assertIn('$dlg_var(th_rep) != "1"', rtag)
+        self.assertNotIn('append_hf', extract_route(self.lcr, 'TOPOH_REPLY'))
+        self.assertIn('remove_hf("TH");', extract_route(self.lcr, 'TOPOH_REPLY'))
+
+    def test_decide_skips_unproven_cases(self):
+        body = extract_route(self.lcr, 'TOPOH_DECIDE')
+        # exactly one carrier end
+        self.assertIn('if ($var(th_n) != 1) {', body)
+        # only Record-Route shapes 1 and 2
+        self.assertIn('$dlg_var(th_rr) != "1" && $dlg_var(th_rr) != "2"', body)
+        # Teams on either end
+        for word in ('FLB_SRC_MSTEAMS', 'FLB_DST_MSTEAMS', 'src_msteams_domain', 'dst_msteams_domain'):
+            self.assertIn(word, body)
+        # plain UDP carrier leg: masked Contact has no port/transport/scheme
+        self.assertIn('=~ "^sips:"', body)
+        self.assertIn('$var(th_t) != "udp"', body)
+        self.assertIn('$proto != "udp"', body)
+        # replies only with a single Record-Route
+        self.assertRegex(body, r'if \(\$dlg_var\(th_rr\) == "1"\) \{\s*\$dlg_var\(th_rep\) = "1";')
+
+    def test_record_route_shapes(self):
+        rr = extract_route(self.sbc, 'SET_RECORD_ROUTE')
+        self.assertEqual(re.findall(r'\$dlg_var\(th_rr\) = "(\d)";', rr), ['0', '1', '2', '2', '1'])
+        # the NLB, Teams, tunnel and TLS branches are the ones left at 0
+        for marker in ('OUTBOUND_NLB_FQDN', 'isbflagset(FLB_DST_MSTEAMS)', 'isbflagset(FLB_SRC_MSTEAMS)',
+                       '$proto == "tls"'):
+            seg = rr[rr.index(marker):]
+            seg = seg[:seg.index('\n\t}\n')]
+            self.assertNotIn('th_rr', seg, marker)
+        # th_rr 1 follows the single-Record-Route presets, 2 the r2=on pairs
+        for m in re.finditer(r'(record_route_preset\(("[^"]*")(?:, ("[^"]*"))?\);)\n#!ifdef WITH_TOPOLOGY_HIDING\n\s*\$dlg_var\(th_rr\) = "(\d)"', rr):
+            self.assertEqual(m.group(4), '2' if m.group(3) else '1', m.group(1))
 
     def test_no_per_message_or_database_cost(self):
-        for name in ('TOPOH_AUDIT_BRANCH', 'TOPOH_AUDIT_REPLY', 'TOPOH_AUDIT_LOG'):
+        for name in ('TOPOH_AUDIT_BRANCH', 'TOPOH_AUDIT_REPLY', 'TOPOH_AUDIT_LOG', 'TOPOH_DECIDE'):
             body = extract_route(self.lcr, name)
             self.assertNotRegex(body, r'sql_query|sql_xquery|acc_|db_')
         # the audit line is written once per dialog, from the dialog events only
         self.assertEqual(self.cfg.count('route(TOPOH_AUDIT_LOG);'), 2)
-        self.assertRegex(self.cfg, r'event_route\[dialog:end\] \{\n#!ifdef WITH_TOPOLOGY_HIDING\n[^}]*route\(TOPOH_AUDIT_LOG\);')
-        self.assertRegex(self.cfg, r'event_route\[dialog:failed\] \{[^}]*route\(TOPOH_AUDIT_LOG\);')
+        self.assertRegex(self.cfg, r'(?s)event_route\[dialog:end\] \{\n#!ifdef WITH_TOPOLOGY_HIDING\n.{0,400}?route\(TOPOH_AUDIT_LOG\);\n#!endif')
+        self.assertRegex(self.cfg, r'(?s)event_route\[dialog:failed\] \{.{0,300}?route\(TOPOH_AUDIT_LOG\);')
         self.assertEqual(len(re.findall(r'xlog\("LOG_LOCAL4"', self.cfg)), 1)
 
     def test_audit_only_for_carrier_dialogs(self):
@@ -122,29 +165,44 @@ class TopologyHiding(unittest.TestCase):
         # re-INVITEs and BYE/UPDATE branches must not count as attempts
         self.assertIn('!is_method("INVITE") || has_totag()', branch)
         self.assertIn('$dlg_var(dst_gwtype) != "8"', branch)
+        # each failover attempt starts a fresh Via capture
+        self.assertIn('$dlg_var(th_sv) = $null;', branch)
+        # carrier-to-carrier keeps both ends
+        self.assertIn('"both"', body)
+        self.assertIn('"ps"', body)
 
     def test_audit_line_is_valid_json_by_construction(self):
         body = extract_route(self.lcr, 'TOPOH_AUDIT_LOG')
         self.assertIn('$var(th_aj) = "{}";', body)
         keys = re.findall(r'jansson_set\("(?:string|integer)", "(\w+)"', body)
         for k in ('v', 'ev', 'ci', 't0', 't1', 'ans', 'dur', 'rs', 'fu', 'tu', 'ru', 'sg', 'dg',
-                  'trk', 'hid', 'dir', 'pr', 'att', 'rc', 'rv', 'sv', 'sb'):
+                  'trk', 'hid', 'hr', 'dir', 'pd', 'ps', 'att', 'rc', 'rci', 'rv', 'sv', 'sb'):
             self.assertIn(k, keys)
         # no hand-built JSON around caller-controlled text
         self.assertNotRegex(body, r'\{\\"')
         # the Call-ID is left unmasked, so the logged one is what carriers see
         self.assertIn('"$dlg(callid)"', body)
+        # integers come from $var() after an (int) cast, never straight from a dialog variable
+        for m in re.finditer(r'jansson_set\("integer", "(\w+)", ([^,]+),', body):
+            self.assertNotIn('$dlg_var', m.group(2), m.group(1))
+        # a null dialog variable would be logged as the text "<null>": guard every string
+        for m in re.finditer(r'jansson_set\("string", "(\w+)", "(\$dlg_var\([a-z_]+\))"', body):
+            self.assertIn('if (!strempty(%s)) {' % m.group(2), body, m.group(1))
+        # failed/timed-out dialogs get a word instead of a null code
+        self.assertIn('"timeout"', self.cfg)
 
     def test_hooks_are_wired_in_both_roles(self):
         for role in (self.lcr, self.sbc):
             self.assertIn('route(TOPOH_AUDIT_BRANCH);', extract_route(role, 'MANAGE_BRANCH'))
             self.assertIn('route(TOPOH_AUDIT_REPLY);', role)
-            self.assertIn('topoh:msg-sending', role)
 
     def test_rsyslog_snippet(self):
         conf = read(RSYSLOG)
+        self.assertEqual(os.path.basename(RSYSLOG), '10-sip-topology-audit.conf')
         self.assertIn("$syslogfacility-text == 'local4'", conf)
         self.assertRegex(conf, r'(?m)^\s*stop$')
+        # stop applies to every local4 line, also one that failed the brace check
+        self.assertRegex(conf, r"(?s)contains '\}'\) then \{.*?\n    \}\n    stop\n\}")
         self.assertIn('file="/var/log/sip-topology-audit.log"', conf)
         # only the JSON object is kept: no per-line syslog prefix on disk
         self.assertIn('string="%msg:R,ERE,0,ZERO:\\\\{.*\\\\}--end%\\n"', conf)
