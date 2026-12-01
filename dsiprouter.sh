@@ -1435,6 +1435,10 @@ function configureKamailioDB() {
     withRootDBConn --db="$KAM_DB_NAME" mysql \
         < ${PROJECT_DSIP_DEFAULTS_DIR}/dsip_call_settings.sql
 
+    # Install schema for carrier trunk capacity limits
+    withRootDBConn --db="$KAM_DB_NAME" mysql \
+        < ${PROJECT_DSIP_DEFAULTS_DIR}/dsip_trunk_limits.sql
+
     # Install schema for Notifications
     withRootDBConn --db="$KAM_DB_NAME" mysql \
         < ${PROJECT_DSIP_DEFAULTS_DIR}/dsip_notification.sql

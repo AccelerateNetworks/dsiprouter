@@ -62,7 +62,7 @@ AUDITED_TABLES = (
     'dr_gateways', 'dr_gw_lists', 'dr_rules', 'dr_custom_rules', 'dr_groups',
     'address', 'dispatcher', 'subscriber', 'uacreg',
     'dsip_user', 'dsip_certificates', 'dsip_domain_mapping', 'dsip_multidomain_mapping',
-    'dsip_call_settings', 'dsip_notification', 'dsip_hardfwd', 'dsip_cdrinfo', 'dsip_maintmode',
+    'dsip_call_settings', 'dsip_trunk_limits', 'dsip_notification', 'dsip_hardfwd', 'dsip_cdrinfo', 'dsip_maintmode',
     'dsip_lcr_carriers', 'dsip_lcr_overrides', 'dsip_lcr_carrier_exclusions', 'dsip_lcr_settings',
     'dsip_lcr_ocn_rates', 'dsip_media_ip_labels', 'dsip_asn_overrides', 'dsip_carrier_billing_terms',
     'dsip_fas_email_contacts', 'dsip_fas_email_templates', 'dsip_complaint_users',
