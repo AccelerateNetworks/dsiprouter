@@ -44,8 +44,9 @@ class FakeCursor:
 
 
 class FakeConn:
-    def __init__(self, exists=True, counts=None, fail_on=()):
+    def __init__(self, exists=True, counts=None, fail_on=(), rollback_fails=False):
         self.log = []
+        self.rollback_fails = rollback_fails
         self.exists = exists
         self.counts = counts or {'ocn_dedup_cdrs_full': 5, 'tmp_ocn_cdrs_new': 5}
         self.fail_on = list(fail_on)
@@ -61,6 +62,8 @@ class FakeConn:
 
     def rollback(self):
         self.log.append('<ROLLBACK>')
+        if self.rollback_fails:
+            raise ConnectionError('connection gone')
 
 
 def load(name, conn):
@@ -103,8 +106,10 @@ class AttestRefreshSql(unittest.TestCase):
         sql = ' '.join(self.mod.REFRESH_SQL.split())
         tail = sql.split('ON DUPLICATE KEY UPDATE', 1)[1]
         self.assertTrue(tail.strip().startswith('updated_at = IF('), tail)
-        for col in ('best_rank', 'best_attest', 'best_ocn_code'):
-            self.assertIn(f'{col} <=> VALUES({col})', tail)
+        self.assertIn('best_rank <=> VALUES(best_rank)', tail)
+        # strings compared as bytes (case-insensitive collation)
+        for col in ('best_attest', 'best_ocn_code'):
+            self.assertIn(f'BINARY {col} <=> BINARY VALUES({col})', tail)
         self.assertIn('updated_at, NOW())', tail)
         # the value assignments come after the updated_at one
         for col in ('best_rank', 'best_attest', 'best_ocn_code'):
@@ -151,14 +156,20 @@ class CdrRefresh(unittest.TestCase):
         self.assertIn('CREATE TEMPORARY TABLE `tmp_ocn_cdrs_new`', text)
         self.assertIn('KEY `idx_sip_call_id`', text)
         self.assertIn('FROM `ocn_dedup_cdrs_full_live`', text)
-        self.assertRegex(text, r'COUNT\(\*\), SUM\(CAST\(CONV\(LEFT\(MD5\(CONCAT_WS\(0x1f, '
-                               r'call_start_time, duration, IFNULL\(dst_username, 0x00\), is_missed\)\), 15\), 16, 10\) AS UNSIGNED\)\)')
+        # the hash covers the raw call id (length-prefixed) and a NULL flag
+        self.assertIn('COUNT(*), SUM(CAST(CONV(LEFT(MD5(CONCAT_WS(0x1f, OCTET_LENGTH(sip_call_id), '
+                      'sip_call_id, call_start_time, duration, dst_username IS NULL, '
+                      "IFNULL(dst_username, ''), is_missed)), 15), 16, 10) AS UNSIGNED))", text)
+        self.assertEqual(log[0], 'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED')
         # delete + insert sit between BEGIN and COMMIT, in that order
         b, c = log.index('<BEGIN>'), log.index('<COMMIT>')
         inside = log[b + 1:c]
-        self.assertEqual(len(inside), 2)
+        # delete, insert, then the two counts, all before the commit
+        self.assertEqual(len(inside), 4)
         self.assertTrue(inside[0].startswith('DELETE t FROM `ocn_dedup_cdrs_full` t JOIN'))
         self.assertTrue(inside[1].startswith('INSERT INTO `ocn_dedup_cdrs_full`'))
+        self.assertIn('COUNT(*)', inside[2])
+        self.assertIn('COUNT(*)', inside[3])
         self.assertNotIn('<ROLLBACK>', log)
         # every write to the real table is inside the transaction
         for i, s in enumerate(log):
@@ -197,11 +208,20 @@ class CdrRefresh(unittest.TestCase):
             n = self.run_refresh(conn)
         text = '\n'.join(conn.log)
         self.assertEqual(n, 7)  # full rebuild's INSERT ... SELECT rowcount
-        self.assertIn('<COMMIT>', conn.log)
+        # the wrong delta is rolled back, never committed
+        self.assertIn('<ROLLBACK>', conn.log)
+        self.assertNotIn('<COMMIT>', conn.log)
         self.assertIn('RENAME TABLE `ocn_dedup_cdrs_full` TO `ocn_dedup_cdrs_full_old`, '
                       '`ocn_dedup_cdrs_full_new` TO `ocn_dedup_cdrs_full`', text)
-        self.assertLess(text.index('<COMMIT>'), text.index('RENAME TABLE'))
+        self.assertLess(text.index('<ROLLBACK>'), text.index('RENAME TABLE'))
         self.assertIn('rebuilding', err.getvalue())
+
+    def test_rollback_failure_keeps_the_original_error(self):
+        conn = FakeConn(exists=True, fail_on=[('INSERT INTO `ocn_dedup_cdrs_full` (', RuntimeError('boom'))],
+                        rollback_fails=True)
+        with self.assertRaises(RuntimeError) as cm:
+            self.run_refresh(conn)
+        self.assertIn('boom', str(cm.exception))
 
 
 if __name__ == '__main__':

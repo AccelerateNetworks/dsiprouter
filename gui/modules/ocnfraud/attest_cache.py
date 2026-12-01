@@ -45,7 +45,8 @@ WINDOW_DAYS = 180
 # when one of the three values changes, and MariaDB does not modify (or log)
 # a row whose assigned values equal the stored ones. ON DUPLICATE KEY UPDATE
 # assigns left to right, so the updated_at test must come FIRST, while the
-# columns still hold their old values. The explicit updated_at assignment also
+# columns still hold their old values (compared as bytes: the columns'
+# collation is case-insensitive, InnoDB's change check is not). The explicit updated_at assignment also
 # suppresses the column's ON UPDATE CURRENT_TIMESTAMP, which would otherwise
 # fire whenever any value changed (same result, but now deliberate).
 # cur.rowcount: 1 per inserted row, 2 per changed row, 0 per unchanged row.
@@ -76,8 +77,8 @@ REFRESH_SQL = """
     ) latest ON latest.best_id = s.id
     ON DUPLICATE KEY UPDATE
         updated_at = IF(best_rank <=> VALUES(best_rank)
-                        AND best_attest <=> VALUES(best_attest)
-                        AND best_ocn_code <=> VALUES(best_ocn_code),
+                        AND BINARY best_attest <=> BINARY VALUES(best_attest)
+                        AND BINARY best_ocn_code <=> BINARY VALUES(best_ocn_code),
                         updated_at, NOW()),
         best_rank = VALUES(best_rank), best_attest = VALUES(best_attest),
         best_ocn_code = VALUES(best_ocn_code)
@@ -121,6 +122,9 @@ def refresh(window_days=WINDOW_DAYS, orig_tns=None, reload=True):
     sql, params = _refresh_sql_and_params(window_days, orig_tns)
     with connection() as conn:
         with conn.cursor() as cur:
+            # READ COMMITTED: read dsip_shaken_log without the shared
+            # next-key locks REPEATABLE READ takes for INSERT ... SELECT
+            cur.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
             cur.execute(sql, params)
             # 1 per inserted row + 2 per changed row; unchanged rows count 0
             updated = cur.rowcount
