@@ -384,6 +384,15 @@ def _main():
     if first_run:
         state = {}
 
+    # A missing log stops the run without saving state. Saving anyway kept the
+    # state file fresh while nothing was read (2026-11-30: a wrong log path for
+    # 16 hours), so the route monitor's stalled-ingest guard never tripped and
+    # it judged every call with no fetch data. Exiting here lets that guard work.
+    missing = [p for p in (KAMAILIO_LOG, NGINX_LOG) if not os.path.isfile(p)]
+    if missing:
+        _warn("log file missing, state not saved: " + ", ".join(missing))
+        sys.exit(1)
+
     kam_lines, kam_entry = _read_new_lines(KAMAILIO_LOG, state, "kamailio")
     nginx_lines, nginx_entry = _read_new_lines(NGINX_LOG, state, "nginx")
     if kam_entry is not None:

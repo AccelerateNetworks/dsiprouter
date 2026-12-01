@@ -63,8 +63,15 @@ WINDOW_HOURS = 24 * 7
 # empirically: dest_tn matched this number in 45 rows total, ever, while
 # cdrs.dst_username matched it in ~26,000 -- the real forwarding rate, not
 # calls where the caller happened to dial this number directly.
-import os  # site value kept out of git, see docs/site-ops/SECRETS.md
-RULE67_TN = os.environ.get("RULE67_TN", "2065550199")
+# Site value kept out of git (docs/site-ops/SECRETS.md): the RULE67_TN
+# environment variable, else RULE67_TN in the host's settings.py. The default
+# is a placeholder that matches no real traffic.
+import os
+try:
+    import settings as _settings
+except ImportError:  # unit tests import this module without a site settings.py
+    _settings = None
+RULE67_TN = os.environ.get("RULE67_TN") or getattr(_settings, "RULE67_TN", "2065550199")
 
 # signer_key is the OCN if the cert resolved to one, otherwise the raw x5u --
 # this is what distinguishes two different unmapped signers from each other

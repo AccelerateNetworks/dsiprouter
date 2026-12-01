@@ -112,6 +112,12 @@ auth_modules = []
 
 
 @app.before_first_request
+
+def _nanp_display(tn):
+    """'4255550100' / '+14255550100' -> '425-555-0100' (anything else unchanged)."""
+    d = ''.join(ch for ch in str(tn) if ch.isdigit())[-10:]
+    return f"{d[:3]}-{d[3:6]}-{d[6:]}" if len(d) == 10 else str(tn)
+
 def before_first_request():
     # replace werkzeug and sqlalchemy loggers
     log_handler = initSyslogLogger()
@@ -2649,7 +2655,8 @@ def displayAiScreeningOutcomes():
 
         rows, summary = ai_screening_outcomes.list_outcomes(limit=limit, verdict=verdict)
         return render_template('ai_screening_outcomes.html', rows=rows, summary=summary,
-                               verdict=verdict, limit=limit, rule67_display='425-555-0100')
+                               verdict=verdict, limit=limit,
+                               rule67_display=_nanp_display(ocnfraud_detect.RULE67_TN))
 
     except http_exceptions.HTTPException as ex:
         debugException(ex)
