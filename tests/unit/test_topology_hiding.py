@@ -102,8 +102,9 @@ class TopologyHiding(unittest.TestCase):
         self.assertRegex(self.cfg, r'(?m)^reply_route \{\n#!ifdef WITH_TOPOLOGY_HIDING\n(?:\t#.*\n)?\troute\(TOPOH_STRIP\);')
         self.assertRegex(extract_route(self.lcr, 'TOPOH_STRIP'), r'remove_hf\("TH"\);')
         # no per-reply strip left to double up on the core one
-        self.assertNotIn('onreply_route[TOPOH_REPLY]', self.cfg)
-        self.assertNotIn('t_on_reply("TOPOH_REPLY")', self.cfg)
+        # REFER/PRACK/NOTIFY replies only re-tag; the strip is the core one
+        self.assertNotIn('remove_hf', extract_route(self.lcr, 'TOPOH_REPLY'))
+        self.assertRegex(extract_route(self.lcr, 'TOPOH_TAG_REQ'), r'if \(is_method\("REFER\|PRACK\|NOTIFY"\)\) \{\n\t\tt_on_reply\("TOPOH_REPLY"\);')
         rtag = extract_route(self.lcr, 'TOPOH_REPLY_TAG')
         self.assertNotIn('remove_hf', rtag)
         self.assertIn('$dlg_var(th_rep) != "1"', rtag)
@@ -161,7 +162,7 @@ class TopologyHiding(unittest.TestCase):
 
     def test_record_route_shapes(self):
         rr = extract_route(self.sbc, 'SET_RECORD_ROUTE')
-        self.assertEqual(re.findall(r'\$dlg_var\(th_rr\) = "(\d)";', rr), ['0', '1', '2', '2', '1'])
+        self.assertEqual(re.findall(r'\$dlg_var\(th_rr\) = "(\d)";', rr), ['0', '2', '2', '1'])
         # the NLB, Teams, tunnel and TLS branches are the ones left at 0
         for marker in ('OUTBOUND_NLB_FQDN', 'isbflagset(FLB_DST_MSTEAMS)', 'isbflagset(FLB_SRC_MSTEAMS)',
                        '$proto == "tls"'):
@@ -214,6 +215,17 @@ class TopologyHiding(unittest.TestCase):
             self.assertIn('if (!strempty(%s)) {' % m.group(2), body, m.group(1))
         # failed/timed-out dialogs get a word instead of a null code
         self.assertIn('"timeout"', self.cfg)
+
+    def test_failed_dialog_without_reply_code(self):
+        # $var cannot hold a null: test $rs itself
+        m = re.search(r'event_route\[dialog:failed\] \{.*?\n\}\n', self.cfg, re.S).group(0)
+        self.assertIn('if ($rs == $null) {', m)
+
+    def test_internal_to_internal_is_not_masked(self):
+        rr = extract_route(self.sbc, 'SET_RECORD_ROUTE')
+        seg = rr[rr.index('record_route_preset("INTERNAL_IP_ADDR:$Rp");'):]
+        seg = seg[:seg.index('#!endif')]
+        self.assertNotIn('th_rr) = "', seg)
 
     def test_hooks_are_wired_in_both_roles(self):
         for role in (self.lcr, self.sbc):
