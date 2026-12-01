@@ -488,6 +488,7 @@ loadmodule "xlog.so"
 loadmodule "textops.so"
 loadmodule "siputils.so"
 loadmodule "htable.so"
+loadmodule "rr.so"
 loadmodule "dialog.so"
 loadmodule "tcpops.so"
 {flood_cfg_lines()}
@@ -547,9 +548,10 @@ class FloodDefenseRuntime(KamailioProcess, unittest.TestCase):
         # UDP sources may be spoofed: no ban (pike handles repeaters)
         self.assertFalse(self.banned())
 
-    def test_scanner_user_agent_banned(self):
+    def test_scanner_user_agent_udp_dropped_not_banned(self):
+        # a single UDP packet may be spoofed: dropped, never banned
         self.assertTrue(self.dropped('OPTIONS', {'User-Agent': 'friendly-scanner'}))
-        self.assertTrue(self.banned())
+        self.assertFalse(self.banned())
 
     def test_unknown_unverified_in_dialog_dropped(self):
         to = '<sip:+12065550101@lcr.example.net>;tag=forged1'

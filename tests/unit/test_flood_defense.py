@@ -151,6 +151,10 @@ class FloodDefense(unittest.TestCase):
         for ua in ('friendly-scanner', 'sipvicious', 'sipcli', 'VaxSIPUserAgent'):
             self.assertIn(ua, m.group(1))
         self.assertIn('route(SET_IPBAN);', m.group(2))
+        # the ban is for stream connections only; UDP is dropped unbanned
+        self.assertIn('if (proto != UDP) {', m.group(2))
+        tail = body[m.end():m.end() + 200]
+        self.assertIn('route(FLOOD_DROP_UNKNOWN);', tail)
         self.assertIn('route(FLOOD_DROP);', m.group(2))
         # only checked for unknown sources
         self.assertLess(body.index('# unknown source'), m.start())
