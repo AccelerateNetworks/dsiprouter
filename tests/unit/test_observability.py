@@ -97,8 +97,9 @@ class KamailioPrometheus(unittest.TestCase):
     def test_tcp_accept_no_cl_also_when_only_prometheus(self):
         rx(r'#!ifdef WITH_PROMETHEUS\n#!ifndef WITH_TLS\n[^\n]*\ntcp_accept_no_cl = true\n#!endif\n#!endif')
 
-    def test_initial_invite_counted_after_reqinit(self):
-        self.assertLess(CFG.index('route(REQINIT);'), CFG.index('prom_counter_inc("invite_initial_total"'))
+    def test_initial_invite_counted_after_retransmission_absorption(self):
+        self.assertLess(CFG.index('route(HANDLE_RETRANS);'), CFG.index('prom_counter_inc("invite_initial_total"'))
+        self.assertNotIn('retransmissions already absorbed', CFG)
 
     def test_counters_declared_before_use(self):
         declared = set(re.findall(r'"prom_counter", "name=(\w+);', CFG))
@@ -558,6 +559,40 @@ class SyntheticCall(unittest.TestCase):
         t.join(3)
         self.assertIn('CANCEL', [m for m, _, _ in seen])
         self.assertEqual(r['result'], 'timeout')
+
+    def test_cancel_not_retransmitted_after_its_200(self):
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'180 Ringing')
+            elif meth == 'CANCEL':
+                send(b'200 OK')            # no 487: only the CANCEL 200
+        port, t, seen = self._uas(b)
+        hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=5)
+        self.assertEqual([m for m, _, _ in seen].count('CANCEL'), 1)
+
+    def test_unacknowledged_bye_fails_the_check(self):
+        class A:
+            call_via = '127.0.0.1:5060'
+            call_to = '15550100'
+            call_from = 'healthcheck'
+            call_direction = 'outbound'
+        for ended, want in ((False, False), (True, True)):
+            with unittest.mock.patch.object(hc, 'synthetic_call', return_value={
+                    'result': 'answered', 'final_code': 200, 'pdd': 0.1, 'ended': ended}):
+                ok, msg = hc.check_synthetic(A, hc.Metrics())
+            self.assertEqual(ok, want)
+            self.assertEqual('UNACKNOWLEDGED' in msg, not want)
+
+    def test_answered_call_reports_ended_flag(self):
+        def b(meth, send, n):
+            if meth == 'INVITE':
+                send(b'200 OK', extra=self.RR)
+            elif meth == 'BYE':
+                send(b'200 OK')
+                return True
+        port, t, seen = self._uas(b)
+        r = hc.synthetic_call('127.0.0.1', port, '15550100', 'healthcheck', ring_wait=5)
+        self.assertTrue(r['ended'])
 
     def test_invite_not_retransmitted_after_100(self):
         def b(meth, send, n):
