@@ -38,6 +38,7 @@ def read(path):
 def write(path, obj):
     with open(path, 'w') as fh:
         json.dump(obj, fh)
+    os.chmod(path, 0o644)   # independent of the umask
 
 
 class Base(unittest.TestCase):
@@ -137,6 +138,7 @@ class Load(Base):
     def test_corrupt_json_is_error_not_first_run(self):
         with open(self.new, 'w') as fh:
             fh.write('{nope')
+        os.chmod(self.new, 0o644)
         m = self.mod()
         with self.assertRaises(m.StateError):
             m._load_state()
@@ -147,20 +149,47 @@ class Load(Base):
         with self.assertRaises(m.StateError):
             m._load_state()
 
-    def test_malformed_entries_dropped_with_warning(self):
-        write(self.new, {'kamailio': {'inode': 1, 'offset': 2},
-                         'nginx': {'inode': 1, 'offset': -1},
-                         'x': 5, 'y': {'inode': True, 'offset': 1}})
+    def test_malformed_entry_in_active_file_is_error(self):
+        for bad in ({'inode': 1, 'offset': -1}, 5, {'inode': True, 'offset': 1}):
+            write(self.new, {'kamailio': {'inode': 1, 'offset': 2}, 'nginx': bad})
+            m = self.mod()
+            with self.assertRaises(m.StateError) as cm:
+                m._load_state()
+            self.assertIn("'nginx'", str(cm.exception))
+
+    def test_active_file_wrong_owner_is_error(self):
+        write(self.new, GOOD)
         m = self.mod()
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            st = m._load_state()
-        self.assertEqual(st, {'kamailio': {'inode': 1, 'offset': 2}})
-        self.assertIn("'nginx'", err.getvalue())
+        m.STATE_OWNER_UID = os.getuid() + 1
+        with self.assertRaises(m.StateError):
+            m._load_state()
+
+    def test_active_file_group_writable_is_error(self):
+        write(self.new, GOOD)
+        for mode in (0o664, 0o646):
+            os.chmod(self.new, mode)
+            m = self.mod()
+            with self.assertRaises(m.StateError):
+                m._load_state()
+
+    def test_main_exits_nonzero_before_sql_on_malformed_entry(self):
+        write(self.new, {'kamailio': {'inode': 1, 'offset': 2},
+                         'nginx': {'inode': 1, 'offset': -1}})
+        m = self.mod()
+        with mock.patch.object(m, '_run_sql') as sql, \
+                mock.patch.object(m.subprocess, 'run') as run, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as cm:
+                m.main()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("malformed entry 'nginx'", err.getvalue())
+        sql.assert_not_called()
+        run.assert_not_called()
 
     def test_main_exits_nonzero_before_sql_on_corrupt_state(self):
         with open(self.new, 'w') as fh:
             fh.write('garbage')
+        os.chmod(self.new, 0o644)
         m = self.mod()
         with mock.patch.object(m, '_run_sql') as sql, \
                 mock.patch.object(m.subprocess, 'run') as run, \
@@ -257,9 +286,40 @@ class Legacy(Base):
         self.assertEqual(st, GOOD)         # came from old2
         self.assertIn('ignoring legacy', err.getvalue())
 
+    def test_legacy_wrong_owner_ignored(self):
+        write(self.old1, GOOD)
+        m = self.mod(overridden=False)
+        m.STATE_OWNER_UID = os.getuid() + 1
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(m._load_state())
+        self.assertIn('ignoring legacy', err.getvalue())
+        self.assertIn('not owned', err.getvalue())
+
+    def test_legacy_group_writable_ignored(self):
+        write(self.old1, GOOD)
+        os.chmod(self.old1, 0o664)
+        write(self.old2, {'kamailio': {'inode': 7, 'offset': 7}})
+        m = self.mod(overridden=False)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            st = m._load_state()
+        self.assertEqual(st, {'kamailio': {'inode': 7, 'offset': 7}})  # old2 used
+        self.assertIn('group/world-writable', err.getvalue())
+
+    def test_legacy_with_malformed_entry_ignored_entirely(self):
+        write(self.old1, {'kamailio': {'inode': 1, 'offset': 2},
+                          'nginx': {'inode': 1, 'offset': -1}})
+        m = self.mod(overridden=False)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(m._load_state())
+        self.assertIn('ignoring legacy', err.getvalue())
+
     def test_corrupt_legacy_ignored_is_first_run(self):
         with open(self.old1, 'w') as fh:
             fh.write('xx')
+        os.chmod(self.old1, 0o644)
         m = self.mod(overridden=False)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIsNone(m._load_state())

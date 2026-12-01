@@ -167,24 +167,29 @@ cmd_activate() {
 # the binlogs group adm. Make them mysql:mysql (dir 0750, files 0640). MariaDB
 # runs as mysql and keeps writing. Only the binlog files of the ACTIVE config
 # are touched (not error.log or anything else in the directory), and only a
-# directory that is currently group adm.
+# directory owned by mysql. The directory is fixed when its group is adm or its
+# mode is not 0750; the files are always checked, so an interrupted earlier run
+# gets finished. Modes are 00750/00640: with GNU coreutils a plain 0750 keeps
+# an existing setgid bit.
 cmd_fix_binlog_dir() {
     local path bindir base f
     [[ -f $ACTIVE ]] || die "no active replication config ($ACTIVE)"
     path=$(log_bin_path "$ACTIVE") || die "no absolute log_bin path in $ACTIVE"
     bindir=${path%/*}; bindir=${bindir:-/}; base=${path##*/}
+    [[ $base != . && $base != .. && $base != *[\*\?\[\]\\]* ]] || die "unusable log_bin base name '$base'"
     [[ -L $bindir ]] && die "$bindir is a symlink"
     [[ -d $bindir ]] || die "$bindir is not a directory"
-    if [[ $(stat -c %G "$bindir") != adm ]]; then
-        echo "$bindir is not group adm: nothing to do"
-        return 0
+    [[ $(stat -c %U "$bindir") == mysql ]] || die "$bindir is not owned by mysql: not touching it"
+    if [[ $(stat -c %G "$bindir") == adm || $(stat -c %a "$bindir") != 750 ]]; then
+        chgrp mysql "$bindir" && chmod 00750 "$bindir" || die "cannot fix $bindir"
     fi
-    chgrp mysql "$bindir"; chmod 0750 "$bindir"
     for f in "$bindir/$base".*; do
         [[ -f $f && ! -L $f ]] || continue
-        chgrp mysql "$f"; chmod 0640 "$f"
+        if [[ $(stat -c %G "$f") == adm ]] || (( 8#$(stat -c %a "$f") & 8#020 )); then
+            chgrp mysql "$f" && chmod 00640 "$f" || die "cannot fix $f"
+        fi
     done
-    echo "$bindir and its binlogs are now group mysql (0750 / 0640)"
+    echo "$bindir and its binlogs are group mysql (0750 / 0640)"
 }
 
 # no early-closing reader in the pipe (pipefail + SIGPIPE)
@@ -284,55 +289,93 @@ $SSHD_END
 BLOCK
 }
 
-# the effective settings these restrictions touch, for one user
+# The effective settings for one user, from the config file $2 (default: the
+# live one), lowercased and sorted: OpenSSH 9.2 prints lowercase keys, 10+
+# CamelCase. Fails when sshd -T fails (the callers refuse on that). laddr and
+# lport are given so Match LocalAddress/LocalPort conditions still evaluate.
 sshd_eff() {
-    sshd -T -f "$SSHD_CONFIG" -C "user=$1,host=x,addr=192.0.2.1" \
-        | grep -E '^(allowtcpforwarding|allowstreamlocalforwarding|permitopen|permitlisten|allowagentforwarding|x11forwarding|permittty|permituserrc|forcecommand) ' || true
+    local out
+    out=$(sshd -T -f "${2:-$SSHD_CONFIG}" -C "user=$1,host=x,addr=192.0.2.1,laddr=127.0.0.1,lport=22") || return 1
+    tr '[:upper:]' '[:lower:]' <<<"$out" | sort
 }
 
+# Put the backup $1 back over the live file, every step checked. Returns 0
+# only when the live file is the backup again and sshd accepts it.
+sshd_restore() {
+    local bak=$1 r="$SSHD_CONFIG.restore.$$"
+    cp -p "$bak" "$r" || return 1
+    mv -f "$r" "$SSHD_CONFIG" || { rm -f "$r"; return 1; }
+    cmp -s "$bak" "$SSHD_CONFIG" || return 1
+    sshd -t -f "$SSHD_CONFIG" || return 1
+}
+
+SSHD_TMP=''
+# Safe to call from every path: the candidate file never outlives the run.
+sshd_cleanup() { [[ -z $SSHD_TMP ]] || rm -f "$SSHD_TMP"; SSHD_TMP=''; }
+
 cmd_tunnel_sshd() {
-    local new bak='' before after eff
+    local bak='' before after eff nb ne lb le line
     [[ -f $SSHD_CONFIG && ! -L $SSHD_CONFIG ]] || die "$SSHD_CONFIG is missing or a symlink"
-    [[ $(grep -c -F -x "$SSHD_BEGIN" "$SSHD_CONFIG" || true) == $(grep -c -F -x "$SSHD_END" "$SSHD_CONFIG" || true) ]] \
-        || die "unbalanced dsiprepl markers in $SSHD_CONFIG: fix by hand"
+    # zero blocks, or exactly one with BEGIN before END and nothing but blank
+    # lines and comments after it. Anything else (reversed, nested, a directive
+    # an admin appended after END) would make the strip below delete or move
+    # real configuration, so it is refused untouched.
+    nb=$(grep -c -F -x -- "$SSHD_BEGIN" "$SSHD_CONFIG" || true)
+    ne=$(grep -c -F -x -- "$SSHD_END" "$SSHD_CONFIG" || true)
+    [[ $nb == "$ne" && $nb -le 1 ]] || die "dsiprepl markers in $SSHD_CONFIG are not one BEGIN and one END: fix by hand; nothing changed"
+    if [[ $nb == 1 ]]; then
+        lb=$(grep -n -F -x -- "$SSHD_BEGIN" "$SSHD_CONFIG" | cut -d: -f1)
+        le=$(grep -n -F -x -- "$SSHD_END" "$SSHD_CONFIG" | cut -d: -f1)
+        (( lb < le )) || die "dsiprepl END marker comes before BEGIN in $SSHD_CONFIG: fix by hand; nothing changed"
+        line=$(tail -n +$((le + 1)) "$SSHD_CONFIG" | grep -v -E '^[[:space:]]*(#.*)?$' || true)
+        [[ -z $line ]] || die "$SSHD_CONFIG has settings after the dsiprepl block (e.g. '${line%%$'\n'*}'): move them above it by hand; nothing changed"
+    fi
     sshd -t -f "$SSHD_CONFIG" || die "the current sshd config is already invalid; nothing changed"
-    before=$(sshd_eff root) || die "sshd -T fails on the current config"
-    new=$(mktemp "$SSHD_CONFIG.XXXXXX") || die "cannot create a temp file"
+    before=$(sshd_eff root) || die "sshd -T fails for root on the current config; nothing changed"
+    SSHD_TMP=$(mktemp "$SSHD_CONFIG.XXXXXX") || die "cannot create a temp file"
+    trap sshd_cleanup EXIT
     {
         awk -v b="$SSHD_BEGIN" -v e="$SSHD_END" '$0 == b {skip=1} !skip {print} $0 == e {skip=0}' "$SSHD_CONFIG"
         sshd_block
-    } > "$new" || { rm -f "$new"; die "could not build the new sshd config"; }
-    chmod 644 "$new"
-    [[ $EUID -ne 0 ]] || chown root:root "$new"
-    if cmp -s "$new" "$SSHD_CONFIG"; then
-        rm -f "$new"
-        echo "sshd block already in place"
-    else
-        bak=$SSHD_CONFIG.dsiprepl-bak.$(date +%Y%m%d%H%M%S)
-        cp -p "$SSHD_CONFIG" "$bak" || { rm -f "$new"; die "cannot back up $SSHD_CONFIG"; }
-        mv -f "$new" "$SSHD_CONFIG"
-    fi
-    # put the previous file back (atomically) and stop
-    sshd_restore() {
-        if [[ -n $bak ]]; then
-            cp -p "$bak" "$SSHD_CONFIG.restore.$$" && mv -f "$SSHD_CONFIG.restore.$$" "$SSHD_CONFIG"
-            echo "restored $SSHD_CONFIG from $bak" >&2
-        fi
-        die "$1"
-    }
-    sshd -t -f "$SSHD_CONFIG" || sshd_restore "sshd -t rejects the new config"
-    eff=$(sshd_eff "$TUSR") || sshd_restore "sshd -T failed for $TUSR"
-    { grep -qx 'allowtcpforwarding local' <<<"$eff" && grep -qx 'allowstreamlocalforwarding no' <<<"$eff" \
-        && grep -qx 'permitlisten none' <<<"$eff"; } || sshd_restore "the restrictions are not in effect for $TUSR (an earlier Match block may win):
+    } > "$SSHD_TMP" || die "could not build the new sshd config"
+    chmod --reference="$SSHD_CONFIG" "$SSHD_TMP" && chown --reference="$SSHD_CONFIG" "$SSHD_TMP" \
+        || die "cannot copy the permissions of $SSHD_CONFIG to the new file"
+
+    # everything is checked on the candidate; the live file is not touched
+    # until all of it passes
+    sshd -t -f "$SSHD_TMP" || die "sshd -t rejects the new config; $SSHD_CONFIG unchanged"
+    eff=$(sshd_eff "$TUSR" "$SSHD_TMP") || die "sshd -T failed for $TUSR on the new config; $SSHD_CONFIG unchanged"
+    local want
+    for want in 'allowtcpforwarding local' 'allowstreamlocalforwarding no' 'permitopen 127.0.0.1:3306' \
+                'permitlisten none' 'allowagentforwarding no' 'x11forwarding no' 'permittty no' \
+                'permituserrc no' 'forcecommand /bin/false'; do
+        grep -q -F -x -- "$want" <<<"$eff" || die "the restriction '$want' is not in effect for $TUSR (an earlier Match block may win); $SSHD_CONFIG unchanged:
 $eff"
-    after=$(sshd_eff root) || sshd_restore "sshd -T failed for root"
-    [[ $after == "$before" ]] || sshd_restore "the Match block leaked to other users; before:
+    done
+    after=$(sshd_eff root "$SSHD_TMP") || die "sshd -T failed for root on the new config; $SSHD_CONFIG unchanged"
+    [[ $after == "$before" ]] || die "the Match block would leak to other users; $SSHD_CONFIG unchanged. before:
 $before
 after:
 $after"
-    if [[ -n $bak ]]; then
-        systemctl reload ssh || die "config is valid and in place, but 'systemctl reload ssh' failed"
+
+    if cmp -s "$SSHD_TMP" "$SSHD_CONFIG"; then
+        sshd_cleanup
+        echo "sshd block already in place"
+    else
+        bak=$(mktemp "$SSHD_CONFIG.dsiprepl-bak.XXXXXX") || die "cannot create a backup file; $SSHD_CONFIG unchanged"
+        cp -p "$SSHD_CONFIG" "$bak" || die "cannot back up $SSHD_CONFIG; unchanged"
+        mv -f "$SSHD_TMP" "$SSHD_CONFIG" || die "cannot replace $SSHD_CONFIG; unchanged (backup $bak)"
+        SSHD_TMP=''
+        if ! sshd -t -f "$SSHD_CONFIG"; then
+            if sshd_restore "$bak"; then
+                die "sshd -t rejected the live config after the replace; restored $SSHD_CONFIG from $bak"
+            fi
+            die "sshd -t rejected the live config after the replace AND THE RESTORE FAILED: $SSHD_CONFIG MAY BE BROKEN. Backup: $bak. Fix it by hand before sshd restarts or reloads"
+        fi
     fi
+    # always reload: an earlier run's reload may have failed, and a reload of
+    # a valid config is harmless
+    systemctl reload ssh || die "config is valid and in place, but 'systemctl reload ssh' failed"
     echo "sshd restrictions for $TUSR in place ($SSHD_CONFIG, previous copy ${bak:-unchanged})"
 }
 
