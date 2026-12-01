@@ -764,6 +764,184 @@ exit 0
         self.assertNotIn('lock-wait', p.stdout)
         self.assertIn('no binlogged transactions', p.stderr)
 
+    # ---- cmd_stage / cmd_activate ----
+
+    def fake_install(self):
+        with open(os.path.join(self.tmp.name, 'install'), 'w') as fh:
+            fh.write('#!/bin/bash\necho "INSTALL $*" >> "$STUB_LOG"\n')
+        os.chmod(os.path.join(self.tmp.name, 'install'), 0o755)
+
+    def activate(self, staged_text, mkdir=None):
+        self.fake_install()
+        staged = os.path.join(self.tmp.name, 'staged.cnf')
+        with open(staged, 'w') as fh:
+            fh.write(staged_text)
+        active = os.path.join(self.tmp.name, 'act.cnf')
+        p, calls = self.run_fn('STAGED=%s; ACTIVE=%s; cmd_activate' % (staged, active))
+        return p, calls, staged, active
+
+    def test_stage_writes_inert_file(self):
+        d = os.path.join(self.tmp.name, 'cnfd')
+        os.mkdir(d)
+        p, _ = self.run_fn('cmd_stage 2 lcr', {'DSIP_CNF_DIR': d})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(os.path.join(d, '60-replication.cnf.staged')) as fh:
+            t = fh.read()
+        self.assertIn('log_bin           = /var/log/mysql/mariadb-bin', t)
+        self.assertIn('lcr.replicate_do_table = kamailio.dsip_lcr_carriers', t)
+
+    def test_activate_normal_creates_missing_dir_mysql_0750(self):
+        b = os.path.join(self.tmp.name, 'newdir')
+        p, calls, staged, active = self.activate('[mariadbd]\nlog_bin = %s/mariadb-bin\n' % b)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('INSTALL -d -o mysql -g mysql -m 0750 %s' % b, calls)
+        self.assertTrue(os.path.exists(active))
+        self.assertFalse(os.path.exists(staged))
+
+    def test_activate_bad_log_bin_aborts_before_the_rename(self):
+        for text in ('[mariadbd]\nserver_id = 1\n', '[mariadbd]\nlog_bin = mariadb-bin\n',
+                     '[mariadbd]\nlog_bin = rel/mariadb-bin\n', '[mariadbd]\nlog_bin = /var/log/mysql/\n',
+                     '[mariadbd]\nlog_bin = /var/log/my\rsql/x\n'):
+            p, calls, staged, active = self.activate(text)
+            self.assertNotEqual(p.returncode, 0, text)
+            self.assertTrue(os.path.exists(staged), text)
+            self.assertFalse(os.path.exists(active), text)
+            self.assertNotIn('INSTALL', calls)
+
+    def test_activate_last_log_bin_wins_and_log_dash_bin_and_blanks(self):
+        a, b = os.path.join(self.tmp.name, 'first'), os.path.join(self.tmp.name, 'second')
+        p, calls, _, active = self.activate('[mariadbd]\nlog_bin = %s/x\n  log-bin=%s/y   \t\n' % (a, b))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('INSTALL -d -o mysql -g mysql -m 0750 %s\n' % b, calls)
+        self.assertNotIn(a, calls)
+
+    def test_activate_leaves_an_existing_directory_alone(self):
+        d = os.path.join(self.tmp.name, 'datadir')
+        os.mkdir(d)
+        p, calls, _, active = self.activate('[mariadbd]\nlog_bin = %s/mariadb-bin\n' % d)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('INSTALL', calls)
+        self.assertTrue(os.path.exists(active))
+
+    def test_activate_refuses_a_symlinked_directory(self):
+        real = os.path.join(self.tmp.name, 'real')
+        os.mkdir(real)
+        link = os.path.join(self.tmp.name, 'link')
+        os.symlink(real, link)
+        p, calls, staged, active = self.activate('[mariadbd]\nlog_bin = %s/mariadb-bin\n' % link)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('symlink', p.stderr)
+        self.assertTrue(os.path.exists(staged))
+        self.assertFalse(os.path.exists(active))
+        self.assertNotIn('INSTALL', calls)
+
+    # ---- fix-binlog-dir ----
+
+    def test_fix_binlog_dir_only_touches_a_group_adm_dir(self):
+        d = os.path.join(self.tmp.name, 'logs')
+        os.mkdir(d)
+        for name in ('mariadb-bin.000001', 'error.log'):
+            open(os.path.join(d, name), 'w').close()
+            os.chmod(os.path.join(d, name), 0o660)
+        with open(self.cnf, 'a') as fh:
+            fh.write('log_bin = %s/mariadb-bin\n' % d)
+        for name in ('chgrp', 'stat'):
+            with open(os.path.join(self.tmp.name, name), 'w') as fh:
+                fh.write('#!/bin/bash\necho "%s $*" >> "$STUB_LOG"\n[[ %s == stat ]] && echo "$STUB_GROUP"\nexit 0\n' % (name, name))
+            os.chmod(os.path.join(self.tmp.name, name), 0o755)
+        p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_GROUP': 'mysql'})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('chgrp', calls)
+        p, calls = self.run_fn('cmd_fix_binlog_dir', {'STUB_GROUP': 'adm'})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('chgrp mysql %s\n' % d, calls)
+        self.assertIn('chgrp mysql %s/mariadb-bin.000001' % d, calls)
+        self.assertNotIn('error.log', calls)
+        self.assertEqual(oct(os.stat(d).st_mode & 0o7777), '0o750')
+        self.assertEqual(oct(os.stat(os.path.join(d, 'mariadb-bin.000001')).st_mode & 0o777), '0o640')
+        self.assertEqual(oct(os.stat(os.path.join(d, 'error.log')).st_mode & 0o777), '0o660')
+
+    # ---- tunnel-sshd ----
+
+    def sshd_setup(self, t_ok=True, leak=False, base='Port 22\nAllowTcpForwarding yes\n'):
+        self.cfg = os.path.join(self.tmp.name, 'sshd_config')
+        with open(self.cfg, 'w') as fh:
+            fh.write(base)
+        with open(os.path.join(self.tmp.name, 'sshd'), 'w') as fh:
+            fh.write('''#!/bin/bash
+echo "sshd $*" >> "$STUB_LOG"
+f=""; mode=""
+while [[ $# -gt 0 ]]; do case "$1" in -f) f=$2; shift ;; -t) mode=t ;; -T) mode=T ;; -C) c=$2; shift ;; esac; shift; done
+has=0; grep -q "BEGIN dsiprepl" "$f" && has=1
+if [[ $mode == t ]]; then [[ $has == 1 && -n "$STUB_T_FAIL" ]] && { echo bad >&2; exit 255; }; exit 0; fi
+if [[ $c == user=dsiprepl* && $has == 1 ]]; then
+  echo "allowtcpforwarding local"; echo "allowstreamlocalforwarding no"; echo "permitlisten none"; echo "forcecommand /bin/false"
+else
+  echo "allowtcpforwarding yes"; echo "allowstreamlocalforwarding yes"
+  [[ $has == 1 && -n "$STUB_LEAK" ]] && echo "forcecommand /bin/false"
+fi
+exit 0
+''')
+        with open(os.path.join(self.tmp.name, 'systemctl'), 'w') as fh:
+            fh.write('#!/bin/bash\necho "systemctl $*" >> "$STUB_LOG"\n')
+        for n in ('sshd', 'systemctl'):
+            os.chmod(os.path.join(self.tmp.name, n), 0o755)
+        env = {'DSIP_SSHD_CONFIG': self.cfg}
+        if not t_ok:
+            env['STUB_T_FAIL'] = '1'
+        if leak:
+            env['STUB_LEAK'] = '1'
+        return env
+
+    def cfg_text(self):
+        with open(self.cfg) as fh:
+            return fh.read()
+
+    def test_sshd_failing_t_restores_and_dies(self):
+        env = self.sshd_setup(t_ok=False)
+        p, calls = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('sshd -t', p.stderr)
+        self.assertEqual(self.cfg_text(), 'Port 22\nAllowTcpForwarding yes\n')
+        self.assertNotIn('systemctl', calls)
+
+    def test_sshd_leaked_match_restores_and_dies(self):
+        env = self.sshd_setup(leak=True)
+        p, calls = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('leaked', p.stderr)
+        self.assertEqual(self.cfg_text(), 'Port 22\nAllowTcpForwarding yes\n')
+        self.assertNotIn('systemctl', calls)
+
+    def test_sshd_good_run_appends_block_reloads_and_is_idempotent(self):
+        env = self.sshd_setup()
+        p, calls = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('systemctl reload ssh', calls)
+        self.assertNotIn('restart', calls)
+        t = self.cfg_text()
+        self.assertTrue(t.startswith('Port 22\nAllowTcpForwarding yes\n# BEGIN dsiprepl'))
+        for line in ('Match User dsiprepl', 'AllowTcpForwarding local', 'AllowStreamLocalForwarding no',
+                     'PermitOpen 127.0.0.1:3306', 'PermitListen none', 'AllowAgentForwarding no',
+                     'X11Forwarding no', 'PermitTTY no', 'PermitUserRC no', 'ForceCommand /bin/false'):
+            self.assertIn('    ' + line if not line.startswith('Match') else line, t)
+        self.assertTrue(t.rstrip().endswith('# END dsiprepl'))
+        self.assertEqual(oct(os.stat(self.cfg).st_mode & 0o777), '0o644')
+        baks = [f for f in os.listdir(self.tmp.name) if f.startswith('sshd_config.dsiprepl-bak.')]
+        self.assertEqual(len(baks), 1)
+        p, _ = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.cfg_text(), t)
+        self.assertEqual(t.count('BEGIN dsiprepl'), 1)
+
+    def test_sshd_replaces_an_older_block_between_the_markers(self):
+        env = self.sshd_setup(base='Port 22\n# BEGIN dsiprepl (managed by replication.sh tunnel-sshd; keep this block last)\nMatch User dsiprepl\n    PermitTTY yes\n# END dsiprepl\n')
+        p, _ = self.run_fn('cmd_tunnel_sshd', env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        t = self.cfg_text()
+        self.assertNotIn('PermitTTY yes', t)
+        self.assertEqual(t.count('Match User dsiprepl'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
