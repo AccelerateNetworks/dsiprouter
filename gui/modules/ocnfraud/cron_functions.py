@@ -78,6 +78,9 @@ LRN_BACKFILL_MAX_DIPS = 3000
 # the same dip twice), and beyond the wasted spend, contention between
 # overlapping runs is the likely explanation for one observed hour
 # completing only 34 of its 3000-dip cap. See backfillLrn().
+DID_REPUTATION_LOCK_PATH = '/var/lib/dsiprouter/ocnfraud_didrep.lock'
+# present while Kamailio's reputation htables are known to be behind the cache
+DID_REPUTATION_RELOAD_MARKER = '/var/lib/dsiprouter/ocnfraud_didrep_reload_pending'
 LRN_BACKFILL_LOCK_PATH = '/var/lib/dsiprouter/ocnfraud_lrnbackfill.lock'
 
 # Cap on CallerAPI lookups per warmDidReputation() run. Sized against what the
@@ -253,42 +256,98 @@ def ingestAndDetect():
 # current candidates. Deliberately not every caller ID in dsip_shaken_log: that
 # is thousands of numbers, at a credit each, to populate a column nobody is
 # looking at. The set this warms is the set an operator is actually reading.
+def _reload_didrep_htables(looked_up):
+    """Reload the reputation htables after new lookups, or after an earlier
+    reload failed. Each table is reloaded on its own; the marker file records a
+    failure so the next run retries even if it learns nothing new (the rows are
+    already persisted, so nothing else would trigger the retry)."""
+    pending = os.path.exists(DID_REPUTATION_RELOAD_MARKER)
+    if not looked_up and not pending:
+        return True
+    try:
+        os.makedirs(os.path.dirname(DID_REPUTATION_RELOAD_MARKER), exist_ok=True)
+        open(DID_REPUTATION_RELOAD_MARKER, 'a').close()
+    except OSError as ex:
+        debugException(ex)
+    ok = True
+    for name in did_reputation.DID_REPUTATION_HTABLES:
+        try:
+            reload_htable(name)
+        except Exception as ex:
+            ok = False
+            debugException(ex)
+    if ok:
+        try:
+            os.remove(DID_REPUTATION_RELOAD_MARKER)
+        except OSError:
+            pass
+    return ok
+
+
+def _locked_didrep(fn):
+    """Run fn() under a non-blocking exclusive lock shared by both reputation
+    warmers: overlapping runs would read the same budget and buy the same
+    numbers twice. Returns None if another run holds it."""
+    os.makedirs(os.path.dirname(DID_REPUTATION_LOCK_PATH), exist_ok=True)
+    lock_file = open(DID_REPUTATION_LOCK_PATH, 'a')
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_file.close()
+        return None
+    try:
+        return fn()
+    finally:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+        lock_file.close()
+
+
 def warmDidReputation(limit=DID_REPUTATION_MAX_LOOKUPS):
     try:
         if not did_reputation.configured():
             return 0, 0, 0
 
-        tns = [r['orig_tn'] for r in tn_spam.list_entries()]
-        tns += [r['orig_tn'] for r in tn_spam.candidates()]
+        def run():
+            tns = [r['orig_tn'] for r in tn_spam.list_entries()]
+            tns += [r['orig_tn'] for r in tn_spam.candidates()]
 
-        # The spam list is warmed first and the candidates get whatever budget is
-        # left: an entry already on the list is one we have acted on, and a stale
-        # reading there is the one most likely to be re-read when deciding whether
-        # to promote or drop it. warm() dedupes and skips anything still fresh, so
-        # the usual run does far fewer lookups than this list is long.
-        return did_reputation.warm(tns, limit=limit)
+            # The spam list is warmed first and the candidates get whatever budget is
+            # left: an entry already on the list is one we have acted on, and a stale
+            # reading there is the one most likely to be re-read when deciding whether
+            # to promote or drop it. warm() dedupes and skips anything still fresh, so
+            # the usual run does far fewer lookups than this list is long. The same
+            # monthly budget as the inbound job applies.
+            allowance, _ = did_reputation.run_allowance(limit)
+            if allowance == 0:
+                return 0, 0, 0
+            result = did_reputation.warm(tns, limit=allowance)
+            _reload_didrep_htables(result[0])
+            return result
+
+        result = _locked_didrep(run)
+        return (0, 0, 0) if result is None else result
     except Exception as ex:
         debugException(ex)
         return 0, 0, 0
 
 
-
-# htables Kamailio enforces/names from (views over dsip_did_reputation_cache)
-DID_REPUTATION_HTABLES = ('didrep', 'didname')
-
-
 def warmInboundDidReputation():
     """Every minute: look up new inbound callers, then reload Kamailio's
-    reputation htables if anything new was learned."""
+    reputation htables if anything new was learned (or a reload is owed)."""
     try:
-        looked_up, failed, skipped, budget = did_reputation.warm_inbound()
-        if looked_up:
-            for name in DID_REPUTATION_HTABLES:
-                reload_htable(name)
-        return looked_up, failed, skipped, budget
+        def run():
+            if not did_reputation.configured():
+                return 0, 0, 0, 0
+            result = did_reputation.warm_inbound()
+            _reload_didrep_htables(result[0])
+            return result
+
+        result = _locked_didrep(run)
+        return (0, 0, 0, 0) if result is None else result
     except Exception as ex:
         debugException(ex)
         return 0, 0, 0, 0
+
 
 def checkEscalationDeadlines():
     try:

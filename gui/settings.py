@@ -107,6 +107,12 @@ BULKVS_LRN_API_URL = 'https://lrn.bulkvs.com/'
 # TODO: encrypt/decrypt this cred instead of storing in plaintext, as for FLOWROUTE_* above
 CALLERAPI_API_KEY = ''
 CALLERAPI_API_URL = 'https://api.callerapi.com'
+# Real-time reputation (ocnfraud didrepinbound, warmDidReputation): lookups
+# allowed per calendar month -- the plan's credit allowance. Automated runs stop
+# when it is spent; manual /ocnfraud/did-lookup refreshes are not counted against it.
+DID_REPUTATION_MONTHLY_BUDGET = 20000
+# Soft pacing limit per day. Unset: 3x an even daily share of the monthly budget.
+# DID_REPUTATION_DAILY_SOFT_MAX = 2000
 
 # Homer settings
 HOMER_ID = None
