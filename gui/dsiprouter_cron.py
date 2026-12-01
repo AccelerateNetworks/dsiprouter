@@ -22,6 +22,7 @@
 #               -   refreshrmd
 #               -   lrnbackfill
 #               -   didreputation
+#               -   didrepinbound
 #
 
 import sys
@@ -102,6 +103,10 @@ if __name__ == '__main__':
         elif cmd == 'didreputation':
             from modules.ocnfraud.cron_functions import warmDidReputation
             warmDidReputation()
+            sys.exit(0)
+        elif cmd == 'didrepinbound':
+            from modules.ocnfraud.cron_functions import warmInboundDidReputation
+            warmInboundDidReputation()
             sys.exit(0)
 
     sys.exit(1)

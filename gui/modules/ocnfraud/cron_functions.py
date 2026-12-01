@@ -272,6 +272,24 @@ def warmDidReputation(limit=DID_REPUTATION_MAX_LOOKUPS):
         return 0, 0, 0
 
 
+
+# htables Kamailio enforces/names from (views over dsip_did_reputation_cache)
+DID_REPUTATION_HTABLES = ('didrep', 'didname')
+
+
+def warmInboundDidReputation():
+    """Every minute: look up new inbound callers, then reload Kamailio's
+    reputation htables if anything new was learned."""
+    try:
+        looked_up, failed, skipped, budget = did_reputation.warm_inbound()
+        if looked_up:
+            for name in DID_REPUTATION_HTABLES:
+                reload_htable(name)
+        return looked_up, failed, skipped, budget
+    except Exception as ex:
+        debugException(ex)
+        return 0, 0, 0, 0
+
 def checkEscalationDeadlines():
     try:
         past_due = escalation.check_deadlines()

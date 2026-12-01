@@ -440,6 +440,64 @@ def warm(tns, max_age_days=CACHE_MAX_AGE_DAYS, limit=None):
     return looked_up, failed, len(pending) - looked_up - failed
 
 
+
+# --- real-time enforcement feed --------------------------------------------
+# Kamailio blocks DNO and spam caller IDs at call time (route[DID_REPUTATION_CHECK]
+# in stir-shaken.cfg) from htables loaded off views of this cache, and uses the
+# Hiya name ahead of a CNAM dip. It can't dip CallerAPI itself without stalling
+# a SIP worker, so this job looks up every new inbound caller within a minute or
+# two of its first call, then reloads those htables. The first call from a
+# never-seen number is therefore not blocked; every later one is.
+INBOUND_WINDOW_MINUTES = 15
+INBOUND_PER_RUN = 60
+DAILY_CAP_DEFAULT = 300   # credits/day; DID_REPUTATION_DAILY_CAP in settings.py
+
+
+def daily_cap():
+    try:
+        return max(0, int(getattr(settings, 'DID_REPUTATION_DAILY_CAP', DAILY_CAP_DEFAULT)))
+    except (TypeError, ValueError):
+        return DAILY_CAP_DEFAULT
+
+
+def lookups_today():
+    """Rows read from CallerAPI since midnight: the credits already spent today
+    (a number re-read twice in one day counts once, so this can only undercount
+    by re-reads, which warm() never does inside the cache's freshness window)."""
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM dsip_did_reputation_cache "
+                        "WHERE looked_up_at >= CURDATE()")
+            return int(cur.fetchone()['n'])
+
+
+def recent_inbound_callers(minutes=INBOUND_WINDOW_MINUTES):
+    """Caller IDs of inbound INVITEs in the last `minutes`, newest first."""
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT src_user, MAX(time) AS t FROM acc "
+                "WHERE method = 'INVITE' AND calltype = 'inbound' "
+                "AND time >= NOW() - INTERVAL %(m)s MINUTE "
+                "GROUP BY src_user ORDER BY t DESC",
+                {'m': int(minutes)},
+            )
+            rows = cur.fetchall()
+    return [k for k in (normalize_tn(r['src_user']) for r in rows) if k]
+
+
+def warm_inbound(minutes=INBOUND_WINDOW_MINUTES, per_run=INBOUND_PER_RUN):
+    """Look up new inbound callers within today's credit budget.
+    Returns (looked_up, failed, skipped, budget_left_before_run)."""
+    if not configured():
+        return 0, 0, 0, 0
+    budget = max(0, daily_cap() - lookups_today())
+    if budget == 0:
+        return 0, 0, 0, 0
+    looked_up, failed, skipped = warm(recent_inbound_callers(minutes), limit=min(per_run, budget))
+    return looked_up, failed, skipped, budget
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
