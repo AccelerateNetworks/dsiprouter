@@ -79,7 +79,15 @@ import sys
 import time
 from datetime import datetime
 
-INGEST_STATE_FILE = "/opt/dsiprouter/scripts/.stirshaken_ingest_state.json"
+# Where stirshaken_verification_ingest.py keeps its state (its save time is
+# the "ingest is current" signal). It has moved twice; look in each place,
+# newest first, so this keeps working across the move on any host.
+INGEST_STATE_FILES = (
+    [os.environ["STIRSHAKEN_INGEST_STATE"]] if os.environ.get("STIRSHAKEN_INGEST_STATE") else [
+        "/var/lib/dsiprouter-ingest/stirshaken_ingest_state.json",
+        "/var/lib/dsiprouter/stirshaken_ingest_state.json",
+        "/opt/dsiprouter/scripts/.stirshaken_ingest_state.json",
+    ])
 LOCK_FILE = "/tmp/.stirshaken_route_monitor.{mode}.lock"
 
 PROMPT_WINDOW_S = 60
@@ -634,10 +642,20 @@ def _evaluate_dest(where, flag_missing):
     return len(rows), counts
 
 
+def _ingest_saved_at():
+    """mtime of the newest ingest state file found, or None."""
+    times = []
+    for path in INGEST_STATE_FILES:
+        try:
+            times.append(os.stat(path).st_mtime)
+        except OSError:
+            continue
+    return max(times) if times else None
+
+
 def evaluate():
-    try:
-        ingest_at = os.stat(INGEST_STATE_FILE).st_mtime
-    except OSError:
+    ingest_at = _ingest_saved_at()
+    if ingest_at is None:
         _log("ingest state file missing; skipping")
         return
     now = time.time()
