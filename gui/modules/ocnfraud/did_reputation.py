@@ -60,6 +60,8 @@ if _gui_root not in sys.path:
 
 import argparse
 import json
+import re
+import threading
 from datetime import datetime
 
 import requests
@@ -142,7 +144,7 @@ def _e164(orig_tn):
     return '+' + orig_tn
 
 
-def _fetch(orig_tn, hlr=False):
+def _fetch(orig_tn, hlr=False, timeout=None):
     """
     One live lookup against /api/did-reputation/{phone}. Returns the parsed
     `data` object. Raises on transport/HTTP/JSON failure.
@@ -158,7 +160,7 @@ def _fetch(orig_tn, hlr=False):
         url,
         headers={'X-Auth': _api_key(), 'Accept': 'application/json'},
         params={'hlr': 'true'} if hlr else None,
-        timeout=FETCH_TIMEOUT_SECS,
+        timeout=timeout or FETCH_TIMEOUT_SECS,
     )
     if resp.status_code in (400, 401, 402, 500):
         try:
@@ -276,7 +278,8 @@ def _error_row(orig_tn, message):
     }
 
 
-def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False):
+def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False, timeout=None,
+           persist_errors=True):
     """
     Cached-or-dip. Returns the dsip_did_reputation_cache row as a dict, or None
     if `tn` isn't a NANP number or no API key is configured and nothing is cached.
@@ -293,6 +296,12 @@ def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False):
     of record, and a second, differently-sourced answer in its own column would
     invite the two being compared as if they disagreed about the same thing.
     It lands in `payload` and is rendered from there.
+
+    timeout overrides the HTTP timeout (the real-time path uses a short one).
+    persist_errors=False returns a transport/HTTP failure row, flagged
+    `transient_error`, WITHOUT writing it: a failure row is cached for the full
+    freshness window, which is right for a batch job but wrong for a call that
+    simply ran out of its 3 seconds.
     """
     orig_tn = normalize_tn(tn)
     if orig_tn is None:
@@ -312,7 +321,7 @@ def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False):
         return get_cached(orig_tn)
 
     try:
-        row = _row_from_payload(orig_tn, _fetch(orig_tn, hlr=hlr))
+        row = _row_from_payload(orig_tn, _fetch(orig_tn, hlr=hlr, timeout=timeout))
     except Exception as ex:
         # A failure must NOT overwrite a good reading. The two most likely
         # failures here are 401 (bad key) and 402 (out of credits), and both are
@@ -342,6 +351,9 @@ def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False):
             # account turns into a table full of numbers that look individually
             # checked-and-failed, and the spam page reads "lookup failed" for
             # every caller ID instead of the honest "not looked up".
+            return row
+        if not persist_errors:
+            row['transient_error'] = True
             return row
 
     with connection() as conn:
@@ -596,6 +608,103 @@ def warm_inbound(minutes=INBOUND_WINDOW_MINUTES, per_run=INBOUND_PER_RUN):
         return 0, 0, 0, remaining
     looked_up, failed, skipped = warm(recent_inbound_callers(minutes), limit=allowance)
     return looked_up, failed, skipped, remaining
+
+
+# --- real-time lookup (first call from a never-seen number) ----------------
+# Kamailio suspends the call and asks the local GUI (GET /api/v1/reputation/<tn>,
+# gui/modules/api/api_routes.py) -- never CallerAPI directly, so the key, the
+# risk/DNO logic, the cache row and the monthly budget all stay here.
+REALTIME_TIMEOUT_DEFAULT = 3.0   # DID_REPUTATION_REALTIME_TIMEOUT in settings.py
+
+# Hiya's category and reputation labels are not names. Must match the NOT IN
+# list of dsip_did_name_h (kamailio/defaults/dsip_did_reputation_views.sql).
+NON_NAME_LABELS = (
+    'no name available', 'business line', 'personal line', 'call center',
+    'unknown', 'unknown caller', 'wireless caller', 'unavailable', 'private',
+    'private number', 'anonymous', 'restricted', 'out of area', 'toll free',
+    'toll-free', 'scam likely', 'potential spam', 'spam risk', 'spam',
+    'telemarketer', 'fraud', 'robocall', 'suspected spam', 'unidentified',
+    'not available', 'blocked',
+)
+
+
+def safe_name(display_name):
+    """Hiya's display name as dsip_did_name_h would publish it: restricted to
+    a charset safe for a SIP From header, truncated, and empty (not a name)
+    for category labels."""
+    raw = (display_name or '').strip().lower()
+    if not raw or raw in NON_NAME_LABELS:
+        return ''
+    return re.sub(r"[^A-Za-z0-9 .,&'-]", '', display_name).strip()[:32].strip()
+
+
+_locks = {}
+_locks_mutex = threading.Lock()
+
+
+def _key_lock(key):
+    with _locks_mutex:
+        if len(_locks) > 4096:
+            _locks.clear()
+        return _locks.setdefault(key, threading.Lock())
+
+
+def realtime_timeout():
+    try:
+        return max(0.5, float(getattr(settings, 'DID_REPUTATION_REALTIME_TIMEOUT', REALTIME_TIMEOUT_DEFAULT)))
+    except (TypeError, ValueError):
+        return REALTIME_TIMEOUT_DEFAULT
+
+
+def _verdict(row):
+    if row is None or row.get('lookup_error'):
+        return 'unknown'
+    if row.get('dno_listed'):
+        return 'dno'
+    if row.get('risk') == RISK_SPAM:
+        return 'spam'
+    return 'clean'
+
+
+def realtime_lookup(tn):
+    """
+    The answer for one call in progress: {verdict: dno|spam|clean|unknown,
+    name, allowlisted, from_cache} (the flags as 0/1 so Kamailio's jansson
+    renders them as plain numbers). Raises ValueError for a non-NANP number.
+
+    A fresh cache row (inside CACHE_MAX_AGE_DAYS, the same window the htable
+    views use) is answered with no network. An allowlisted number is never
+    looked up. Otherwise one CallerAPI lookup with the short realtime timeout,
+    unless the monthly budget (or the daily soft max) is spent, in which case
+    this answers from cache only. A timeout or any transport failure is
+    reported as `unknown` and not cached.
+    """
+    key = normalize_tn(tn)
+    if key is None:
+        raise ValueError('not a NANP number')
+    allowed = key in allowlisted([key])
+
+    # one lookup per number at a time: a burst of first calls from the same new
+    # number would otherwise each buy it before the first row lands
+    with _key_lock(key):
+        with connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(GET_CACHED_SQL, {'orig_tn': key, 'max_age_days': CACHE_MAX_AGE_DAYS})
+                cached = cur.fetchone()
+
+        row, from_cache = cached, True
+        if cached is None and not allowed and configured():
+            allowance, _ = run_allowance(1)
+            if allowance > 0:
+                row = lookup(key, timeout=realtime_timeout(), persist_errors=False)
+                from_cache = False
+    verdict = _verdict(row)
+    return {
+        'verdict': verdict,
+        'name': safe_name(row.get('hiya_display_name')) if row and not row.get('lookup_error') else '',
+        'allowlisted': int(allowed),
+        'from_cache': int(from_cache),
+    }
 
 
 if __name__ == '__main__':
