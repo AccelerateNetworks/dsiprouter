@@ -39,7 +39,6 @@ import json
 import os
 import re
 import stat
-import stat
 import subprocess
 import sys
 import tempfile
@@ -273,10 +272,17 @@ def _read_new_lines(path, state, key):
     # Open first, then fstat the open handle: no stat-vs-open rotation race.
     # Any OSError (missing, unreadable, I/O error) propagates to _main, which
     # exits 1 without saving state.
-    with open(path, "rb") as f:
-        st = os.fstat(f.fileno())
+    # O_NONBLOCK so a FIFO planted at the path can't hang the open; no
+    # O_NOFOLLOW, since a log may legitimately be a symlink.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"{path}: not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as f:
         entry = state.get(key)
         if entry is None or entry.get("inode") != st.st_ino or entry.get("offset", 0) > st.st_size:
             offset = 0

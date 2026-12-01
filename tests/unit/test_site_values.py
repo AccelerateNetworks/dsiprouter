@@ -227,10 +227,13 @@ class GuiRule67Display(unittest.TestCase):
 
 class IngestMissingLog(Base):
 
-    SIGN = ('2026-12-01T00:00:00 [STIRSHAKEN_SIGN] placeholder\n')
+    # matches SIGN_RE, so a run that reads it really does reach the SQL path
+    SIGN = ('Dec  1 00:00:00 host kamailio[1]: [STIRSHAKEN_SIGN] callid=c1 '
+            'token=0123456789 gw=192.0.2.1 dest=+12065550101 from=+12065550102 '
+            'x5u=https://certs.example.net/0123456789 ts=1700000000\n')
 
     def _run(self, kam='present', nginx='present', state=True):
-        """kam/nginx: 'present' | 'missing' | 'dir' | 'unreadable'."""
+        """kam/nginx: 'present' | 'missing' | 'dir' | 'fifo' | 'unreadable'."""
         if state:
             write(self.new, {'kamailio': {'inode': 1, 'offset': 0},
                              'nginx': {'inode': 1, 'offset': 0}})
@@ -250,6 +253,8 @@ class IngestMissingLog(Base):
                     os.chmod(p, 0)
             elif kind == 'dir':
                 os.mkdir(p)
+            elif kind == 'fifo':
+                os.mkfifo(p)
         m.KAMAILIO_LOG, m.NGINX_LOG = paths['kamailio'], paths['nginx']
         with mock.patch.object(m, '_run_sql') as sql, \
                 mock.patch.object(m.subprocess, 'run') as run, \
@@ -286,6 +291,10 @@ class IngestMissingLog(Base):
         code, err, sql, run = self._run(nginx='dir')
         self._assert_stopped(code, sql, run)
 
+    def test_non_regular_file_exits_without_saving_state_fifo(self):
+        code, err, sql, run = self._run(nginx='fifo')
+        self._assert_stopped(code, sql, run)
+
     @unittest.skipIf(os.getuid() == 0, 'root can read mode-0 files')
     def test_unreadable_log_exits_without_saving_state(self):
         code, err, sql, run = self._run(nginx='unreadable')
@@ -308,6 +317,7 @@ class IngestMissingLog(Base):
             self.assertEqual(saved[key]['inode'],
                              os.stat(os.path.join(self.tmp.name, name)).st_ino)
         self.assertEqual(saved['kamailio']['offset'], len(self.SIGN))
+        self.assertGreater(sql.call_count, 0)           # the sign line was ingested
 
 
 if __name__ == '__main__':
