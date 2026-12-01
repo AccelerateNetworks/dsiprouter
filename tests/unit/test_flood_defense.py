@@ -46,6 +46,9 @@ class FloodDefense(unittest.TestCase):
             # after the allow-list flag and the ipban/pike check ...
             self.assertLess(body.index('allow_source_address_group()'), call)
             self.assertLess(body.index('pike_check_req()'), call)
+            # after reply-no-connect and force_rport, so a 503 reaches a NATed peer
+            self.assertLess(body.index('force_rport();'), call)
+            self.assertLess(body.index('set_reply_no_connect();'), call)
             # ... and before sanity and the per-group address lookups
             self.assertLess(call, body.index('sanity_check('))
             self.assertLess(call, body.index('allow_source_address(FLT_PBX)'))
@@ -68,6 +71,12 @@ class FloodDefense(unittest.TestCase):
         self.assertIn('if ($var(fd_limit) <= 0) {', known)
         self.assertIn('sl_send_reply("503", "Rate Limited");', known)
         self.assertIn('Retry-After: FLOOD_WINDOW', known)
+        # an accepted INVITE's retransmission is left to tm
+        self.assertLess(known.index('t_check_trans()'), known.index('sl_send_reply("503"'))
+        # dialog teardown and keepalives are never shed
+        exempt = known.index('is_method("BYE|CANCEL|ACK|OPTIONS")')
+        self.assertLess(exempt, known.index('$shtinc('))
+        self.assertIn('return;', known[exempt:exempt + 200])
 
     def test_known_ceilings_far_above_measured_peaks(self):
         # measured peak: 3 initial INVITEs/s from one carrier IP (30 days of acc)
@@ -76,19 +85,69 @@ class FloodDefense(unittest.TestCase):
         self.assertGreaterEqual(inv, 30)
         self.assertGreaterEqual(req, inv)
 
-    def test_unknown_initial_requests_dropped_without_reply(self):
+    def test_unknown_requests_dropped_without_reply(self):
         body = extract_route(self.cfg, 'FLOOD_DEFENSE')
         unknown = body[body.index('# unknown source'):]
         self.assertNotIn('sl_send_reply', unknown)
         self.assertNotIn('t_reply', unknown)
-        self.assertIn('(int)$ccp(flood.drop_unknown) == 1 && !has_totag() && !is_method("CANCEL|ACK")', unknown)
-        drop = unknown[unknown.index('$ccp(flood.drop_unknown)'):]
-        self.assertRegex(drop, r'is_method\("INVITE\|REGISTER"\)\)\s*\{[^}]*route\(SET_IPBAN\);')
+        self.assertNotIn('== 1', unknown.replace('$shtinc(floodcnt=>$var(fd_key)) == 1', ''))
+        # To-tag or CANCEL: only for a dialog or transaction of this host,
+        # and then never rate-banned (returns before unknown_rps)
+        self.assertIn('if (has_totag() || is_method("CANCEL")) {', unknown)
+        verified = unknown.index('if (is_known_dlg() || t_check_trans()) {')
+        self.assertIn('return;', unknown[verified:verified + 80])
+        self.assertLess(verified, unknown.index('flood.unknown_rps'))
+        # everything else (a To-tagless ACK included) is dropped
+        initial = unknown[unknown.index('else if ((int)$ccp(flood.drop_unknown) != 0) {'):]
+        self.assertNotIn('is_method("CANCEL|ACK")', unknown)
+        self.assertIn('route(FLOOD_DROP_UNKNOWN);', initial)
+        # a UDP INVITE/REGISTER may be spoofed: dropped, not banned
+        self.assertRegex(initial, r'is_method\("INVITE\|REGISTER"\) && proto != UDP\) \{[^}]*route\(SET_IPBAN\);')
+
+    def test_drop_path_keeps_no_per_source_state(self):
+        body = extract_route(self.cfg, 'FLOOD_DROP_UNKNOWN')
+        self.assertIn('$var(fd_key) = "drop|" + $var(fd_bucket);', body)
+        self.assertNotIn('$si +', body)
+        self.assertIn('route(FLOOD_DROP);', body)
+
+    def test_ipban_sized_for_floods(self):
+        line = next(l for l in self.cfg.splitlines() if '"ipban=>' in l)
+        self.assertGreaterEqual(int(re.search(r'size=(\d+)', line).group(1)), 12)
+        line = next(l for l in self.cfg.splitlines() if '"floodcnt=>' in l)
+        self.assertIn('updateexpire=0', line)
+
+    def test_group_zero_counts_as_allowed(self):
+        body = extract_route(self.cfg, 'REQINIT')
+        self.assertIn('$var(src_grp) = allow_source_address_group();', body)
+        self.assertIn('if ($var(src_grp) >= 0) {', body)
+        self.assertNotIn('if (allow_source_address_group())', self.cfg)
+
+    def test_ban_exits_close_stream_connections(self):
+        body = extract_route(self.cfg, 'REQINIT')
+        block = body[body.index('#!ifdef WITH_ANTIFLOOD'):body.index('#!endif', body.index('#!ifdef WITH_ANTIFLOOD'))]
+        self.assertEqual(block.count('route(FLOOD_DROP);'), 2)
+        self.assertNotRegex(block, r'\n\t+exit;')
+        # FLOOD_DROP exists whenever the antiflood block does
+        self.assertRegex(self.cfg, r'#!ifdef WITH_ANTIFLOOD\n(#[^\n]*\n)*route\[FLOOD_DROP\]')
+
+    def test_websocket_upgrade_refused_for_banned_or_unknown(self):
+        body = extract_route(self.cfg, 'xhttp:request')
+        wss = body.index('$Rp == "WSS_PORT"')
+        guard = body.index('$sht(ipban=>$si) != $null', wss)
+        self.assertLess(guard, body.index('ws_handle_handshake()'))
+        self.assertIn('tcp_close_connection();', body[guard:guard + 300])
 
     def test_scanner_user_agents_banned(self):
         body = extract_route(self.cfg, 'FLOOD_DEFENSE')
         m = re.search(r'if \(\$ua =~ "([^"]+)"\) \{([^}]*)\}', body)
         self.assertIsNotNone(m)
+        # anchored, so "SipClient" or "...smapi..." never match
+        self.assertTrue(m.group(1).startswith('^('))
+        ua = re.compile(m.group(1), re.I)
+        for bad in ('friendly-scanner', 'sipvicious 0.3', 'sipcli/v1.8', 'VaxSIPUserAgent/3.1', 'iWar'):
+            self.assertRegex(bad, ua)
+        for good in ('SipClient/2.0', 'Grandstream iWare', 'smapi-agent', 'Asterisk PBX 20'):
+            self.assertNotRegex(good, ua)
         for ua in ('friendly-scanner', 'sipvicious', 'sipcli', 'VaxSIPUserAgent'):
             self.assertIn(ua, m.group(1))
         self.assertIn('route(SET_IPBAN);', m.group(2))
@@ -98,14 +157,17 @@ class FloodDefense(unittest.TestCase):
 
     def test_drop_closes_stream_connections_and_exits(self):
         body = extract_route(self.cfg, 'FLOOD_DROP')
-        self.assertIn('if (proto == TCP || proto == TLS) {', body)
+        self.assertIn('if (proto == TCP || proto == TLS || proto == WS || proto == WSS) {', body)
         self.assertIn('tcp_close_connection();', body)
         self.assertTrue(body.rstrip('}').rstrip().endswith('exit;'))
         self.assertRegex(self.cfg, r'#!ifdef WITH_FLOOD_DEFENSE\nloadmodule "tcpops.so"\n#!endif')
 
     def test_tcp_and_tls_connection_limits(self):
-        self.assertRegex(self.cfg, r'#!ifdef WITH_FLOOD_DEFENSE\n(#[^\n]*\n)*tcp_accept_iplimit = \d+\n#!endif')
+        self.assertRegex(self.cfg, r'#!ifdef WITH_FLOOD_DEFENSE\n(#[^\n]*\n)*tcp_accept_iplimit = \d+\n')
         self.assertIn('modparam("tls", "connection_timeout", 60)', self.cfg)
+        # dead NATed connections are reaped long before the lifetime
+        for p in ('tcp_keepalive = yes', 'tcp_keepidle = 300', 'tcp_keepintvl = 30', 'tcp_keepcnt = 4'):
+            self.assertIn(p + '\n', self.cfg)
         # the idle lifetime for connections with traffic is unchanged
         self.assertIn('tcp_connection_lifetime = 3605', self.cfg)
 

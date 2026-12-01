@@ -187,8 +187,12 @@ def free_port():
     return p
 
 
-@unittest.skipIf(KAM is None or not os.path.isdir(MPATH), 'kamailio not installed')
-class KamailioRoutes(unittest.TestCase):
+class KamailioProcess:
+    """Runs one throwaway Kamailio on loopback for a TestCase class.
+    Subclasses set HARNESS (cfg text builder) and PROBE (headers of the
+    OPTIONS that must get a 200 once it is up)."""
+    HARNESS = staticmethod(lambda port: harness_cfg(port))
+    PROBE = {}
 
     @classmethod
     def setUpClass(cls):
@@ -196,7 +200,7 @@ class KamailioRoutes(unittest.TestCase):
         cls.port = free_port()
         cfg = os.path.join(cls.tmp, 'k.cfg')
         with open(cfg, 'w') as f:
-            f.write(harness_cfg(cls.port))
+            f.write(cls.HARNESS(cls.port))
         cls.log = open(os.path.join(cls.tmp, 'k.log'), 'w+')
         cls.proc = subprocess.Popen(
             [KAM, '-f', cfg, '-DD', '-E', '-M', '32', '-m', '32', '-P', os.path.join(cls.tmp, 'k.pid')],
@@ -208,7 +212,7 @@ class KamailioRoutes(unittest.TestCase):
             if cls.proc.poll() is not None:
                 break
             try:
-                if cls.send('OPTIONS', {}).startswith('SIP/2.0 200'):
+                if cls.send('OPTIONS', dict(cls.PROBE)).startswith('SIP/2.0 200'):
                     return
             except socket.timeout:
                 pass
@@ -262,6 +266,11 @@ class KamailioRoutes(unittest.TestCase):
     def header(reply, name):
         m = re.search(r'^' + re.escape(name) + r':\s?(.*)$', reply, re.M | re.I)
         return m.group(1).rstrip('\r') if m else None
+
+
+
+@unittest.skipIf(KAM is None or not os.path.isdir(MPATH), 'kamailio not installed')
+class KamailioRoutes(KamailioProcess, unittest.TestCase):
 
     # ------------------------------------------------- symmetric signalling
     def send_from(self, via_host, contact_host, allowed=False):
@@ -441,6 +450,148 @@ class KamailioRoutes(unittest.TestCase):
                 self.assertEqual(r.split('\r\n')[0], 'SIP/2.0 ' + status)
                 self.assertEqual(self.header(r, 'Reason'), reason)
 
+
+
+def flood_cfg_lines():
+    """The template's ipban/floodcnt htables and flood/ipban cfg params,
+    verbatim, with DMQ replication off and a 1/s known-INVITE ceiling."""
+    keep = []
+    for l in LCR.split('\n'):
+        if re.match(r'modparam\("htable", "htable", "(ipban|floodcnt)=>', l) or \
+                re.match(r'(flood|rate_limiting)\.\w+ = ', l):
+            keep.append(l.replace('DMQ_REPLICATE_ENABLED', '0'))
+    text = '\n'.join(keep)
+    return re.sub(r'^flood\.known_invite_cps = \d+', 'flood.known_invite_cps = 1', text, flags=re.M)
+
+
+def flood_harness_cfg(port):
+    return f"""#!KAMAILIO
+#!define WITH_ANTIFLOOD
+#!define WITH_FLOOD_DEFENSE
+#!define FLT_SRC_ALLOWED 3
+#!define FLB_SRC_SELF 10
+#!substdef "!FLOOD_WINDOW!10!g"
+debug=2
+log_stderror=yes
+fork=yes
+children=1
+tcp_children=1
+auto_aliases=no
+listen=udp:127.0.0.1:{port}
+listen=tcp:127.0.0.1:{port}
+mpath="{MPATH}"
+loadmodule "kex.so"
+loadmodule "sl.so"
+loadmodule "tm.so"
+loadmodule "pv.so"
+loadmodule "xlog.so"
+loadmodule "textops.so"
+loadmodule "siputils.so"
+loadmodule "htable.so"
+loadmodule "dialog.so"
+loadmodule "tcpops.so"
+{flood_cfg_lines()}
+
+request_route {{
+	switch ($hdr(X-Test)) {{
+	case "reset":
+		sht_rm_name_re("ipban=>.*");
+		sht_rm_name_re("floodcnt=>.*");
+		sl_send_reply("200", "reset");
+		exit;
+	case "banned":
+		if ($sht(ipban=>$si) != $null) {{ sl_send_reply("200", "banned"); }}
+		else {{ sl_send_reply("200", "free"); }}
+		exit;
+	}}
+	if ($hdr(X-Allowed) == "1") {{ setflag(FLT_SRC_ALLOWED); }}
+	route(FLOOD_DEFENSE);
+	sl_send_reply("200", "passed");
+	exit;
+}}
+
+{extract_route(LCR, 'FLOOD_DEFENSE')}
+
+{extract_route(LCR, 'FLOOD_DROP_UNKNOWN')}
+
+{extract_route(LCR, 'FLOOD_DROP')}
+
+{extract_route(LCR, 'SET_IPBAN')}
+"""
+
+
+@unittest.skipIf(KAM is None or not os.path.isdir(MPATH), 'kamailio not installed')
+class FloodDefenseRuntime(KamailioProcess, unittest.TestCase):
+    """route[FLOOD_DEFENSE] as written, on loopback. 127.0.0.1 is 'unknown'
+    unless the request carries X-Allowed: 1 (FLT_SRC_ALLOWED)."""
+    HARNESS = staticmethod(flood_harness_cfg)
+    PROBE = {'X-Test': 'reset'}
+
+    def setUp(self):
+        self.assertIn('reset', self.send('OPTIONS', {'X-Test': 'reset'}).split('\r\n')[0])
+
+    def banned(self):
+        return self.send('OPTIONS', {'X-Test': 'banned'}).split('\r\n')[0].endswith('banned')
+
+    def dropped(self, method, headers=None):
+        try:
+            self.send(method, headers or {})
+            return False
+        except socket.timeout:
+            return True
+
+    def test_unknown_options_and_udp_invite_dropped_not_banned(self):
+        self.assertTrue(self.dropped('OPTIONS'))
+        self.assertTrue(self.dropped('INVITE'))
+        self.assertTrue(self.dropped('REGISTER'))
+        # UDP sources may be spoofed: no ban (pike handles repeaters)
+        self.assertFalse(self.banned())
+
+    def test_scanner_user_agent_banned(self):
+        self.assertTrue(self.dropped('OPTIONS', {'User-Agent': 'friendly-scanner'}))
+        self.assertTrue(self.banned())
+
+    def test_unknown_unverified_in_dialog_dropped(self):
+        to = '<sip:+12065550101@lcr.example.net>;tag=forged1'
+        self.assertTrue(self.dropped('BYE', {'To': to}))
+        self.assertTrue(self.dropped('CANCEL'))
+        # a To-tagless ACK is not a real ACK
+        self.assertTrue(self.dropped('ACK'))
+        self.assertFalse(self.banned())
+
+    def test_known_bye_and_options_never_shed(self):
+        for _ in range(30):
+            r = self.send('BYE', {'X-Allowed': '1', 'To': '<sip:+12065550101@lcr.example.net>;tag=t1'})
+            self.assertTrue(r.startswith('SIP/2.0 200'), r)
+            r = self.send('OPTIONS', {'X-Allowed': '1'})
+            self.assertTrue(r.startswith('SIP/2.0 200'), r)
+
+    def test_known_invite_ceiling_gets_503_not_ban(self):
+        # ceiling 1/s here = 10 per 10 s window; 25 cross it even if a
+        # window boundary falls inside the burst
+        codes = []
+        for _ in range(25):
+            r = self.send('INVITE', {'X-Allowed': '1'})
+            codes.append(r.split(' ')[1])
+            if codes[-1] == '503':
+                self.assertEqual(self.header(r, 'Retry-After'), '10')
+        self.assertIn('503', codes)
+        self.assertGreaterEqual(codes.count('200'), 10)
+        self.assertFalse(self.banned())
+
+    def test_unknown_tcp_drop_closes_connection(self):
+        t = socket.create_connection(('127.0.0.1', self.port), timeout=3)
+        try:
+            lport = t.getsockname()[1]
+            msg = (f'OPTIONS sip:probe@127.0.0.1:{self.port} SIP/2.0\r\n'
+                   f'Via: SIP/2.0/TCP 127.0.0.1:{lport};branch=z9hG4bK{uuid.uuid4().hex[:12]}\r\n'
+                   'Max-Forwards: 70\r\nFrom: <sip:a@example.net>;tag=1\r\n'
+                   'To: <sip:probe@example.net>\r\n'
+                   f'Call-ID: {uuid.uuid4()}\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n')
+            t.sendall(msg.encode())
+            self.assertEqual(t.recv(4096), b'')
+        finally:
+            t.close()
 
 
 class AntifloodExemption(unittest.TestCase):
