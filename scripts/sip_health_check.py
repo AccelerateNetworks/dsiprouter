@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""Health checks for a dSIPRouter SIP host (LCR or SBC).
+
+Checks (stdlib only, read-only against the local host):
+  kamailio   kamcmd core.uptime, core.shmmem (free ratio), version reachable
+  dispatcher kamcmd dispatcher.list: per set active/inactive/probing/disabled
+             destinations, per-flag counts (e.g. AX), a set with none active fails
+  rtpengine  NG protocol "ping" on the control socket from rtpengine.conf
+  mariadb    SELECT 1 over the local socket, thread usage
+  replication SHOW ALL SLAVES STATUS: IO/SQL threads and lag per connection
+  gui        GET the GUI login page over HTTPS (certificate not verified: local)
+  sip        SIP OPTIONS to every kamailio listening socket (inbound path:
+             the same sockets carriers and customers hit); TLS ports use TLS,
+             other TCP ports a connect only. Any 2xx-4xx answer counts as alive.
+
+Outbound health comes from the dispatcher check (Kamailio's own OPTIONS
+pings to every carrier gateway, with latency) so no call is ever needed.
+
+Output: Prometheus textfile-collector metrics (written atomically) and exit
+status 0 (all good), 1 (a check failed), 2 (usage error / refused).
+
+Synthetic call (OFF unless explicitly asked, may be billed):
+  --place-test-call --i-understand-this-may-be-billed --call-to NUMBER
+  --call-via HOST[:PORT] [--call-from USER] [--call-direction inbound|outbound]
+  Sends one INVITE, and CANCELs as soon as the far end rings (not answered,
+  so normally not billed). If the call is answered anyway it is ACKed and
+  hung up at once. Carrier billing rules differ: pick a test number you are
+  allowed to dial. Digest credentials, if the router challenges, come from
+  the HEALTH_SIP_USER / HEALTH_SIP_PASS environment variables.
+"""
+import argparse
+import hashlib
+import os
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_TEXTFILE_DIR = '/var/lib/prometheus/node-exporter'   # Debian node-exporter default
+PROM_NAME = 'callpipe_health.prom'
+RTPENGINE_CONF = '/etc/rtpengine/rtpengine.conf'
+
+# --------------------------------------------------------------- metrics
+
+
+class Metrics:
+    """Collects samples, renders the text exposition format."""
+
+    def __init__(self):
+        self._help = {}
+        self._samples = []
+
+    def add(self, name, value, labels=None, help_text=None, mtype='gauge'):
+        if help_text and name not in self._help:
+            self._help[name] = (mtype, help_text)
+        self._samples.append((name, labels or {}, value))
+
+    @staticmethod
+    def _esc(v):
+        return str(v).replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+
+    def render(self):
+        out, seen = [], set()
+        for name, labels, value in sorted(self._samples, key=lambda s: s[0]):
+            if name not in seen:
+                seen.add(name)
+                if name in self._help:
+                    out.append(f'# HELP {name} {self._help[name][1]}')
+                    out.append(f'# TYPE {name} {self._help[name][0]}')
+            lab = ''
+            if labels:
+                lab = '{' + ','.join(f'{k}="{self._esc(v)}"' for k, v in sorted(labels.items())) + '}'
+            out.append(f'{name}{lab} {value}')
+        return '\n'.join(out) + '\n'
+
+
+def write_textfile(path, text):
+    """Atomic: node_exporter must never read a half-written file."""
+    d = os.path.dirname(path) or '.'
+    fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path), dir=d)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def run(cmd, timeout=10, inp=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=inp)
+    return p.returncode, p.stdout, p.stderr
+
+
+# --------------------------------------------------------------- kamailio
+
+def parse_kamcmd_kv(text):
+    """kamcmd prints '{\\n\\tkey: value\\n ...}' blocks."""
+    kv = {}
+    for line in text.splitlines():
+        m = re.match(r'^\s*([A-Za-z_]+):\s*(.*?)\s*$', line)
+        if m:
+            kv[m.group(1)] = m.group(2)
+    return kv
+
+
+def parse_dispatcher_list(text):
+    """-> [{'set': int, 'uri': str, 'flags': str, 'latency_avg': int|None, 'timeout': int|None}]"""
+    dests, setid, cur = [], None, None
+    for line in text.splitlines():
+        s = line.strip()
+        m = re.match(r'^ID:\s*(-?\d+)$', s)
+        if m:
+            setid = int(m.group(1))
+        elif s.startswith('DEST:'):
+            cur = {'set': setid, 'uri': '', 'flags': '', 'latency_avg': None, 'timeout': None}
+            dests.append(cur)
+        elif cur is not None:
+            m = re.match(r'^(URI|FLAGS|AVG|TIMEOUT):\s*(.*)$', s)
+            if m:
+                k, v = m.groups()
+                if k == 'URI':
+                    cur['uri'] = v
+                elif k == 'FLAGS':
+                    cur['flags'] = v
+                elif k == 'AVG' and v.lstrip('-').isdigit():
+                    cur['latency_avg'] = int(v)
+                elif k == 'TIMEOUT' and v.isdigit():
+                    cur['timeout'] = int(v)
+    return dests
+
+
+def dest_state(flags):
+    f = flags.upper()
+    if 'D' in f:
+        return 'disabled'
+    if 'I' in f:
+        return 'inactive'
+    if 'P' in f:
+        return 'probing'
+    if 'A' in f:
+        return 'active'
+    return 'inactive'
+
+
+def uri_host(uri):
+    m = re.match(r'^sips?:(?:[^@]*@)?(\[[^\]]+\]|[^:;>]+)', uri)
+    return m.group(1) if m else uri
+
+
+def check_kamailio(args, m):
+    rc, out, err = run([args.kamcmd, 'core.uptime'])
+    if rc != 0:
+        return False, 'kamcmd core.uptime failed: ' + (err.strip() or out.strip())[:120]
+    up = parse_kamcmd_kv(out)
+    uptime = int(up.get('uptime', '0') or 0)
+    m.add('callpipe_kamailio_uptime_seconds', uptime, help_text='Kamailio uptime from kamcmd core.uptime')
+    ok, msg = True, f'uptime {uptime}s'
+    rc, out, _ = run([args.kamcmd, 'core.shmmem'])
+    if rc == 0:
+        sh = parse_kamcmd_kv(out)
+        total, free = int(sh.get('total', '0') or 0), int(sh.get('free', '0') or 0)
+        if total:
+            ratio = free / total
+            m.add('callpipe_kamailio_shm_free_bytes', free, help_text='Free shared memory')
+            m.add('callpipe_kamailio_shm_total_bytes', total, help_text='Total shared memory')
+            m.add('callpipe_kamailio_shm_free_ratio', round(ratio, 4), help_text='Free/total shared memory')
+            if ratio * 100 < args.shm_min_free_pct:
+                ok, msg = False, f'shm free {ratio * 100:.1f}% < {args.shm_min_free_pct}%'
+    else:
+        ok, msg = False, 'kamcmd core.shmmem failed'
+    return ok, msg
+
+
+def check_dispatcher(args, m):
+    rc, out, err = run([args.kamcmd, 'dispatcher.list'])
+    if rc != 0:
+        return False, 'kamcmd dispatcher.list failed: ' + (err.strip() or out.strip())[:120]
+    dests = parse_dispatcher_list(out)
+    if not dests:
+        return False, 'dispatcher has no destinations'
+    ignore = {int(x) for x in args.ds_ignore_sets.split(',') if x.strip()}
+    sets, flagcount = {}, {}
+    for d in dests:
+        st = dest_state(d['flags'])
+        sets.setdefault(d['set'], {'active': 0, 'inactive': 0, 'probing': 0, 'disabled': 0})[st] += 1
+        flagcount[d['flags']] = flagcount.get(d['flags'], 0) + 1
+        lab = {'set': d['set'], 'dest': uri_host(d['uri'])}
+        if d['latency_avg'] is not None:
+            m.add('callpipe_dispatcher_latency_avg_ms', d['latency_avg'], lab,
+                  'Average OPTIONS ping latency to the destination (ds_ping_latency_stats)')
+        if d['timeout'] is not None:
+            m.add('callpipe_dispatcher_ping_timeouts', d['timeout'], lab, 'Ping timeouts counted by dispatcher')
+    bad = []
+    for sid, c in sorted(sets.items()):
+        for st, n in c.items():
+            m.add('callpipe_dispatcher_destinations', n, {'set': sid, 'state': st},
+                  'Dispatcher destinations by set and state')
+        if c['active'] == 0 and sid not in ignore and sum(c.values()) > c['disabled']:
+            bad.append(sid)
+    for fl, n in sorted(flagcount.items()):
+        m.add('callpipe_dispatcher_flags', n, {'flags': fl}, 'Dispatcher destinations by raw flags (AX = active)')
+    total_active = sum(c['active'] for c in sets.values())
+    msg = f'{total_active}/{len(dests)} active in {len(sets)} sets'
+    if bad:
+        return False, msg + '; no active destination in set(s) ' + ','.join(map(str, bad))
+    return True, msg
+
+
+# --------------------------------------------------------------- rtpengine
+
+def rtpengine_ng_addr(conf_path):
+    """-> (host, port) of listen-ng from rtpengine.conf (udp/tcp prefixes tolerated)."""
+    try:
+        text = open(conf_path).read()
+    except OSError:
+        return None
+    m = re.search(r'^\s*listen-ng\s*=\s*(?:(?:udp|tcp):)?(\[[^\]]+\]|[^:\s]+):(\d+)', text, re.M)
+    if not m:
+        return None
+    return m.group(1).strip('[]'), int(m.group(2))
+
+
+def ng_ping(host, port, timeout=2.0):
+    """bencode 'ping' over UDP; returns round trip seconds or raises."""
+    fam = socket.AF_INET6 if ':' in host else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    cookie = secrets.token_hex(4).encode()
+    try:
+        t0 = time.monotonic()
+        s.sendto(cookie + b' d7:command4:pinge', (host, port))
+        data, _ = s.recvfrom(512)
+        rtt = time.monotonic() - t0
+    finally:
+        s.close()
+    if not data.startswith(cookie + b' ') or b'4:pong' not in data:
+        raise ValueError('unexpected NG reply %r' % data[:40])
+    return rtt
+
+
+def check_rtpengine(args, m):
+    if args.rtpengine_addr:
+        h, _, p = args.rtpengine_addr.rpartition(':')
+        addr = (h.strip('[]'), int(p))
+    else:
+        addr = rtpengine_ng_addr(args.rtpengine_conf)
+    if not addr:
+        return False, f'no listen-ng in {args.rtpengine_conf}'
+    try:
+        rtt = ng_ping(addr[0], addr[1])
+    except (OSError, ValueError) as e:
+        return False, f'ng ping {addr[0]}:{addr[1]} failed: {e}'
+    m.add('callpipe_rtpengine_ng_ping_seconds', round(rtt, 5), help_text='RTPEngine NG ping round trip')
+    return True, f'pong in {rtt * 1000:.1f}ms'
+
+
+# --------------------------------------------------------------- mariadb
+
+def mysql_cmd(args, sql, names=False):
+    """names=True keeps column names (needed to parse \\G output; -N would drop them)."""
+    cmd = [args.mysql]
+    if args.mysql_defaults_file:
+        cmd.insert(1, f'--defaults-file={args.mysql_defaults_file}')
+    return cmd + ([] if names else ['-N']) + ['-B', '-e', sql]
+
+
+def parse_slaves_status(text):
+    """SHOW ALL SLAVES STATUS\\G -> list of dicts keyed by field name."""
+    rows, cur = [], None
+    for line in text.splitlines():
+        if line.startswith('*****'):
+            cur = {}
+            rows.append(cur)
+            continue
+        m = re.match(r'^\s*([A-Za-z_]+):\s?(.*)$', line)
+        if m and cur is not None:
+            cur[m.group(1)] = m.group(2).strip()
+    return rows
+
+
+def check_mariadb(args, m):
+    try:
+        rc, out, err = run(mysql_cmd(args, 'SELECT 1'))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'mysql client failed: {e}'
+    if rc != 0 or out.strip() != '1':
+        return False, 'SELECT 1 failed: ' + err.strip()[:120]
+    rc, out, _ = run(mysql_cmd(args, "SHOW GLOBAL STATUS WHERE Variable_name IN "
+                                     "('Threads_connected','Threads_running')"))
+    st = dict(l.split('\t') for l in out.splitlines() if '\t' in l)
+    for k, name in (('Threads_connected', 'callpipe_mariadb_threads_connected'),
+                    ('Threads_running', 'callpipe_mariadb_threads_running')):
+        if k in st and st[k].isdigit():
+            m.add(name, int(st[k]), help_text=f'MariaDB {k}')
+    return True, f"{st.get('Threads_connected', '?')} threads"
+
+
+def check_replication(args, m):
+    try:
+        rc, out, err = run(mysql_cmd(args, 'SHOW ALL SLAVES STATUS\\G', names=True))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'mysql client failed: {e}'
+    if rc != 0:
+        return False, 'SHOW ALL SLAVES STATUS failed: ' + err.strip()[:120]
+    rows = parse_slaves_status(out)
+    m.add('callpipe_mariadb_replication_connections', len(rows), help_text='Configured replication connections')
+    if not rows:
+        if args.require_replication:
+            return False, 'no replication connection configured'
+        return True, 'no replication configured'
+    bad = []
+    for r in rows:
+        name = r.get('Connection_name', '')
+        io, sql = r.get('Slave_IO_Running') == 'Yes', r.get('Slave_SQL_Running') == 'Yes'
+        lag = r.get('Seconds_Behind_Master', 'NULL')
+        lagv = int(lag) if lag.isdigit() else None
+        lab = {'connection': name}
+        m.add('callpipe_mariadb_replication_io_running', int(io), lab, 'Replica IO thread running')
+        m.add('callpipe_mariadb_replication_sql_running', int(sql), lab, 'Replica SQL thread running')
+        if lagv is not None:
+            m.add('callpipe_mariadb_replication_lag_seconds', lagv, lab, 'Seconds_Behind_Master')
+        for k in ('Last_IO_Errno', 'Last_SQL_Errno'):
+            if r.get(k, '').isdigit():
+                m.add('callpipe_mariadb_replication_' + k.lower(), int(r[k]), lab, f'{k} (0 = none)')
+        if not (io and sql):
+            bad.append(f'{name or "default"}: IO={r.get("Slave_IO_Running")} SQL={r.get("Slave_SQL_Running")}')
+        elif lagv is None or lagv > args.max_repl_lag:
+            bad.append(f'{name or "default"}: lag {lag}')
+    if bad:
+        return False, '; '.join(bad)
+    return True, f'{len(rows)} connection(s) running'
+
+
+# --------------------------------------------------------------- gui
+
+def check_gui(args, m):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(args.gui_url, timeout=args.timeout, context=ctx) as r:
+            code, body = r.status, r.read(65536).decode('utf-8', 'replace')
+    except urllib.error.HTTPError as e:
+        code, body = e.code, ''
+    except (OSError, ValueError) as e:
+        return False, f'GET {args.gui_url} failed: {e}'
+    dt = time.monotonic() - t0
+    m.add('callpipe_gui_http_status', code, help_text='HTTP status of the GUI login page (after redirects)')
+    m.add('callpipe_gui_response_seconds', round(dt, 4), help_text='GUI login page response time')
+    if code != 200:
+        return False, f'HTTP {code}'
+    if args.gui_marker and args.gui_marker.lower() not in body.lower():
+        return False, f'HTTP 200 but "{args.gui_marker}" not in page'
+    return True, f'HTTP 200 in {dt * 1000:.0f}ms'
+
+
+# --------------------------------------------------------------- sip options
+
+def parse_ss_listeners(text, proc='kamailio'):
+    """`ss -H -lntup` -> sorted set of (proto, addr, port) owned by `proc`."""
+    socks = set()
+    for line in text.splitlines():
+        if f'"{proc}"' not in line:
+            continue
+        f = line.split()
+        if len(f) < 5:
+            continue
+        proto = f[0]
+        if proto not in ('udp', 'tcp'):
+            continue
+        local = f[4]
+        addr, _, port = local.rpartition(':')
+        addr = addr.strip('[]').split('%')[0]
+        if addr in ('*', '0.0.0.0'):
+            addr = '127.0.0.1'
+        elif addr == '::':
+            addr = '::1'
+        if port.isdigit():
+            socks.add((proto, addr, int(port)))
+    return sorted(socks)
+
+
+def build_options(host, port, proto, local_ip, local_port):
+    branch = 'z9hG4bK' + secrets.token_hex(6)
+    h = f'[{host}]' if ':' in host else host
+    via_proto = {'udp': 'UDP', 'tcp': 'TCP', 'tls': 'TLS'}[proto]
+    lh = f'[{local_ip}]' if ':' in local_ip else local_ip
+    return (f'OPTIONS sip:healthcheck@{h}:{port} SIP/2.0\r\n'
+            f'Via: SIP/2.0/{via_proto} {lh}:{local_port};branch={branch};rport\r\n'
+            'Max-Forwards: 5\r\n'
+            f'From: <sip:healthcheck@{lh}>;tag={secrets.token_hex(4)}\r\n'
+            f'To: <sip:healthcheck@{h}:{port}>\r\n'
+            f'Call-ID: hc-{secrets.token_hex(8)}\r\n'
+            'CSeq: 1 OPTIONS\r\n'
+            'User-Agent: callpipe-health\r\n'
+            'Content-Length: 0\r\n\r\n').encode()
+
+
+def parse_status(data):
+    m = re.match(rb'SIP/2\.0 (\d{3})', data)
+    return int(m.group(1)) if m else None
+
+
+TLS_PEER_REJECT = ('CERTIFICATE_REQUIRED', 'certificate required', 'BAD_CERTIFICATE', 'bad certificate',
+                   'UNKNOWN_CA', 'unknown ca', 'HANDSHAKE_FAILURE')
+
+
+def tls_peer_rejected(exc):
+    """True if the TLS peer is alive but refused us (e.g. mandatory client cert)."""
+    return isinstance(exc, ssl.SSLError) and any(t in str(exc) for t in TLS_PEER_REJECT)
+
+
+def sip_options(proto, host, port, timeout=3.0, tls_cert=None, tls_key=None):
+    """-> (status_code, rtt_seconds). Raises OSError/ssl.SSLError/ValueError.
+
+    A TLS listener that demands a client certificate we do not have answers with
+    an alert (TLS 1.3 delivers it on the first read); see tls_peer_rejected()."""
+    fam = socket.AF_INET6 if ':' in host else socket.AF_INET
+    t0 = time.monotonic()
+    if proto == 'udp':
+        s = socket.socket(fam, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        try:
+            s.connect((host, port))
+            lip, lport = s.getsockname()[:2]
+            s.send(build_options(host, port, 'udp', lip, lport))
+            while True:
+                data = s.recv(65535)
+                code = parse_status(data)
+                if code is not None and code >= 200:
+                    return code, time.monotonic() - t0
+        finally:
+            s.close()
+    s = socket.create_connection((host, port), timeout=timeout)
+    try:
+        if proto == 'tls':
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            if tls_cert:
+                ctx.load_cert_chain(tls_cert, tls_key or None)
+            s = ctx.wrap_socket(s, server_hostname=host if ':' not in host else None)
+        lip, lport = s.getsockname()[:2]
+        s.sendall(build_options(host, port, proto, lip, lport))
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = s.recv(65535)
+            if not chunk:
+                break
+            buf += chunk
+        code = parse_status(buf)
+        if code is None:
+            raise ValueError('no SIP status line')
+        return code, time.monotonic() - t0
+    finally:
+        s.close()
+
+
+def check_sip(args, m):
+    try:
+        rc, out, err = run(['ss', '-H', '-lntup'])
+    except OSError as e:
+        return False, f'ss failed: {e}'
+    skip = {int(x) for x in args.skip_ports.split(',') if x.strip()}
+    tls_ports = {int(x) for x in args.tls_ports.split(',') if x.strip()}
+    plain_tcp = {int(x) for x in args.connect_only_ports.split(',') if x.strip()}
+    socks = [s for s in parse_ss_listeners(out) if s[2] not in skip]
+    if not socks:
+        return False, 'no kamailio listening sockets found'
+    bad = []
+    for proto, addr, port in socks:
+        lab = {'proto': 'tls' if (proto == 'tcp' and port in tls_ports) else proto, 'addr': addr, 'port': port}
+        try:
+            if proto == 'tcp' and port in plain_tcp:
+                t0 = time.monotonic()
+                socket.create_connection((addr, port), timeout=args.timeout).close()
+                code, rtt = 0, time.monotonic() - t0
+            else:
+                code, rtt = sip_options(lab['proto'], addr, port, args.options_timeout,
+                                        args.tls_client_cert, args.tls_client_key)
+            ok = code == 0 or 200 <= code < 500
+        except (OSError, ssl.SSLError, ValueError, socket.timeout) as e:
+            if lab['proto'] == 'tls' and not args.tls_client_cert and tls_peer_rejected(e):
+                code, rtt, ok = 0, 0.0, True      # listener alive, wants a client cert
+            else:
+                code, rtt, ok = -1, 0.0, False
+                err_s = str(e)[:60]
+        m.add('callpipe_sip_listener_up', int(ok), lab, 'Listening socket answered SIP OPTIONS (or connect for non-SIP ports)')
+        m.add('callpipe_sip_listener_status_code', code, lab, 'SIP status of the OPTIONS probe (0 connect only, -1 none)')
+        if ok:
+            m.add('callpipe_sip_listener_rtt_seconds', round(rtt, 5), lab, 'OPTIONS probe round trip')
+        else:
+            bad.append(f"{lab['proto']}:{addr}:{port}" + (f' ({err_s})' if code == -1 else f' (SIP {code})'))
+    if bad:
+        return False, f'{len(bad)}/{len(socks)} sockets not answering: ' + ', '.join(bad)
+    return True, f'{len(socks)} sockets answering'
+
+
+# --------------------------------------------------------------- synthetic call
+
+def digest_header(user, pw, method, uri, challenge):
+    """RFC 2617 MD5 digest from a 401/407 challenge line value."""
+    p = dict(re.findall(r'(\w+)="?([^",]*)"?', challenge))
+    ha1 = hashlib.md5(f'{user}:{p.get("realm", "")}:{pw}'.encode()).hexdigest()
+    ha2 = hashlib.md5(f'{method}:{uri}'.encode()).hexdigest()
+    if 'qop' in p:
+        nc, cn = '00000001', secrets.token_hex(4)
+        resp = hashlib.md5(f'{ha1}:{p["nonce"]}:{nc}:{cn}:auth:{ha2}'.encode()).hexdigest()
+        return (f'Digest username="{user}", realm="{p.get("realm", "")}", nonce="{p["nonce"]}", uri="{uri}", '
+                f'response="{resp}", algorithm=MD5, qop=auth, nc={nc}, cnonce="{cn}"')
+    resp = hashlib.md5(f'{ha1}:{p["nonce"]}:{ha2}'.encode()).hexdigest()
+    return (f'Digest username="{user}", realm="{p.get("realm", "")}", nonce="{p["nonce"]}", uri="{uri}", '
+            f'response="{resp}", algorithm=MD5')
+
+
+def _hdr(data, name):
+    m = re.search(rb'(?im)^' + name + rb':\s*(.+?)\r?$', data)
+    return m.group(1).decode() if m else ''
+
+
+def synthetic_call(via_host, via_port, to_num, from_user, user=None, pw=None, ring_wait=20.0):
+    """One INVITE over UDP. Returns dict(result, final_code, pdd).
+
+    result: ringing (CANCELled before answer) | answered (ACK+BYE sent, may be
+    billed) | rejected | timeout | error."""
+    fam = socket.AF_INET6 if ':' in via_host else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    s.settimeout(2.0)
+    s.connect((via_host, via_port))
+    lip, lport = s.getsockname()[:2]
+    lh = f'[{lip}]' if ':' in lip else lip
+    h = f'[{via_host}]' if ':' in via_host else via_host
+    call_id = f'hc-{secrets.token_hex(8)}@{lip}'
+    ftag = secrets.token_hex(4)
+    ruri = f'sip:{to_num}@{h}:{via_port}'
+    sdp = ('v=0\r\no=hc 1 1 IN IP4 127.0.0.1\r\ns=hc\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n'
+           'm=audio 40000 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n'
+           'a=sendrecv\r\n')
+
+    def msg(method, cseq, branch, to_tag='', extra='', body='', ctype=''):
+        to = f'<sip:{to_num}@{h}:{via_port}>' + (f';tag={to_tag}' if to_tag else '')
+        return (f'{method} {ruri} SIP/2.0\r\nVia: SIP/2.0/UDP {lh}:{lport};branch={branch};rport\r\n'
+                f'Max-Forwards: 5\r\nFrom: <sip:{from_user}@{lh}>;tag={ftag}\r\nTo: {to}\r\n'
+                f'Call-ID: {call_id}\r\nCSeq: {cseq} {method}\r\nContact: <sip:{from_user}@{lh}:{lport}>\r\n'
+                f'User-Agent: callpipe-health\r\n{extra}'
+                + (f'Content-Type: {ctype}\r\n' if ctype else '')
+                + f'Content-Length: {len(body)}\r\n\r\n{body}').encode()
+
+    t0 = time.monotonic()
+    cseq, branch = 1, 'z9hG4bK' + secrets.token_hex(6)
+    invite = msg('INVITE', cseq, branch, body=sdp, ctype='application/sdp')
+    sent_auth = False
+    res = {'result': 'timeout', 'final_code': 0, 'pdd': 0.0}
+    try:
+        s.send(invite)
+        deadline = t0 + ring_wait
+        while time.monotonic() < deadline:
+            try:
+                data = s.recv(65535)
+            except socket.timeout:
+                s.send(invite)   # UDP retransmit
+                continue
+            if _hdr(data, b'Call-ID') != call_id:
+                continue
+            code = parse_status(data)
+            if code is None:
+                continue
+            if code == 100:
+                continue
+            to_tag = re.search(r';tag=([^;>\s]+)', _hdr(data, b'To'))
+            to_tag = to_tag.group(1) if to_tag else ''
+            if code in (180, 183):
+                res.update(result='ringing', final_code=code, pdd=time.monotonic() - t0)
+                s.send(msg('CANCEL', cseq, branch))
+                end = time.monotonic() + 4
+                while time.monotonic() < end:     # absorb 200/487, ACK the 487
+                    try:
+                        d2 = s.recv(65535)
+                    except socket.timeout:
+                        break
+                    if parse_status(d2) == 487 and _hdr(d2, b'Call-ID') == call_id:
+                        tag2 = re.search(r';tag=([^;>\s]+)', _hdr(d2, b'To'))
+                        s.send(msg('ACK', cseq, branch, to_tag=tag2.group(1) if tag2 else ''))
+                        break
+                return res
+            if code in (401, 407) and user and pw and not sent_auth:
+                s.send(msg('ACK', cseq, branch, to_tag=to_tag))
+                chal = _hdr(data, b'WWW-Authenticate' if code == 401 else b'Proxy-Authenticate')
+                hn = 'Authorization' if code == 401 else 'Proxy-Authorization'
+                cseq += 1
+                branch = 'z9hG4bK' + secrets.token_hex(6)
+                invite = msg('INVITE', cseq, branch, body=sdp, ctype='application/sdp',
+                             extra=f'{hn}: {digest_header(user, pw, "INVITE", ruri, chal)}\r\n')
+                sent_auth = True
+                s.send(invite)
+                continue
+            if code >= 200:
+                res['final_code'] = code
+                res['pdd'] = time.monotonic() - t0
+                if code < 300:
+                    s.send(msg('ACK', cseq, 'z9hG4bK' + secrets.token_hex(6), to_tag=to_tag))
+                    s.send(msg('BYE', cseq + 1, 'z9hG4bK' + secrets.token_hex(6), to_tag=to_tag))
+                    res['result'] = 'answered'
+                else:
+                    s.send(msg('ACK', cseq, branch, to_tag=to_tag))
+                    res['result'] = 'rejected'
+                return res
+    except OSError as e:
+        res['result'] = 'error'
+        res['error'] = str(e)
+    finally:
+        s.close()
+    return res
+
+
+def check_synthetic(args, m):
+    host, _, port = args.call_via.partition(':')
+    r = synthetic_call(host, int(port or 5060), args.call_to, args.call_from,
+                       os.environ.get('HEALTH_SIP_USER'), os.environ.get('HEALTH_SIP_PASS'))
+    lab = {'direction': args.call_direction}
+    ok = r['result'] in ('ringing', 'answered')
+    m.add('callpipe_synthetic_call_ok', int(ok), lab, 'Synthetic test call reached ringing/answer')
+    m.add('callpipe_synthetic_call_final_code', r['final_code'], lab, 'Last SIP status seen by the test call')
+    m.add('callpipe_synthetic_call_pdd_seconds', round(r['pdd'], 3), lab, 'Post-dial delay of the test call')
+    return ok, f"{r['result']} (SIP {r['final_code']}, {r['pdd']:.2f}s)"
+
+
+# --------------------------------------------------------------- main
+
+CHECKS = [('kamailio', check_kamailio), ('dispatcher', check_dispatcher), ('rtpengine', check_rtpengine),
+          ('mariadb', check_mariadb), ('replication', check_replication), ('gui', check_gui),
+          ('sip_options', check_sip)]
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    p.add_argument('--textfile-dir', default=DEFAULT_TEXTFILE_DIR)
+    p.add_argument('--stdout', action='store_true', help='print metrics instead of writing the textfile')
+    p.add_argument('--skip', default='', help='comma list of checks to skip: ' + ','.join(n for n, _ in CHECKS))
+    p.add_argument('--timeout', type=float, default=5.0)
+    p.add_argument('--kamcmd', default='kamcmd')
+    p.add_argument('--shm-min-free-pct', type=float, default=10.0)
+    p.add_argument('--ds-ignore-sets', default='', help='dispatcher set ids allowed to have no active destination')
+    p.add_argument('--rtpengine-conf', default=RTPENGINE_CONF)
+    p.add_argument('--rtpengine-addr', default='', help='HOST:PORT override for the NG socket')
+    p.add_argument('--mysql', default='mysql')
+    p.add_argument('--mysql-defaults-file', default='')
+    p.add_argument('--require-replication', action='store_true')
+    p.add_argument('--max-repl-lag', type=int, default=60)
+    p.add_argument('--gui-url', default='https://127.0.0.1:5000/login')
+    p.add_argument('--gui-marker', default='', help='text that must appear on the GUI page')
+    p.add_argument('--skip-ports', default='5090', help='kamailio ports not probed (DMQ)')
+    p.add_argument('--tls-ports', default='5061', help='TCP ports that speak SIP over TLS')
+    p.add_argument('--connect-only-ports', default='4443', help='TCP ports only connect-tested (WSS)')
+    p.add_argument('--options-timeout', type=float, default=3.0)
+    p.add_argument('--tls-client-cert', default='', help='client cert for TLS listeners that require one')
+    p.add_argument('--tls-client-key', default='')
+    g = p.add_argument_group('synthetic call (never runs by default)')
+    g.add_argument('--place-test-call', action='store_true')
+    g.add_argument('--i-understand-this-may-be-billed', action='store_true')
+    g.add_argument('--call-to', default='')
+    g.add_argument('--call-from', default='healthcheck')
+    g.add_argument('--call-via', default='', help='HOST[:PORT] of the SIP socket to send the INVITE to')
+    g.add_argument('--call-direction', default='inbound', choices=('inbound', 'outbound'))
+    return p
+
+
+def main(argv=None):
+    p = parser()
+    args = p.parse_args(argv)
+    if args.place_test_call:
+        if not args.i_understand_this_may_be_billed:
+            print('refusing: --place-test-call needs --i-understand-this-may-be-billed', file=sys.stderr)
+            return 2
+        if not (args.call_to and args.call_via):
+            print('refusing: --call-to and --call-via are required with --place-test-call', file=sys.stderr)
+            return 2
+    skip = {x.strip() for x in args.skip.split(',') if x.strip()}
+    unknown = skip - {n for n, _ in CHECKS}
+    if unknown:
+        print('unknown check(s) to skip: ' + ','.join(sorted(unknown)), file=sys.stderr)
+        return 2
+    m = Metrics()
+    todo = [(n, f) for n, f in CHECKS if n not in skip]
+    if args.place_test_call:
+        todo.append(('synthetic_call', check_synthetic))
+    failed = []
+    for name, fn in todo:
+        t0 = time.monotonic()
+        try:
+            ok, msg = fn(args, m)
+        except Exception as e:      # a broken check must not hide the others
+            ok, msg = False, f'{type(e).__name__}: {e}'
+        m.add('callpipe_health_check_ok', int(ok), {'check': name}, '1 if the check passed')
+        m.add('callpipe_health_check_duration_seconds', round(time.monotonic() - t0, 4), {'check': name},
+              'Time the check took')
+        print(f'{"OK  " if ok else "FAIL"} {name}: {msg}', file=sys.stderr)
+        if not ok:
+            failed.append(name)
+    m.add('callpipe_health_failed_checks', len(failed), help_text='Number of failed checks in the last run')
+    m.add('callpipe_health_last_run_timestamp_seconds', int(time.time()),
+          help_text='Unix time of the last completed run')
+    text = m.render()
+    if args.stdout:
+        sys.stdout.write(text)
+    else:
+        try:
+            write_textfile(os.path.join(args.textfile_dir, PROM_NAME), text)
+        except OSError as e:
+            print(f'cannot write textfile: {e}', file=sys.stderr)
+            return 1
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
