@@ -38,6 +38,18 @@ from .htable_reload import reload_htable
 
 WINDOW_DAYS = 180
 
+# Binlog volume (binlog_format=ROW, row image FULL): every changed row is
+# written to the binlog and shipped to the replica, even though this table is
+# not replicated. The old "updated_at = NOW()" changed every existing row on
+# every run (~86k unchanged rows per 15 minutes). Now updated_at moves only
+# when one of the three values changes, and MariaDB does not modify (or log)
+# a row whose assigned values equal the stored ones. ON DUPLICATE KEY UPDATE
+# assigns left to right, so the updated_at test must come FIRST, while the
+# columns still hold their old values. The explicit updated_at assignment also
+# suppresses the column's ON UPDATE CURRENT_TIMESTAMP, which would otherwise
+# fire whenever any value changed (same result, but now deliberate).
+# cur.rowcount: 1 per inserted row, 2 per changed row, 0 per unchanged row.
+#
 # A=3, B=2 (matches signer_flip.py's ATTEST_RANK) -- C is deliberately
 # excluded everywhere in this module: a number whose best-ever attestation
 # is C can never be "downgraded" (nothing ranks below C), so there's no
@@ -63,8 +75,12 @@ REFRESH_SQL = """
         GROUP BY s2.orig_tn
     ) latest ON latest.best_id = s.id
     ON DUPLICATE KEY UPDATE
+        updated_at = IF(best_rank <=> VALUES(best_rank)
+                        AND best_attest <=> VALUES(best_attest)
+                        AND best_ocn_code <=> VALUES(best_ocn_code),
+                        updated_at, NOW()),
         best_rank = VALUES(best_rank), best_attest = VALUES(best_attest),
-        best_ocn_code = VALUES(best_ocn_code), updated_at = NOW()
+        best_ocn_code = VALUES(best_ocn_code)
 """
 
 
@@ -106,6 +122,7 @@ def refresh(window_days=WINDOW_DAYS, orig_tns=None, reload=True):
     with connection() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params)
+            # 1 per inserted row + 2 per changed row; unchanged rows count 0
             updated = cur.rowcount
     if reload:
         reload_htable('tnbestattest')
@@ -114,4 +131,4 @@ def refresh(window_days=WINDOW_DAYS, orig_tns=None, reload=True):
 
 if __name__ == '__main__':
     n = refresh()
-    print(f"dsip_tn_attest_cache refreshed ({n} rows affected), tnbestattest htable reloaded")
+    print(f"dsip_tn_attest_cache refreshed ({n} row changes; 0 = nothing changed), tnbestattest htable reloaded")
