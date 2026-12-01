@@ -97,27 +97,51 @@ class TopologyHiding(unittest.TestCase):
         self.assertNotIn('CHANGE_ME', self.cfg)
 
     def test_only_tagged_messages_are_masked(self):
-        # every received request loses the TH cookie before routing
+        # every received request and reply loses the TH cookie before routing
         self.assertRegex(self.cfg, r'request_route \{\n#!ifdef WITH_TOPOLOGY_HIDING\n\troute\(TOPOH_STRIP\);')
+        self.assertRegex(self.cfg, r'(?m)^reply_route \{\n#!ifdef WITH_TOPOLOGY_HIDING\n(?:\t#.*\n)?\troute\(TOPOH_STRIP\);')
         self.assertRegex(extract_route(self.lcr, 'TOPOH_STRIP'), r'remove_hf\("TH"\);')
-        # requests are tagged in RELAY, right before t_relay
-        relay = extract_route(self.lcr, 'RELAY')
-        self.assertRegex(relay, r'route\(TOPOH_TAG_REQ\);\n#?!?e?n?d?i?f?\s*xlog\("L_INFO", "Attempting to route call')
-        self.assertLess(relay.index('route(TOPOH_TAG_REQ);'), relay.index('t_relay()'))
-        tag = extract_route(self.lcr, 'TOPOH_TAG_REQ')
-        self.assertIn('t_on_reply("TOPOH_REPLY");', tag)
-        self.assertIn('append_hf("TH: dch\\r\\n");', tag)
-        # a request from the carrier goes elsewhere: never tagged in-dialog
-        self.assertIn('isbflagset(FLB_SRC_CARRIER)', tag)
-        # replies: MANAGE_REPLY strips then tags; others strip only
+        # no per-reply strip left to double up on the core one
+        self.assertNotIn('onreply_route[TOPOH_REPLY]', self.cfg)
+        self.assertNotIn('t_on_reply("TOPOH_REPLY")', self.cfg)
+        rtag = extract_route(self.lcr, 'TOPOH_REPLY_TAG')
+        self.assertNotIn('remove_hf', rtag)
+        self.assertIn('$dlg_var(th_rep) != "1"', rtag)
+        self.assertIn('append_hf', rtag)
         for role in (self.lcr, self.sbc):
             reply = extract_route(role, 'MANAGE_REPLY')
             self.assertTrue(reply.index('route(TOPOH_REPLY_TAG);') < reply.index('route(TOPOH_AUDIT_REPLY);'))
-        rtag = extract_route(self.lcr, 'TOPOH_REPLY_TAG')
-        self.assertLess(rtag.index('remove_hf("TH");'), rtag.index('append_hf('))
-        self.assertIn('$dlg_var(th_rep) != "1"', rtag)
-        self.assertNotIn('append_hf', extract_route(self.lcr, 'TOPOH_REPLY'))
-        self.assertIn('remove_hf("TH");', extract_route(self.lcr, 'TOPOH_REPLY'))
+
+    def test_request_tag_is_branch_local_for_failover_methods(self):
+        # lumps added in a request route belong to the transaction: a serial
+        # failover would carry the first attempt's TH to the next carrier
+        req = extract_route(self.lcr, 'TOPOH_TAG_REQ')
+        self.assertIn('!is_method("INVITE|BYE|SUBSCRIBE|UPDATE")', req)
+        self.assertRegex(req, r'(?m)^\tif \(!is_method\("INVITE\|BYE\|SUBSCRIBE\|UPDATE"\)\) \{\n\t\troute\(TOPOH_TAG\);')
+        # decided per attempt (RELAY runs again on failover), in RELAY
+        self.assertIn('route(TOPOH_DECIDE);', req)
+        relay = extract_route(self.lcr, 'RELAY')
+        self.assertLess(relay.index('route(TOPOH_TAG_REQ);'), relay.index('t_relay()'))
+        for role in (self.lcr, self.sbc):
+            branch = extract_route(role, 'MANAGE_BRANCH')
+            self.assertLess(branch.index('route(TOPOH_TAG);'), branch.index('route(TOPOH_AUDIT_BRANCH);'))
+        # the UAC-auth retry is a new branch and is re-armed
+        self.assertRegex(self.cfg, r't_on_branch\("TOPOH_BRANCH"\);\n#!endif\n\t\tif \(!\(uac_auth\(\) && t_relay\(\)\)\)')
+        self.assertIn('route(TOPOH_TAG);', extract_route(self.lcr, 'TOPOH_BRANCH'))
+        # the only append_hf of the cookie in a request is the shared tag route
+        tag = extract_route(self.lcr, 'TOPOH_TAG')
+        self.assertIn('append_hf("TH: dch\\r\\n");', tag)
+        self.assertEqual(self.cfg.count('append_hf("TH: dch'), 2)
+        # a request from the carrier is going to the other side: never tagged in-dialog
+        self.assertIn('isbflagset(FLB_SRC_CARRIER)', tag)
+
+    def test_never_masks_a_non_udp_socket(self):
+        # sbc FORCE_SOCKET_SELECT can force tcp/tls after the URI said udp
+        for name in ('TOPOH_DECIDE', 'TOPOH_TAG'):
+            body = extract_route(self.lcr, name)
+            self.assertIn('$fs != $null && !($fs =~ "^udp:")', body)
+        relay = extract_route(self.sbc, 'RELAY')
+        self.assertLess(relay.index('route(FORCE_SOCKET_SELECT);'), relay.index('route(TOPOH_TAG_REQ);'))
 
     def test_decide_skips_unproven_cases(self):
         body = extract_route(self.lcr, 'TOPOH_DECIDE')
