@@ -1,0 +1,179 @@
+"""Debian 13 (trixie) support in the installer.
+
+dsiprouter.sh runs <component>/<distro>/<major version>.sh for kamailio,
+mysql, nginx and dsiprouter, dnsmasq/<distro>/<version>.sh when it exists,
+rtpengine/<distro>/install.sh, and copies resources/apt/<distro>/<version>/.
+On 13 Kamailio (6.0) and RTPEngine (12.5) come from the Debian archive."""
+import os
+import re
+import subprocess
+import unittest
+
+from _helpers import REPO
+
+DSIP = os.path.join(REPO, 'dsiprouter.sh')
+KAM13 = os.path.join(REPO, 'kamailio', 'debian', '13.sh')
+RTP = os.path.join(REPO, 'rtpengine', 'debian', 'install.sh')
+PER_VERSION = [os.path.join(REPO, d, 'debian', '13.sh') for d in ('kamailio', 'mysql', 'nginx', 'dsiprouter', 'dnsmasq')]
+
+
+def read(path):
+    with open(path, encoding='utf-8') as f:
+        return f.read()
+
+
+def validate_os(distro, ver):
+    """Run validateOSInfo from dsiprouter.sh with a faked distro/version."""
+    script = (
+        'eval "$(sed -n "/^function validateOSInfo()/,/^}/p" "$1")"; '
+        'FAKE_DISTRO="$2" FAKE_VER="$3"; '
+        'getDistroName() { echo "$FAKE_DISTRO"; }; getDistroVer() { echo "$FAKE_VER"; }; '
+        'printerr() { echo "ERR $*"; }; printwarn() { echo "WARN $*"; }; '
+        'validateOSInfo; echo "KAM=$KAM_VERSION RTP=$RTPENGINE_VER MAJOR=$DISTRO_MAJOR_VER"')
+    env = {k: v for k, v in os.environ.items() if k not in ('KAM_VERSION', 'RTPENGINE_VER')}
+    return subprocess.run(['bash', '-c', script, '_', DSIP, distro, ver],
+                          capture_output=True, text=True, timeout=30, env=env)
+
+
+class Syntax(unittest.TestCase):
+
+    def test_bash_syntax(self):
+        for path in PER_VERSION + [RTP, DSIP]:
+            p = subprocess.run(['bash', '-n', path], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, (path, p.stderr))
+
+
+class Dispatch(unittest.TestCase):
+
+    def test_every_per_version_script_exists_and_is_executable(self):
+        for path in PER_VERSION:
+            self.assertTrue(os.access(path, os.X_OK), path)
+
+    def test_every_major_version_dispatch_point_has_a_13_script(self):
+        comps = set(re.findall(r'\$\{DSIP_PROJECT_DIR\}/(\w+)/\$\{DISTRO\}/\$\{DISTRO_MAJOR_VER\}\.sh', read(DSIP)))
+        self.assertEqual(comps, {'kamailio', 'mysql', 'nginx', 'dsiprouter'})
+        for comp in comps:
+            self.assertTrue(os.path.exists(os.path.join(REPO, comp, 'debian', '13.sh')), comp)
+
+    def test_scripts_take_install_and_uninstall(self):
+        for path in PER_VERSION + [RTP]:
+            src = read(path)
+            self.assertRegex(src, r'\n\s+install\)', path)
+            self.assertRegex(src, r'\n\s+uninstall(\|remove)?\)', path)
+
+    def test_apt_sources(self):
+        d = os.path.join(REPO, 'resources', 'apt', 'debian', '13')
+        sources = read(os.path.join(d, 'official-releases.list'))
+        self.assertIn('Suites: trixie trixie-updates trixie-backports', sources)
+        self.assertIn('Suites: trixie-security', sources)
+        self.assertNotIn('bookworm', sources)
+        prefs = read(os.path.join(d, 'official-releases.pref'))
+        self.assertIn('n=trixie-security', prefs)
+        self.assertNotIn('bookworm', prefs)
+
+    def test_debian13_uses_deb822_sources(self):
+        src = read(DSIP)
+        self.assertEqual(src.count('APT_OFFICIAL_SOURCES="/etc/apt/sources.list.d/debian.sources"'), 2)
+
+    def test_dnsmasq_dispatch_uses_the_version_script_when_present(self):
+        self.assertIn('if [[ -f "${DSIP_PROJECT_DIR}/dnsmasq/${DISTRO}/${DISTRO_VER}.sh" ]]; then', read(DSIP))
+
+
+class ValidateOS(unittest.TestCase):
+
+    def test_debian13_supported(self):
+        p = validate_os('debian', '13')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('KAM=6.0.1 RTP=mr12.5.1.31 MAJOR=13', p.stdout)
+        self.assertNotIn('ERR', p.stdout)
+
+    def test_debian12_unchanged(self):
+        p = validate_os('debian', '12')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('KAM=5.8.3 RTP=mr11.5.1.11 MAJOR=12', p.stdout)
+
+    def test_unknown_debian_rejected(self):
+        p = validate_os('debian', '14')
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('not supported', p.stdout)
+
+
+class Kamailio13(unittest.TestCase):
+
+    def setUp(self):
+        self.src = read(KAM13)
+
+    def test_debian_packages_not_kamailio_org(self):
+        self.assertNotIn('deb-archive.kamailio.org/repos', self.src)
+        self.assertNotIn('bookworm', self.src)
+        self.assertIn('rm -f ${KAM_SOURCES_LIST} ${KAM_PREFS_CONF}', self.src)
+
+    def test_no_uac_patch(self):
+        # stock uac in 6.0 already has reload_delta
+        self.assertNotRegex(self.src, r'patch\s.*uac\.patch')
+
+    def test_libjwt_from_debian(self):
+        self.assertIn('libjwt-dev', self.src)
+        self.assertNotIn('benmcollins/libjwt', self.src)
+
+    def test_libks_full_history(self):
+        line = next(l for l in self.src.splitlines() if 'signalwire/libks' in l)
+        self.assertIn('--single-branch', line)
+        self.assertNotIn('--depth', line)
+        self.assertIn('-b v1.8.3', line)
+
+    def test_libstirshaken_pinned(self):
+        self.assertIn("LIBSTIRSHAKEN_COMMIT='cb6ede40b3ce12ab76e370186a14dc141839ef07'", self.src)
+
+    def test_module_built_from_the_installed_version(self):
+        self.assertNotIn('${KAM_VERSION}', self.src)
+        self.assertIn('-b ${KAM_SRC_VER} https://github.com/kamailio/kamailio.git', self.src)
+        expr = re.search(r"dpkg-query -W -f '\$\{Version\}' kamailio 2>/dev/null \| sed -E '([^']+)'", self.src).group(1)
+        for deb, upstream in (('6.0.1-1+deb13u2', '6.0.1'), ('6.0.1-1', '6.0.1'), ('1:6.0.4-2~bpo13+1', '6.0.4')):
+            out = subprocess.run(['sed', '-E', expr], input=deb, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, upstream, deb)
+
+
+class Mysql13(unittest.TestCase):
+
+    def setUp(self):
+        self.src = read(os.path.join(REPO, 'mysql', 'debian', '13.sh'))
+
+    def test_mysql_tool_names(self):
+        # mariadb 11.8 ships mysqlimport, mysqldump, ... only in the compat packages
+        self.assertIn('apt-get install -y mariadb-server mariadb-client-compat mariadb-server-compat', self.src)
+
+    def test_keeps_mariadb10_collations(self):
+        self.assertIn('character_set_collations = utf8mb3=utf8mb3_general_ci,utf8mb4=utf8mb4_general_ci', self.src)
+        self.assertIn('collation_server = utf8mb4_general_ci', self.src)
+        self.assertIn('rm -f /etc/mysql/mariadb.conf.d/99-dsiprouter.cnf', self.src)
+
+
+class Rtpengine13(unittest.TestCase):
+
+    def setUp(self):
+        self.src = read(RTP)
+
+    def test_debian_archive_packages(self):
+        self.assertIn('apt-get install -y rtpengine-daemon rtpengine-utils rtpengine-kernel-dkms', self.src)
+        self.assertIn('apt-get remove -y rtpengine-daemon rtpengine-utils rtpengine-kernel-dkms', self.src)
+
+    def test_package_unit_diverted(self):
+        self.assertIn('dpkg-divert --package dsiprouter --rename --divert ${RTPENGINE_DEBIAN_UNIT}.debian --add', self.src)
+        self.assertIn('dpkg-divert --package dsiprouter --rename --remove ${RTPENGINE_DEBIAN_UNIT}', self.src)
+
+    def test_unit_without_ngcp_iptables_setup(self):
+        exprs = re.findall(r"-e '(s%\^Exec[^']+)'", self.src)
+        self.assertEqual(len(exprs), 2)
+        args = ['perl', '-p']
+        for e in exprs:
+            args += ['-e', e]
+        unit = subprocess.run(args + [os.path.join(REPO, 'rtpengine', 'systemd', 'rtpengine-v3.service')],
+                              capture_output=True, text=True, check=True).stdout
+        self.assertNotIn('ngcp-rtpengine-iptables-setup', unit)
+        self.assertIn('ExecStartPre=-+/sbin/modprobe xt_RTPENGINE\n', unit)
+        self.assertIn('ExecStart=/usr/bin/rtpengine ', unit)
+
+
+if __name__ == '__main__':
+    unittest.main()
