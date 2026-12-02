@@ -44,6 +44,13 @@ ID scheme
   otherwise it becomes OFFSET + old id ("remapped"). dr_rules group ids in
   the LCR (10000-19999) and forward (20000-49999) ranges are allocated as the
   next free id in their range instead, so they keep their meaning.
+* Upstream dSIPRouter ships seed rows with fixed ids (kamailio/defaults/*.csv:
+  gateways 1-55, gateway groups 1-10, address 1-75, dispatcher 1-55, rule 1).
+  Those ids are reserved: a secondary id in the seed set is "kept" only when
+  the secondary row is that seed row, otherwise it is remapped, and a merged row that sits on a seed id but
+  does not match the seed row is reported as an upstream-id conflict. The
+  seed rows themselves (legacy carriers) are left as they are. Use
+  --upstream-defaults DIR to point at another seed set, or "" to disable.
 * dispatcher setids follow their gateway group (dSIPRouter's setid ==
   gwgroupid convention); other setids use the generic rule.
 * Rows the LCR sync job regenerates on the writer (lcr_sync gateway lists,
@@ -271,11 +278,12 @@ class MergeError(Exception):
 class IdSpace:
     """One id namespace. Primary ids map to themselves."""
 
-    def __init__(self, name, primary, offset, rng=None):
+    def __init__(self, name, primary, offset, rng=None, reserved=()):
         self.name = name
         self.primary = primary
         self.offset = offset
         self.rng = rng
+        self.reserved = frozenset(reserved)   # upstream seed ids: never "kept" for a secondary
         self.map = {}          # (host, old str) -> new int
         self.how = {}
         self.used = set()
@@ -297,7 +305,7 @@ class IdSpace:
         olds = sorted({ival(o) for o in olds if ival(o) is not None and (host, str(ival(o))) not in self.map})
         later = []
         for o in olds:
-            if o not in self.used:
+            if o not in self.used and o not in self.reserved:
                 self.used.add(o)
                 self.map[(host, str(o))] = o
                 self.how[(host, str(o))] = 'kept'
@@ -311,7 +319,7 @@ class IdSpace:
                     raise MergeError(f'{self.name}: range {lo}-{hi} is full')
             else:
                 n = self.offset + o
-                if n in self.used:
+                if n in self.used or n in self.reserved:
                     raise MergeError(f'{self.name}: {n} (offset + {o}) is taken; use a larger --offset')
             self.used.add(n)
             self.map[(host, str(o))] = n
@@ -427,8 +435,42 @@ def _sortkey(v):
     return (0, i, '') if i is not None else (1, 0, str(v))
 
 
+# Upstream seed files: namespace -> (csv, separator, id column, content column, table, table id col, table content col)
+UPSTREAM_SEEDS = {
+    'gwid': ('dr_gateways.csv', ';', 0, 2, 'dr_gateways', 'gwid', 'address'),
+    'gwgroup': ('dr_gw_lists.csv', ';', 0, 2, 'dr_gw_lists', 'id', 'description'),
+    'address': ('address.csv', ';', 0, 2, 'address', 'id', 'ip_addr'),
+    'dispatcher': ('dispatcher.csv', ',', 0, 2, 'dispatcher', 'id', 'destination'),
+    'ruleid': ('dr_rules.csv', ';', 0, 7, 'dr_rules', 'ruleid', 'description'),
+}
+
+
+def load_upstream_seeds(directory):
+    """{namespace: {id: seed content}} from upstream's kamailio/defaults csv files."""
+    seeds = {}
+    if not directory:
+        return seeds
+    for ns, (fname, sep, ic, cc, *_rest) in UPSTREAM_SEEDS.items():
+        path = os.path.join(directory, fname)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                parts = line.rstrip('\n').split(sep)
+                if len(parts) > max(ic, cc) and parts[ic].strip().isdigit():
+                    seeds.setdefault(ns, {})[int(parts[ic])] = parts[cc].strip()
+    return seeds
+
+
+def _seed_matches(ns, seed, value):
+    value = '' if value is None else str(value)
+    if ns in ('gwgroup', 'ruleid'):   # compare the name; members/targets are operator settings
+        return kv_get(seed, 'name') == kv_get(value, 'name')
+    return seed == value or seed in value  # dispatcher seed 'sip:h:5060' vs stored, address host vs host:port
+
+
 class Merger:
-    def __init__(self, primary, pdata, secondary, sdata, offset=100000, decisions=None):
+    def __init__(self, primary, pdata, secondary, sdata, offset=100000, decisions=None, upstream=None):
         self.P, self.S = primary, secondary
         self.data = {primary: pdata, secondary: sdata}
         self.offset = offset
@@ -444,7 +486,15 @@ class Merger:
         for t in self.present:
             cols = (pdata.get(t) or {}).get('cols') or (sdata.get(t) or {}).get('cols')
             self.columns[t] = cols
-        self.ns = {name: IdSpace(name, primary, offset, rng) for name, rng in (
+        self.upstream = upstream or {}
+        reserved = {}
+        for ns, seeds in self.upstream.items():
+            # a secondary row that is the seed row itself may keep its seed id
+            table, idcol, col = UPSTREAM_SEEDS[ns][4:]
+            same = {ival(r.get(idcol)) for r in (sdata.get(table) or {}).get('rows') or []
+                    if ival(r.get(idcol)) in seeds and _seed_matches(ns, seeds[ival(r.get(idcol))], r.get(col))}
+            reserved[ns] = set(seeds) - same
+        self.ns = {name: IdSpace(name, primary, offset, rng, reserved.get(name, ())) for name, rng in (
             ('gwid', None), ('gwgroup', None), ('address', None), ('dispatcher', None),
             ('setid', None), ('ruleid', None), ('drgroup_lcr', RANGED_GROUPS['lcr']),
             ('drgroup_fwd', RANGED_GROUPS['fwd']), ('htable', None), ('uacreg', None),
@@ -1243,7 +1293,18 @@ class Merger:
         self.merge_small_tables()
         self.merge_misc_tables()
         self.check_input_refs()
+        self.check_upstream_ids()
         return self
+
+    def check_upstream_ids(self):
+        """Merged rows that sit on an upstream seed id with other content."""
+        for ns, seeds in sorted(self.upstream.items()):
+            table, idcol, col = UPSTREAM_SEEDS[ns][4:]
+            for r in self.out.get(table, []):
+                i = ival(r.get(idcol))
+                if i in seeds and not _seed_matches(ns, seeds[i], r.get(col)):
+                    self.conflict('operator', 'upstream-id', table, self.P, i, 'unchanged',
+                                  'id is an upstream seed id; give this row an id above the seed range')
 
     def check_input_refs(self):
         """Dangling references already present in the inputs."""
@@ -1522,6 +1583,9 @@ def main(argv=None):
     ap.add_argument('--out', required=True, help='output directory (created mode 700)')
     ap.add_argument('--offset', type=int, default=100000, help='added to secondary ids the primary uses')
     ap.add_argument('--decisions', help='JSON file of operator decisions (see Decisions); keep it out of the repo')
+    ap.add_argument('--upstream-defaults', default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                             '..', 'kamailio', 'defaults'),
+                    help='directory of upstream seed csv files whose ids are reserved ("" to disable)')
     ap.add_argument('--refs', action='append', default=[],
                     help='HOST=DUMP:table[,table] replicated rows (owned by HOST) to check for renumbered ids')
     a = ap.parse_args(argv)
@@ -1541,7 +1605,8 @@ def main(argv=None):
         digests.append(f'-- decisions: sha256 {hashlib.sha256(raw.encode()).hexdigest()[:16]}')
     try:
         m = Merger(a.primary[0], parse_dump(texts[a.primary[0]]), a.secondary[0],
-                   parse_dump(texts[a.secondary[0]]), offset=a.offset, decisions=decisions).run()
+                   parse_dump(texts[a.secondary[0]]), offset=a.offset, decisions=decisions,
+                   upstream=load_upstream_seeds(a.upstream_defaults)).run()
         per_node = m.per_node_sql()
     except MergeError as e:
         print(f'routing_merge: {e}', file=sys.stderr)

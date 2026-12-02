@@ -361,6 +361,43 @@ class Allocation(unittest.TestCase):
         self.assertEqual((sp.get('sbc', 12), sp.get('sbc', 11)), (12, 13))
 
 
+class UpstreamIds(unittest.TestCase):
+    """Upstream's seed ids (kamailio/defaults/*.csv) are never given to our rows."""
+
+    def test_reserved_id_is_not_kept(self):
+        sp = rm.IdSpace('x', 'lcr', 100000, reserved={5, 7})
+        sp.add_primary(1)
+        sp.assign('sbc', [5, 6])
+        self.assertEqual((sp.get('sbc', 5), sp.get('sbc', 6)), (100005, 6))
+        self.assertEqual(sp.how[('sbc', '5')], 'remapped')
+
+    def test_secondary_group_moves_off_seed_ids(self):
+        up = {'gwgroup': {7: 'name:Thinq CarrierGroup,type:8,lb:7'}, 'gwid': {5: 'seed.example.net'}}
+        m = rm.Merger('lcr', rm.parse_dump(dump(PRIMARY)), 'sbc', rm.parse_dump(dump(SECONDARY)),
+                      upstream=up).run()
+        self.assertEqual(m.ns['gwgroup'].get('sbc', 7), 100007)
+        self.assertEqual(m.ns['gwid'].get('sbc', 5), 100005)
+        self.assertNotIn('7', by(m, 'dr_gw_lists', 'id'))
+        self.assertNotIn('5', by(m, 'dr_gateways', 'gwid'))
+        self.assertEqual(rm.validate(m.out), {})
+
+    def test_primary_row_on_seed_id_is_reported(self):
+        up = {'gwid': {3: 'term.example.net'}, 'gwgroup': {1: 'name:CarrierA,type:8,lb:1'}}
+        m = rm.Merger('lcr', rm.parse_dump(dump(PRIMARY)), 'sbc', rm.parse_dump(dump(SECONDARY)),
+                      upstream=up).run()
+        ks = kinds(m)
+        self.assertIn(('operator', 'upstream-id', 'dr_gateways', '3'), ks)
+        self.assertNotIn(('operator', 'upstream-id', 'dr_gw_lists', '1'), ks)   # matches the seed
+
+    def test_repo_seeds_load(self):
+        seeds = rm.load_upstream_seeds(os.path.join(REPO, 'kamailio', 'defaults'))
+        self.assertEqual(max(seeds['gwid']), 55)
+        self.assertEqual(sorted(seeds['gwgroup']), list(range(1, 11)))
+        self.assertIn('Twilio', seeds['gwgroup'][1])
+        self.assertEqual(seeds['ruleid'][1], 'name:Default Outbound Route')
+        self.assertEqual(rm.load_upstream_seeds(''), {})
+
+
 CC1, CC2 = '192.0.2.50', '192.0.2.51'      # carrier C: UDP on the primary, TLS on the secondary
 
 
