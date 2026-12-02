@@ -54,7 +54,7 @@ TIMEOUT_S = 5                       # connect / per-read
 DEADLINE_S = 10                     # whole download
 ALLOWED_PORTS = (443, 8443)
 OWNER = 'kamailio'
-LOCK_NAME = '.lock'
+LOCK_PATH = os.environ.get('STIRSHAKEN_CACHE_LOCK', '/run/stirshaken_cert_cache.lock')
 PEM_RE = re.compile(rb'-----BEGIN CERTIFICATE-----\r?\n.+?-----END CERTIFICATE-----', re.S)
 BAD_CHARS = re.compile(r'[\x00-\x20\x7f]')
 
@@ -89,8 +89,8 @@ class Refused(ValueError):
 
 
 def check_url(url, resolve=socket.getaddrinfo):
-    """(host, port, path, addr) to fetch url from, or raise Refused saying
-    why it may not be fetched. addr is the checked address to connect to."""
+    """(host, port, path, addrs) to fetch url from, or raise Refused saying
+    why it may not be fetched. addrs are the checked addresses to connect to."""
     if BAD_CHARS.search(url):
         raise Refused('control or space character')
     try:
@@ -117,34 +117,48 @@ def check_url(url, resolve=socket.getaddrinfo):
     path = u.path or '/'
     if u.query:
         path += '?' + u.query
-    return u.hostname, port, path, addrs[0]
+    return u.hostname, port, path, addrs
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPS to an already-checked address: TLS SNI and certificate checks use
-    the URL's host name, but no second DNS lookup is made."""
+    """HTTPS to already-checked addresses (tried in order): TLS SNI and
+    certificate checks use the URL's host name, but no second DNS lookup is
+    made."""
 
-    def __init__(self, host, port, addr, **kw):
+    def __init__(self, host, port, addrs, **kw):
         super().__init__(host, port, **kw)
-        self._addr = addr
+        self._addrs = addrs
 
     def connect(self):
-        sock = socket.create_connection((self._addr, self.port), self.timeout)
-        # kept here too: http.client drops self.sock on "Connection: close"
-        self.sock = self.tls_sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        err = OSError('no address')
+        for addr in self._addrs:
+            try:
+                sock = socket.create_connection((addr, self.port), self.timeout)
+            except OSError as ex:
+                err = ex
+                continue
+            try:
+                # kept here too: http.client drops self.sock on "Connection: close"
+                self.sock = self.tls_sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            except BaseException:
+                sock.close()
+                raise
+            return
+        raise err
 
 
 def download(url, resolve=socket.getaddrinfo, now=time.monotonic):
-    host, port, path, addr = check_url(url, resolve)
+    host, port, path, addrs = check_url(url, resolve)
     deadline = now() + DEADLINE_S
-    conn = _PinnedHTTPSConnection(host, port, addr, timeout=TIMEOUT_S, context=ssl.create_default_context())
+    conn = _PinnedHTTPSConnection(host, port, addrs, timeout=TIMEOUT_S, context=ssl.create_default_context())
     try:
         conn.request('GET', path, headers={'User-Agent': 'dsiprouter-stirshaken-cache', 'Accept': '*/*'})
         resp = conn.getresponse()
         if resp.status != 200:
             raise ValueError(f'HTTP {resp.status}')
         data = b''
-        while len(data) <= MAX_BYTES:
+        # once the body is read http.client may close the socket ("Connection: close")
+        while len(data) <= MAX_BYTES and not resp.isclosed():
             left = deadline - now()
             if left <= 0:
                 raise ValueError(f'took longer than {DEADLINE_S}s')
@@ -264,25 +278,27 @@ def drop_privileges():
 
 
 def main():
-    try:
-        urls = recent_urls()
-    except (RuntimeError, subprocess.TimeoutExpired, OSError) as ex:
-        _warn(str(ex))
-        return 1
-    try:
-        drop_privileges()
-    except (KeyError, OSError) as ex:
-        _warn(f'cannot switch to user {OWNER}: {ex!r}')
-        return 1
-    if not os.path.isdir(CACHE_DIR):
-        _warn(f'{CACHE_DIR} does not exist')
-        return 1
-    fd = os.open(os.path.join(CACHE_DIR, LOCK_NAME), os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    # taken before the database scan and held (open fd) after dropping
+    # privileges; /run is root's, not kamailio's
+    fd = os.open(LOCK_PATH, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
+        try:
+            urls = recent_urls()
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as ex:
+            _warn(str(ex))
+            return 1
+        try:
+            drop_privileges()
+        except (KeyError, OSError) as ex:
+            _warn(f'cannot switch to user {OWNER}: {ex!r}')
+            return 1
+        if not os.path.isdir(CACHE_DIR):
+            _warn(f'{CACHE_DIR} does not exist')
+            return 1
         stats = refresh(urls)
         stats['pruned'] = prune()
     if stats['written'] or stats['failed'] or stats['pruned']:

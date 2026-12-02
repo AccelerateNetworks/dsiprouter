@@ -4162,6 +4162,7 @@ function updatePermissions() {
         # the stirshaken module fails to load if its verification dirs are missing:
         # the certificate cache (written by kamailio and by stirshaken_cert_cache.py
         # running as kamailio) and the STI-CA trust anchors (read only)
+        install -d -m 0755 /var/cache/kamailio
         mkdir -p /var/cache/kamailio/stirshaken ${DSIP_CERTS_DIR}/sti-ca
         chown kamailio:kamailio /var/cache/kamailio/stirshaken
         chmod 0750 /var/cache/kamailio/stirshaken

@@ -149,7 +149,7 @@ class CheckUrl(unittest.TestCase):
 
     def test_public_https_pins_checked_address(self):
         self.assertEqual(self.m.check_url('https://cr.example.com/a/c.pem?v=1', self.pub),
-                         ('cr.example.com', 443, '/a/c.pem?v=1', '8.8.8.8'))
+                         ('cr.example.com', 443, '/a/c.pem?v=1', ['8.8.8.8']))
         self.assertEqual(self.m.check_url('https://cr.example.com:8443/c.pem', self.pub)[1], 8443)
 
     def test_scheme_port_credentials_characters(self):
@@ -174,15 +174,19 @@ class CheckUrl(unittest.TestCase):
 
 
 class FakeConn:
-    """Stands in for _PinnedHTTPSConnection: records where it was told to connect."""
+    """Stands in for _PinnedHTTPSConnection and its response: records where it
+    was told to connect, and like http.client closes the socket once the last
+    body byte of a "Connection: close" response is read."""
     status, chunks, made = 200, [], []
 
-    def __init__(self, host, port, addr, timeout=None, context=None):
-        FakeConn.made.append((host, port, addr))
+    def __init__(self, host, port, addrs, timeout=None, context=None):
+        FakeConn.made.append((host, port, addrs))
         self.tls_sock = self
+        self.closed = False
 
     def settimeout(self, t):
-        pass
+        if self.closed:
+            raise OSError(9, 'Bad file descriptor')
 
     def request(self, method, path, headers=None):
         self.path = path
@@ -190,11 +194,48 @@ class FakeConn:
     def getresponse(self):
         return self
 
+    def isclosed(self):
+        return self.closed
+
     def read1(self, n):
-        return FakeConn.chunks.pop(0) if FakeConn.chunks else b''
+        chunk = FakeConn.chunks.pop(0) if FakeConn.chunks else b''
+        if not FakeConn.chunks:
+            self.closed = True
+        return chunk
 
     def close(self):
         pass
+
+
+class PinnedConnection(unittest.TestCase):
+
+    def test_tries_each_checked_address_and_closes_on_tls_failure(self):
+        m = load_script()
+        tried, closed = [], []
+
+        class Sock:
+            def close(self):
+                closed.append(1)
+
+        def create_connection(addr, timeout):
+            tried.append(addr[0])
+            if addr[0] == '2001:db8::1':
+                raise OSError('unreachable')
+            return Sock()
+
+        class Ctx:
+            def wrap_socket(self, sock, server_hostname):
+                raise OSError('handshake failed')
+
+        orig = m.socket.create_connection
+        m.socket.create_connection = create_connection
+        try:
+            conn = m._PinnedHTTPSConnection('cr.example.com', 443, ['2001:db8::1', '8.8.8.8'], context=Ctx())
+            with self.assertRaisesRegex(OSError, 'handshake'):
+                conn.connect()
+        finally:
+            m.socket.create_connection = orig
+        self.assertEqual((tried, closed), (['2001:db8::1', '8.8.8.8'], [1]))
 
 
 class Download(unittest.TestCase):
@@ -207,7 +248,8 @@ class Download(unittest.TestCase):
     def test_connects_to_checked_address(self):
         FakeConn.chunks = [b'abc', b'def']
         self.assertEqual(self.m.download('https://cr.example.com/c.pem', fake_resolver('8.8.4.4')), b'abcdef')
-        self.assertEqual(FakeConn.made, [('cr.example.com', 443, '8.8.4.4')])
+        # socket closed after the last chunk: no settimeout on it afterwards
+        self.assertEqual(FakeConn.made, [('cr.example.com', 443, ['8.8.4.4'])])
 
     def test_status_size_and_deadline(self):
         FakeConn.status = 302
@@ -302,7 +344,8 @@ class PemAndFiles(unittest.TestCase):
         target = os.path.join(self.tmp, 'victim')
         with open(target, 'w') as fh:
             fh.write('keep')
-        os.symlink(target, os.path.join(self.tmp, self.m.LOCK_NAME))
+        self.m.LOCK_PATH = os.path.join(self.tmp, 'lock')
+        os.symlink(target, self.m.LOCK_PATH)
         self.m.recent_urls = lambda: []
         self.m.drop_privileges = lambda: None
         with self.assertRaises(OSError):
