@@ -88,8 +88,16 @@ grep -q "stubs ready" "$OUT/stubs.log" || { cat "$OUT/stubs.log"; exit 1; }
 
 log "kamailio ${KARGS[*]}"
 "$H/lib/kam.sh" start "$cfgdir" "$OUT/kamailio.log" "${KARGS[@]}"
+# until the launcher has exec'd kamailio (setsid -> ip netns -> unshare -> sh) the
+# pid is still in the host's mount namespace, where kamcmd would reach a host
+# Kamailio's /run/kamailio/kamailio_ctl (sbc3 runs one) and pass this check early
+for _ in $(seq 1 40); do
+    [[ "$(ps -o comm= -p "$(cat $RUN/kamailio.pid)" 2>/dev/null)" == kamailio ]] && break
+    sleep 0.25
+done
 for _ in $(seq 1 120); do
-    "$H/lib/kam.sh" rpc core.uptime >/dev/null 2>&1 && break
+    [[ "$(ps -o comm= -p "$(cat $RUN/kamailio.pid)" 2>/dev/null)" == kamailio ]] &&
+        "$H/lib/kam.sh" rpc core.uptime >/dev/null 2>&1 && break
     kill -0 "$(cat $RUN/kamailio.pid)" 2>/dev/null || { "$H/bin/scrub" < "$OUT/kamailio.log" | tail -30; exit 1; }
     sleep 0.5
 done
