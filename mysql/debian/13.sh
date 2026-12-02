@@ -9,11 +9,14 @@ if [[ "$DSIP_LIB_IMPORTED" != "1" ]]; then
 fi
 
 function install {
-    # create mysql user and group
+    # create mysql user and group, keeping an existing one: recreating it gives it a new uid and an installed
+    # MariaDB can then no longer read its own datadir (aria_log_control: Permission denied)
     # sometimes locks aren't properly removed (this seems to happen often on VM's)
     rm -f /etc/passwd.lock /etc/shadow.lock /etc/group.lock /etc/gshadow.lock &>/dev/null
-    userdel mysql &>/dev/null; groupdel mysql &>/dev/null
-    useradd --system --user-group --shell /bin/false --comment "Mysql Database Server" mysql
+    if ! id mysql &>/dev/null; then
+        groupdel mysql &>/dev/null
+        useradd --system --user-group --shell /bin/false --comment "Mysql Database Server" mysql
+    fi
 
     # install mysql packages
     # mariadb 11.x names its tools mariadb-*, the compat packages provide the mysql* names our scripts and kamdbctl use
