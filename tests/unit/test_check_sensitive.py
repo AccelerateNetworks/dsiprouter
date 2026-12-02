@@ -80,5 +80,29 @@ class OutOfTree(unittest.TestCase):
         self.assertIn('can not read the out-of-tree patch', p.stderr)
 
 
+    PIN = '0123456789abcdef' * 2 + '01234567'   # 40 hex, made up; built so this file has no literal
+
+    def test_commit_pin_allowed(self):
+        p = self.check(('i.sh', f"    local LIB_COMMIT='{self.PIN}'\n"),
+                       ('t.py', f'        self.assertIn("LIB_COMMIT=\'{self.PIN}\'", src)\n'))
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_other_long_hex_still_blocked(self):
+        cases = [
+            f"API_KEY='{self.PIN}'\n",                                   # not a *_COMMIT name
+            f"LIB_COMMIT={self.PIN}\n",                                  # unquoted: not the pin form
+            f"LIB_COMMIT='{self.PIN.upper()}'\n",                         # git ids are lower case
+            f"LIB_COMMIT='{self.PIN}' token='{'ab' * 16}'\n",           # pin plus another secret
+            f"LIB_COMMIT='{self.PIN}ff'\n",                              # 42 hex is not a commit id
+        ]
+        for i, text in enumerate(cases):
+            with self.subTest(text=text):
+                p = self.check((f'k{i}.sh', text))
+                self.assertEqual(p.returncode, 1, text)
+                self.assertIn('long hex literal', p.stderr)
+                self.git('reset', '-q')
+                os.remove(os.path.join(self.repo, f'k{i}.sh'))
+
+
 if __name__ == '__main__':
     unittest.main()
