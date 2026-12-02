@@ -133,6 +133,13 @@ class DirectionSplit(unittest.TestCase):
         self.assertIn('if (!isbflagset(FLB_SRC_CARRIER)) {', extract_route(CFG, 'ENRICH_DNID_LNP'))
         self.assertEqual(CFG.count('route(FORCE_SOCKET_SELECT);'), 1)
         self.assertRegex(CFG, r'#!ifdef WITH_WG_TUNNEL\n(?:\t#[^\n]*\n|\n)*\troute\(FORCE_SOCKET_SELECT\);\n#!endif')
+        # every literal tunnel socket is behind WITH_WG_TUNNEL: Kamailio fails at startup on a
+        # force_send_socket() to an address it does not listen on, even in an uncalled route
+        fss = extract_route(CFG, 'FORCE_SOCKET_SELECT')
+        self.assertLess(fss.index('#!ifdef WITH_WG_TUNNEL'), fss.index('force_send_socket(tcp:192.168.249.1'))
+        self.assertLess(fss.rindex('force_send_socket(udp:INTERNAL_IP_ADDR'), fss.index('#!endif'))
+        # never an empty route without the tunnel: Kamailio rejects 'route[X] { }'
+        self.assertIn('#!endif\n\treturn;\n', fss)
         rr = extract_route(CFG, 'SET_RECORD_ROUTE')
         self.assertEqual(rr.count('is_in_subnet('), rr.count('WG_TUNNEL_ON == 1 && is_in_subnet('))
         relay = extract_route(CFG, 'RELAY')
