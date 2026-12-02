@@ -98,6 +98,20 @@ class ValidateOS(unittest.TestCase):
         self.assertIn('not supported', p.stdout)
 
 
+class Mysql13(unittest.TestCase):
+    """An existing mysql user is kept: recreating it changes its uid and an
+    already installed MariaDB can no longer open its datadir."""
+
+    def test_mysql_user_created_only_when_missing(self):
+        with open(os.path.join(REPO, 'mysql', 'debian', '13.sh')) as f:
+            src = f.read()
+        body = src[src.index('function install {'):]
+        self.assertNotIn('userdel mysql', body)
+        i = body.index('if ! id mysql &>/dev/null; then')
+        self.assertLess(i, body.index('useradd --system --user-group'))
+        self.assertLess(body.index('useradd --system --user-group'), body.index('apt-get install -y mariadb-server'))
+
+
 class Kamailio13(unittest.TestCase):
 
     def setUp(self):
