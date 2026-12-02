@@ -146,6 +146,20 @@ class DirectionSplit(unittest.TestCase):
         self.assertIn('if (!has_totag() && !is_method("CANCEL")) {', relay)
 
 
+class NodeCap(unittest.TestCase):
+    """KAM_MAX_CALLS (kamailio_local.cfg): a failover node caps concurrent calls."""
+
+    def test_cap_only_when_defined_and_only_new_invites(self):
+        self.assertIn('#!ifdef KAM_MAX_CALLS\n#!define KAM_MAX_CALLS_ON\n#!endif', CFG)
+        body = re.search(r'^request_route \{(.*?)^\}', CFG, re.S | re.M).group(1)
+        i = body.index('#!ifdef KAM_MAX_CALLS_ON')
+        self.assertLess(body.index('route(WITHINDLG);'), i)
+        blk = body[i:body.index('#!endif', i)]
+        self.assertIn('if (is_method("INVITE") && !has_totag() && !t_check_trans()) {', blk)
+        self.assertIn('if ($stat(active_dialogs) >= KAM_MAX_CALLS) {', blk)
+        self.assertIn('sl_send_reply("503", "Node Call Capacity Exceeded");', blk)
+
+
 class DeclinePath(unittest.TestCase):
     """Live until this fix: every carrier 603 reached the caller as 500
     (1-20/day since 2026-11-19). MANAGE_REPLY stores the code with
