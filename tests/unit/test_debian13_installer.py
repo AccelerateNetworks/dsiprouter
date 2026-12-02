@@ -112,6 +112,44 @@ class Mysql13(unittest.TestCase):
         self.assertLess(body.index('useradd --system --user-group'), body.index('apt-get install -y mariadb-server'))
 
 
+class FreshInstallSchema(unittest.TestCase):
+    """A fresh install creates the fork's tables before Kamailio first starts:
+    the config loads fork-only tables into htables (sbc3, 2026-12-02:
+    "Table 'kamailio.ai_screening_settings' doesn't exist")."""
+
+    def test_install_applies_fork_schema_before_config(self):
+        with open(DSIP) as f:
+            src = f.read()
+        body = src[src.index('function installKamailio() {'):]
+        body = body[:body.index('\n}\n')]
+        g = body.index('generateKamailioConfig')
+        m = body.index('installModuleSchemas')
+        j = body.index('updateForkSchema')
+        # module tables (cdrs, dsip_dnid_lnp_mapping) then the fork schema (it alters cdrs),
+        # after the config is generated (modules set flags in it), before Kamailio starts
+        self.assertLess(g, m)
+        self.assertLess(m, j)
+        self.assertLess(j, body.index('systemctl restart kamailio'))
+
+    def test_module_schemas_are_the_sql_only_modules(self):
+        with open(DSIP) as f:
+            src = f.read()
+        fn = src[src.index('function installModuleSchemas() {'):]
+        fn = fn[:fn.index('\n}\n')]
+        for m in ('cdr', 'dnid_enrichment'):
+            self.assertIn(m, fn)
+        self.assertNotIn('fusionpbx', fn.split('for MODULE in')[1].split(';')[0])
+
+    def test_schema_completed_after_modules(self):
+        """cdrs comes from gui/modules/cdr/install.sh (installModules), after Kamailio."""
+        with open(DSIP) as f:
+            src = f.read()
+        body = src[src.index('function installDsiprouter() {'):]
+        body = body[:body.index('\n}\n')]
+        i = body.index('    installModules\n')
+        self.assertIn('updateForkSchema', body[i:i + 200])
+
+
 class Kamailio13(unittest.TestCase):
 
     def setUp(self):
