@@ -296,6 +296,8 @@ class UASPolicy:
       "answer183"    100, 183 with SDP, 200 with SDP
       "ring"         100, 180, then nothing (wait for CANCEL)
       "noanswer"     no response at all (dead peer)
+      "trying"       100, then nothing (never rings; wait for CANCEL)
+      "slowanswer"   100, 180, 200 with SDP after 5 s
       "<code>"       100, then that final code (e.g. "503", "486", "404")
     A list is indexed by attempt number per Call-ID within the role; the last
     entry repeats. A dict maps peer label/ip -> behaviour list, with "*" default.
@@ -384,6 +386,8 @@ class IncomingCall:
                  "answer183": [(100, 0, False), (183, 0.06, True), (200, 0.12, True)],
                  "ring": [(100, 0, False), (180, 0.06, False)],
                  "ring183": [(100, 0, False), (183, 0.06, True)],
+                 "trying": [(100, 0, False)],
+                 "slowanswer": [(100, 0, False), (180, 0.06, False), (200, 5.0, True)],
                  "noanswer": []}.get(b)
         if steps is None:
             steps = [(100, 0, False), (int(b), 0.06, False)]

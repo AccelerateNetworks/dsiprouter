@@ -16,7 +16,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "py"))
-from runner import carriers_tried  # noqa: E402
+from runner import carriers_tried, sql  # noqa: E402
+import time  # noqa: E402
 
 SINCH_SEA = "206.146.103.11"     # Sinch Seattle (STTLWAWBAC2_1903), tandem-signed traffic
 SINCH_LAX = "206.146.97.27"      # Sinch Los Angeles
@@ -146,6 +147,122 @@ async def o09_unknown_source(S):
     r = await c.final(8)
     S.check(r is None or r.code in (403, 407), "unknown source refused")
     S.note(f"final={r.code if r else None}")
+
+
+async def _first_carrier(S, n):
+    S.uas("carrier", ["answer"])
+    c0, r0 = await S.call(pbx(S), n, OUT_CLI, answer_hold=0.3)
+    tried = carriers_tried(S.ua, c0.d.call_id)
+    return tried[-1][0] if tried else None
+
+
+def _gwgroup_of(S, label):
+    ip = [e.ip for e in S.ua.endpoints if e.label == label][0]
+    rows = sql(f"SELECT l.id FROM dr_gateways g JOIN dr_gw_lists l ON FIND_IN_SET(g.gwid, l.gwlist) "
+               f"WHERE g.address LIKE '{ip}%' AND l.description NOT LIKE 'lcr_sync%' ORDER BY l.id LIMIT 1") or []
+    return rows[0]["id"] if rows else ""
+
+
+def _guard(S, gwg, ms):
+    # a real dsip_lcr_ring_guard row, through the view (gwgroup -> its gateways) into the htable
+    sql(f"INSERT INTO dsip_lcr_ring_guard (gwgroupid, network, timeout_ms, description) "
+        f"VALUES ({int(gwg)}, 'ANY', {int(ms)}, 'harness')")
+    S.rpc("htable.reload", "ringguard")
+    S.note("ringguard: " + " ".join(S.rpc("htable.dump", "ringguard").split())[:160])
+
+
+def _unguard(S):
+    sql("DELETE FROM dsip_lcr_ring_guard WHERE description='harness'")
+    S.rpc("htable.reload", "ringguard")
+
+
+async def o11_ring_guard_advance(S):
+    # the first carrier answers 100 Trying and never rings: with a 3 s ring guard
+    # on its gwgroup the call must move to the next carrier within seconds, not
+    # after the 30 s fr_timer / 66 s fr_inv_timer
+    first = await _first_carrier(S, dst(12))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    gwg = _gwgroup_of(S, first)
+    _guard(S, gwg, 3000)
+    try:
+        S.uas("carrier", {first: ["trying"], "*": ["answer"]})
+        t0 = time.monotonic()
+        c, r = await S.call(pbx(S), dst(13), OUT_CLI, answer_hold=0.5, final_timeout=40)
+        took = time.monotonic() - t0
+        tried = carriers_tried(S.ua, c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered by the next carrier")
+        S.check(len(tried) >= 2 and tried[0][0] == first and tried[-1][0] != first, "first carrier skipped after the guard")
+        S.check(took < 12, "advanced within the guard time, not the 30 s timer")
+        S.note(f"gwgroup={gwg} tried={tried} took={took:.1f}s")
+    finally:
+        _unguard(S)
+
+
+async def o12_ring_guard_rings_in_time(S):
+    # the guarded carrier rings at once and answers after 5 s (> the 3 s guard):
+    # the 180 disarms the guard, the call stays on that carrier
+    first = await _first_carrier(S, dst(14))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    gwg = _gwgroup_of(S, first)
+    _guard(S, gwg, 3000)
+    try:
+        S.uas("carrier", {first: ["slowanswer"], "*": ["answer"]})
+        c, r = await S.call(pbx(S), dst(15), OUT_CLI, answer_hold=0.5, final_timeout=40)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check(len(tried) == 1 and tried[0][0] == first, "stayed on the guarded carrier that rang")
+        S.note(f"gwgroup={gwg} tried={tried}")
+    finally:
+        _unguard(S)
+
+
+async def o13_ring_guard_all_silent_503(S):
+    # every carrier answers 100 Trying and never rings, every carrier group is
+    # guarded (1 s): each is skipped in turn and the PBX gets 503 (not TM's 408
+    # after a minute), so it can try another node
+    sql("INSERT INTO dsip_lcr_ring_guard (gwgroupid, network, timeout_ms, description) "
+        "SELECT id, 'ANY', 1000, 'harness' FROM dr_gw_lists WHERE description LIKE '%type:8%' "
+        "AND description NOT LIKE 'lcr_sync%'")
+    S.rpc("htable.reload", "ringguard")
+    try:
+        S.uas("carrier", ["trying"])
+        t0 = time.monotonic()
+        c = await S.ua.invite(pbx(S), S.uri(dst(16)), OUT_CLI)
+        r = await c.final(60)
+        took = time.monotonic() - t0
+        tried = carriers_tried(S.ua, c.d.call_id)
+        S.check(r is not None and r.code == 503, "503 to the PBX")
+        S.check(took < 20, "within a few guard periods, not the 66 s fr_inv_timer")
+        S.note(f"final={r.code if r else None} tried={len(tried)} took={took:.1f}s")
+    finally:
+        _unguard(S)
+
+
+async def o10_no_route_503(S):
+    # an LCR match pointing at a dr group with no rules (as at startup, before
+    # drouting has its data): the PBX gets 503 so it can fail over, and the
+    # call still gets one acc row (written by the config, not the acc module).
+    # Every LRN key length the lookup tries points at the empty group; the
+    # tofromprefix htable is reloaded from the DB afterwards.
+    n = dst(11)
+    keys = ["-" + n[:8], "-" + n[:5], "-" + n[:2]]
+    for k in keys:
+        # kamcmd types bare numbers as ints; htable.sets takes strings ("s:")
+        out = S.rpc("htable.sets", "tofromprefix", "s:" + k, "s:19998")
+        if "error" in out.lower():
+            S.check(False, f"htable.sets {k}: {out}")
+            return
+    S.note("lookup: " + S.rpc("htable.get", "tofromprefix", "s:" + keys[0]).replace("\n", " "))
+    try:
+        c, r = await S.call(pbx(S), n, OUT_CLI, final_timeout=20)
+        S.check(r is not None and r.code == 503, "503 for a number with no route")
+        S.note(f"final={r.code if r else None}")
+    finally:
+        S.rpc("htable.reload", "tofromprefix")
 
 
 # ------------------------------------------------------------------ inbound (SBC role)
@@ -278,6 +395,10 @@ SCENARIOS = [
     ("o07_all_carriers_fail", o07_all_carriers_fail, {"role": "lcr", "timeout": 150}),
     ("o08_short_number", o08_short_number, {"role": "lcr"}),
     ("o09_unknown_source", o09_unknown_source, {"role": "both"}),
+    ("o10_no_route_503", o10_no_route_503, {"role": "lcr", "timeout": 120}),
+    ("o11_ring_guard_advance", o11_ring_guard_advance, {"role": "lcr", "timeout": 120}),
+    ("o12_ring_guard_rings_in_time", o12_ring_guard_rings_in_time, {"role": "lcr", "timeout": 120}),
+    ("o13_ring_guard_all_silent_503", o13_ring_guard_all_silent_503, {"role": "lcr", "timeout": 120}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
