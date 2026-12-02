@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS `ai_screening_call_details` (
   `diverted_to_sbc` tinyint(1) DEFAULT NULL COMMENT '1 = bridged back toward host.example.net',
   `real_target` varchar(255) DEFAULT NULL COMMENT 'the SIP URI it was bridged back to',
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
-  PRIMARY KEY (`call_id`)
+  PRIMARY KEY (`call_id`),
+  KEY `dsip_peer_ts` (`updated_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
 CREATE TABLE IF NOT EXISTS `ai_screening_result` (
@@ -66,7 +67,8 @@ CREATE TABLE IF NOT EXISTS `dsip_call_recordings` (
   `record_key` varchar(512) NOT NULL COMMENT 'DO Spaces object key -- never the file itself',
   `direction` enum('outbound','inbound') NOT NULL,
   `matched_at` datetime NOT NULL DEFAULT current_timestamp(),
-  PRIMARY KEY (`call_id`)
+  PRIMARY KEY (`call_id`),
+  KEY `dsip_peer_ts` (`matched_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Resolved link from a kamailio call_id to its FusionPBX (host.example.net)\n                 call recording in DigitalOcean Spaces, via fusionpbx_recording_match.py.\n                 Only ~30-40% of calls have a row -- recording is opt-in per user/extension\n                 on pbx, disclosed to both parties. Audio never touches this box; only the\n                 Spaces object key is stored, and presigned GET URLs are generated on demand.';
 
 CREATE TABLE IF NOT EXISTS `dsip_carrier_billing_terms` (
@@ -183,7 +185,8 @@ CREATE TABLE IF NOT EXISTS `dsip_decline_log` (
   PRIMARY KEY (`id`),
   KEY `idx_decline_call_id` (`call_id`),
   KEY `idx_decline_created` (`created_at`),
-  KEY `idx_decline_handled` (`handled`)
+  KEY `idx_decline_handled` (`handled`),
+  KEY `dsip_peer_ts` (`updated_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 CREATE TABLE IF NOT EXISTS `dsip_did_reputation_cache` (
@@ -483,7 +486,8 @@ CREATE TABLE IF NOT EXISTS `dsip_media_ip_quality` (
   `first_degraded_at` datetime DEFAULT NULL,
   `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
   PRIMARY KEY (`ip_addr`),
-  KEY `idx_status` (`status`)
+  KEY `idx_status` (`status`),
+  KEY `dsip_peer_ts` (`updated_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Rolling 7-day call-outcome stats per actual_rtp_ip, independent of which LCR carrier nominally routed the call -- catches a shared bad downstream leg that dsip_lcr_carrier_quality (keyed by lrn+carrier_id) dilutes across multiple carriers. See media_ip_quality_monitor.py.';
 
 CREATE TABLE IF NOT EXISTS `dsip_npanxx_carrier` (
@@ -591,7 +595,8 @@ CREATE TABLE IF NOT EXISTS `dsip_stirshaken_verification` (
   KEY `idx_fetched` (`fetched`),
   KEY `idx_route_signed` (`carrier_id`,`ocn`,`signed_at`),
   KEY `idx_lookup_state_signed` (`lookup_state`,`signed_at`),
-  KEY `idx_dest_state_signed` (`dest_state`,`signed_at`)
+  KEY `idx_dest_state_signed` (`dest_state`,`signed_at`),
+  KEY `dsip_peer_ts` (`fetch_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Per-branch STIR/SHAKEN x5u sign + cert-fetch correlation (see /opt/dsiprouter/scripts/stirshaken_verification_ingest.py)';
 
 CREATE TABLE IF NOT EXISTS `dsip_tn_attest_cache` (
@@ -631,6 +636,17 @@ CREATE TABLE IF NOT EXISTS `dsip_tn_spam_list` (
   PRIMARY KEY (`orig_tn`),
   KEY `idx_tier` (`tier`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+
+CREATE TABLE IF NOT EXISTS `dsip_trunk_limits` (
+
+  `ip` varchar(64) NOT NULL,
+  `trunk` varchar(64) NOT NULL,
+  `max_calls` int(10) unsigned NOT NULL,
+  `description` varchar(255) NOT NULL DEFAULT '',
+  PRIMARY KEY (`ip`),
+  KEY `idx_trunk` (`trunk`),
+  CONSTRAINT `chk_trunk_name` CHECK (`trunk`  not like '%,%' and `trunk` <> '')
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 CREATE TABLE IF NOT EXISTS `fcc_rmd_cache` (
 
@@ -716,7 +732,8 @@ CREATE TABLE IF NOT EXISTS `ocn_flagged_calls` (
   `flagged_by` varchar(128) NOT NULL DEFAULT '',
   `flagged_at` datetime NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`callid`),
-  KEY `ocn_flagged_calls_ocn` (`ocn_code`)
+  KEY `ocn_flagged_calls_ocn` (`ocn_code`),
+  KEY `dsip_peer_ts` (`flagged_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
 CREATE TABLE IF NOT EXISTS `ocn_registry` (
@@ -812,20 +829,6 @@ CREATE TABLE IF NOT EXISTS `unassigned_numbers` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
 -- --------------------------------------------------------------- columns
-ALTER TABLE `carrier_call_media`
-  ADD COLUMN IF NOT EXISTS `actual_rtp_ip` varchar(64) DEFAULT NULL,
-  ALGORITHM=INSTANT;
-
-ALTER TABLE `dsip_lcr_carrier_quality`
-  ADD COLUMN IF NOT EXISTS `media_ip` varchar(128) NOT NULL DEFAULT '',
-  ADD COLUMN IF NOT EXISTS `advertised_ip` varchar(255) DEFAULT NULL,
-  ADD COLUMN IF NOT EXISTS `actual_ip` varchar(255) DEFAULT NULL,
-  ALGORITHM=INSTANT;
-
-ALTER TABLE `dsip_lcr_lrn_cache`
-  ADD COLUMN IF NOT EXISTS `spid` varchar(16) NOT NULL DEFAULT '',
-  ALGORITHM=INSTANT;
-
 ALTER TABLE `acc`
   ADD COLUMN IF NOT EXISTS `media_ip` varchar(255) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS `lrn` varchar(20) NOT NULL DEFAULT '',
@@ -876,6 +879,8 @@ CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lrn_tn_spid_map` AS select 
 
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_tn_spam_map` AS select `dsip_tn_spam_list`.`orig_tn` AS `orig_tn`,`dsip_tn_spam_list`.`tier` AS `tier` from `dsip_tn_spam_list`;
 
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_trunk_limits_h` AS select `dsip_trunk_limits`.`ip` AS `ip`,`dsip_trunk_limits`.`trunk` AS `trunk`,cast(`dsip_trunk_limits`.`max_calls` as char charset utf8mb3) AS `max_calls` from `dsip_trunk_limits`;
+
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `ocn_dedup_cdrs` AS select `c`.`cdr_id` AS `cdr_id`,`c`.`src_username` AS `src_username`,`c`.`src_domain` AS `src_domain`,`c`.`dst_username` AS `dst_username`,`c`.`dst_domain` AS `dst_domain`,`c`.`dst_ousername` AS `dst_ousername`,`c`.`call_start_time` AS `call_start_time`,`c`.`duration` AS `duration`,`c`.`sip_call_id` AS `sip_call_id`,`c`.`sip_from_tag` AS `sip_from_tag`,`c`.`sip_to_tag` AS `sip_to_tag`,`c`.`src_ip` AS `src_ip`,`c`.`cost` AS `cost`,`c`.`rated` AS `rated`,`c`.`created` AS `created`,`c`.`calltype` AS `calltype`,`c`.`fraud` AS `fraud`,`c`.`src_gwgroupid` AS `src_gwgroupid`,`c`.`dst_gwgroupid` AS `dst_gwgroupid` from (`cdrs` `c` join (select `cdrs`.`sip_call_id` AS `sip_call_id`,coalesce(max(case when `cdrs`.`calltype` <> '' then `cdrs`.`cdr_id` end),max(`cdrs`.`cdr_id`)) AS `pick_cdr_id` from `cdrs` group by `cdrs`.`sip_call_id`) `latest` on(`latest`.`pick_cdr_id` = `c`.`cdr_id`));
 
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `ocn_dedup_cdrs_full_live` AS select `c`.`sip_call_id` AS `sip_call_id`,`c`.`call_start_time` AS `call_start_time`,`c`.`duration` AS `duration`,`c`.`dst_username` AS `dst_username`,0 AS `is_missed` from `ocn_dedup_cdrs` `c` union all select `mc`.`callid` AS `sip_call_id`,`mc`.`time` AS `call_start_time`,0 AS `duration`,coalesce(case when `mc`.`sip_reason` like 'RULE67_ONVOY_MISMATCH:%' or `mc`.`sip_reason` like 'Route Advance%' then '+12065550100' end,`s`.`dest_tn`) AS `dst_username`,1 AS `is_missed` from (`missed_calls` `mc` left join `dsip_shaken_log` `s` on(`s`.`callid` = `mc`.`callid`)) union all select `s`.`callid` AS `sip_call_id`,`s`.`created` AS `call_start_time`,0 AS `duration`,`s`.`dest_tn` AS `dst_username`,2 AS `is_missed` from ((`dsip_shaken_log` `s` left join `ocn_dedup_cdrs` `c` on(`c`.`sip_call_id` = `s`.`callid`)) left join `missed_calls` `mc` on(`mc`.`callid` = `s`.`callid`)) where `c`.`sip_call_id` is null and `mc`.`callid` is null and `s`.`source` = 'backfill';
@@ -903,10 +908,6 @@ END ;;
 DELIMITER ;
 
 -- --------------------------------------------------------------- indexes
-ALTER TABLE `dsip_lcr_ratedeck`
-  ADD INDEX IF NOT EXISTS `idx_lcr_rd_carrier` (`carrier_id`),
-  ALGORITHM=INPLACE, LOCK=NONE;
-
 ALTER TABLE `acc`
   ADD INDEX IF NOT EXISTS `idx_acc_lrn_ocn` (`lrn`,`lcr_ocn`),
   ADD INDEX IF NOT EXISTS `idx_acc_srcgwg_time` (`src_gwgroupid`,`time`),
