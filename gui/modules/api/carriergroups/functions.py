@@ -15,6 +15,21 @@ from util.networking import safeUriToHost, safeFormatSipUri, safeStripPort, enco
 
 
 # where a carrier registration sends its stored password
+# gateway signalling attr -> transport param for its dispatcher destination, as in
+# kamailio.cfg's signalling switch ("proxy" keeps the URI as is)
+DISPATCHER_TRANSPORTS = {
+    'sip_udp': 'udp', 'sip_tcp': 'tcp', 'sip_sctp': 'sctp', 'sip_ws': 'ws',
+    'sips_tls': 'tls', 'sips_sctp': 'sctp', 'sips_wss': 'wss',
+}
+
+
+def dispatcherDestination(sip_addr, signalling):
+    """Dispatcher destination for a gateway at sip_addr (host:port) with this signalling,
+    so keepalives and load balancing use the gateway's own port and transport."""
+    transport = DISPATCHER_TRANSPORTS.get(signalling or '')
+    return 'sip:' + sip_addr + (';transport=' + transport if transport else '')
+
+
 UAC_TARGET_FIELDS = ('l_username', 'r_username', 'auth_username', 'r_domain', 'realm', 'auth_proxy')
 
 
@@ -487,16 +502,18 @@ def addUpdateCarriers(data=None):
             if len(gwgroup) <= 0:
                 gw_fields['gwgroup'] = gwgroup
 
-            # update dispatcher entry
+            # update dispatcher entry (destination follows the gateway's address and transport)
+            disp_dest = dispatcherDestination(sip_addr, gw_attrs['signalling'])
             if db.query(Dispatcher).filter(
                 Dispatcher.description.regexp_match(f'gwid={gwid}(;|$)')
             ).update({
+                "destination": safeFormatSipUri(disp_dest),
                 "attrs": Dispatcher.buildAttrs(rweight=rweight, media=media)
             }, synchronize_session=False):
                 pass
             # add new dispatcher entry if it did not exist (gwgroup must also exist)
             elif len(gwgroup) > 0:
-                dispatcher = Dispatcher(setid=gwgroup, destination=sip_addr, rweight=rweight, name=name, gwid=gwid, media=media)
+                dispatcher = Dispatcher(setid=gwgroup, destination=disp_dest, rweight=rweight, name=name, gwid=gwid, media=media)
                 db.add(dispatcher)
 
             # if address exists update
