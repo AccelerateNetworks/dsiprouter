@@ -1359,6 +1359,11 @@ function generateKamailioConfig() {
     fi
     if [[ -f ${mpath}/stirshaken.so ]]; then
         enableKamailioConfigAttrib 'WITH_STIRSHAKEN' ${DSIP_KAMAILIO_CONFIG_FILE}
+        # the stirshaken module fails to load if its verification dirs are missing:
+        # the certificate cache (written by kamailio) and the STI-CA trust anchors
+        mkdir -p /var/cache/kamailio/stirshaken ${DSIP_CERTS_DIR}/sti-ca
+        chown kamailio:kamailio /var/cache/kamailio/stirshaken
+        chmod 0750 /var/cache/kamailio/stirshaken
     else
         disableKamailioConfigAttrib 'WITH_STIRSHAKEN' ${DSIP_KAMAILIO_CONFIG_FILE}
     fi
