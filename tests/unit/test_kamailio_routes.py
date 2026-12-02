@@ -559,18 +559,13 @@ class MediaAndRouting(unittest.TestCase):
         self.assertNotIn('#!endif', route[start:i])
         self.assertNotIn('#!else', route[start:i])
 
-    def test_sbc_carrier_uris_only(self):
-        # URI only, so display names (CNAM) pass through
-        anchor = '# URI only (52844885): the From/To display names (CNAM) pass through.'
-        self.assertEqual(SBC.count(anchor), 1)
-        i = SBC.index(anchor)
-        block = SBC[i:SBC.index('msg_apply_changes();', i)]
-        self.assertIn('uac_replace_from("$rz:$fU@$rd:$rp");', block)
-        # dialed number in To (uac restore_mode is "none"): no tech prefix
-        self.assertIn('uac_replace_to("$rz:$tU@$rd:$rp");', block)
-        self.assertNotIn('$rz:$rU@', SBC)
-        self.assertNotIn('uac_replace_from("\\"$fU\\""', SBC)
-        self.assertNotIn('uac_replace_to("\\"$tU\\""', block)
+    def test_outbound_carrier_uris(self):
+        # unified outbound path (LCR_DO_ROUTING): the From display name (CNAM) is
+        # kept, and To carries the dialed number from before any carrier tech prefix
+        block = extract_route(RAW, 'LCR_DO_ROUTING')
+        self.assertIn('uac_replace_from("$fn", "$rz:$fU@$rd:$rp");', block)
+        self.assertIn('uac_replace_to("\\"$tU\\"", "$rz:$dlg_var(orig_dst_user)@$rd:$rp");', block)
+        self.assertNotIn('$rz:$rU@', RAW)
 
 
 if __name__ == '__main__':
