@@ -173,15 +173,27 @@ EOF
 
     # setup STIR/SHAKEN module for kamailio
     ## compile and install libjwt (version in repos is too old)
+    ## libstirshaken needs libjwt 1.x: it decodes a PASSporT without a key to read
+    ## x5u before fetching the cert, and libjwt 2.x rejects that (EINVAL), so every
+    ## verification failed with error 152 "Failed to fetch or download certificate"
+    local LIBJWT_VER='v1.18.4'
+    if [[ -d ${SRC_DIR}/libjwt ]] && [[ "$(git -C ${SRC_DIR}/libjwt describe --tags 2>/dev/null)" != "$LIBJWT_VER" ]]; then
+        # remove the old build first, or ldconfig keeps libjwt.so.2 on its higher-numbered file
+        ( cd ${SRC_DIR}/libjwt && make uninstall; ) &>/dev/null || true
+        rm -rf ${SRC_DIR}/libjwt
+    fi
     if [[ ! -d ${SRC_DIR}/libjwt ]]; then
-        git clone --depth 1 -c advice.detachedHead=false -b v2.1.1 https://github.com/devopsec/libjwt.git ${SRC_DIR}/libjwt
+        git clone --depth 1 -c advice.detachedHead=false -b $LIBJWT_VER https://github.com/benmcollins/libjwt.git ${SRC_DIR}/libjwt
     fi
     (
         cd ${SRC_DIR}/libjwt &&
         autoreconf -i &&
         ./configure --prefix=/usr &&
         make -j $NPROC &&
-        make -j $NPROC install
+        # libjwt 2.x files left behind share the soname and would win in ldconfig
+        rm -f /usr/lib/libjwt.so /usr/lib/libjwt.so.2* /usr/lib/libjwt.la /usr/lib/libjwt.a &&
+        make -j $NPROC install &&
+        ldconfig
     ) || {
         printerr 'Failed to compile and install libjwt'
         return 1

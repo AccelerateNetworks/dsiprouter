@@ -1345,6 +1345,8 @@ function generateKamailioConfig() {
     fi
     if (( ${KAM_MAJ_MIN_INT} <= 57 )); then
         asFileDirOwner "$DSIP_KAMAILIO_CONFIG_FILE" sed -i -r -e 's~#*(modparam\(["'"'"']rtpengine["'"'"'], ?["'"'"']ping_mode["'"'"'], ?[0-9]\))~#\1~g' "$DSIP_KAMAILIO_CONFIG_FILE"
+        # core parameter added in 5.8
+        asFileDirOwner "$DSIP_KAMAILIO_CONFIG_FILE" sed -i -r -e 's~^(tls_threads_mode *=)~#\1~' "$DSIP_KAMAILIO_CONFIG_FILE"
     fi
 
     # Fix the mpath and export $mpath
@@ -4160,6 +4162,20 @@ function updatePermissions() {
         mkdir -p /run/kamailio
         chown -R kamailio:kamailio /run/kamailio
         chmod 770 /run/kamailio
+
+        # the stirshaken module fails to load if its verification dirs are missing:
+        # the certificate cache (written by kamailio and by stirshaken_cert_cache.py
+        # running as kamailio) and the STI-CA trust anchors (read only)
+        install -d -m 0755 /var/cache/kamailio
+        mkdir -p /var/cache/kamailio/stirshaken ${DSIP_CERTS_DIR}/sti-ca
+        chown kamailio:kamailio /var/cache/kamailio/stirshaken
+        chmod 0750 /var/cache/kamailio/stirshaken
+        if id -u dsiprouter &>/dev/null; then
+            chown dsiprouter:kamailio ${DSIP_CERTS_DIR}/sti-ca
+        else
+            chown root:kamailio ${DSIP_CERTS_DIR}/sti-ca
+        fi
+        chmod 0750 ${DSIP_CERTS_DIR}/sti-ca
 
         # dsiprouter needs to have control over the kamailio dir
         # this allows dsiprouter to update kamailio dynamically
