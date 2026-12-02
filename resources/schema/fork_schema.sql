@@ -490,6 +490,18 @@ CREATE TABLE IF NOT EXISTS `dsip_media_ip_quality` (
   KEY `dsip_peer_ts` (`updated_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Rolling 7-day call-outcome stats per actual_rtp_ip, independent of which LCR carrier nominally routed the call -- catches a shared bad downstream leg that dsip_lcr_carrier_quality (keyed by lrn+carrier_id) dilutes across multiple carriers. See media_ip_quality_monitor.py.';
 
+CREATE TABLE IF NOT EXISTS `dsip_lcr_ring_guard` (
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `gwgroupid` int(10) unsigned NOT NULL COMMENT 'carrier gateway group (dr_gw_lists.id)',
+  `network` varchar(8) NOT NULL DEFAULT 'ANY' COMMENT 'TMO, VZW, ATT or ANY',
+  `timeout_ms` int(10) unsigned NOT NULL DEFAULT 8000 COMMENT 'no 180/183 within this -> next carrier',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `description` varchar(255) NOT NULL DEFAULT '',
+  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_ring_guard` (`gwgroupid`,`network`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Ring guard: short first-ring timer per carrier gwgroup and terminating network';
+
 CREATE TABLE IF NOT EXISTS `dsip_npanxx_carrier` (
 
   `npanxx` char(6) NOT NULL COMMENT 'NPA-NXX (first 6 digits of ported-to number)',
@@ -884,6 +896,9 @@ CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_trunk_limits_h` AS select `
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `ocn_dedup_cdrs` AS select `c`.`cdr_id` AS `cdr_id`,`c`.`src_username` AS `src_username`,`c`.`src_domain` AS `src_domain`,`c`.`dst_username` AS `dst_username`,`c`.`dst_domain` AS `dst_domain`,`c`.`dst_ousername` AS `dst_ousername`,`c`.`call_start_time` AS `call_start_time`,`c`.`duration` AS `duration`,`c`.`sip_call_id` AS `sip_call_id`,`c`.`sip_from_tag` AS `sip_from_tag`,`c`.`sip_to_tag` AS `sip_to_tag`,`c`.`src_ip` AS `src_ip`,`c`.`cost` AS `cost`,`c`.`rated` AS `rated`,`c`.`created` AS `created`,`c`.`calltype` AS `calltype`,`c`.`fraud` AS `fraud`,`c`.`src_gwgroupid` AS `src_gwgroupid`,`c`.`dst_gwgroupid` AS `dst_gwgroupid` from (`cdrs` `c` join (select `cdrs`.`sip_call_id` AS `sip_call_id`,coalesce(max(case when `cdrs`.`calltype` <> '' then `cdrs`.`cdr_id` end),max(`cdrs`.`cdr_id`)) AS `pick_cdr_id` from `cdrs` group by `cdrs`.`sip_call_id`) `latest` on(`latest`.`pick_cdr_id` = `c`.`cdr_id`));
 
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `ocn_dedup_cdrs_full_live` AS select `c`.`sip_call_id` AS `sip_call_id`,`c`.`call_start_time` AS `call_start_time`,`c`.`duration` AS `duration`,`c`.`dst_username` AS `dst_username`,0 AS `is_missed` from `ocn_dedup_cdrs` `c` union all select `mc`.`callid` AS `sip_call_id`,`mc`.`time` AS `call_start_time`,0 AS `duration`,coalesce(case when `mc`.`sip_reason` like 'RULE67_ONVOY_MISMATCH:%' or `mc`.`sip_reason` like 'Route Advance%' then '+12065550100' end,`s`.`dest_tn`) AS `dst_username`,1 AS `is_missed` from (`missed_calls` `mc` left join `dsip_shaken_log` `s` on(`s`.`callid` = `mc`.`callid`)) union all select `s`.`callid` AS `sip_call_id`,`s`.`created` AS `call_start_time`,0 AS `duration`,`s`.`dest_tn` AS `dst_username`,2 AS `is_missed` from ((`dsip_shaken_log` `s` left join `ocn_dedup_cdrs` `c` on(`c`.`sip_call_id` = `s`.`callid`)) left join `missed_calls` `mc` on(`mc`.`callid` = `s`.`callid`)) where `c`.`sip_call_id` is null and `mc`.`callid` is null and `s`.`source` = 'backfill';
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_ring_guard_h` AS SELECT CONCAT(`g`.`gwid`, ':', `r`.`network`) AS `guard_key`, CAST(MIN(`r`.`timeout_ms`) AS CHAR) AS `timeout_ms` FROM `dsip_lcr_ring_guard` `r` JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid` JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0 WHERE `r`.`enabled` = 1 AND `r`.`timeout_ms` > 0 GROUP BY `g`.`gwid`, `r`.`network`;
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_ring_guard_ocn` AS SELECT `x`.`ocn` AS `ocn`, CASE WHEN `x`.`company` REGEXP 'T-MOBILE|OMNIPOINT|METROPCS|SPRINT|VOICESTREAM|POWERTEL' THEN 'TMO' WHEN `x`.`company` REGEXP 'CINGULAR|AT&T' THEN 'ATT' ELSE 'VZW' END AS `network` FROM (SELECT `ocn`, UPPER(MAX(`company`)) AS `company` FROM `dsip_npanxx_carrier` WHERE `ocn` <> '' GROUP BY `ocn`) `x` WHERE `x`.`company` REGEXP 'T-MOBILE|OMNIPOINT|METROPCS|SPRINT|VOICESTREAM|POWERTEL|CINGULAR|AT&T|VERIZON|CELLCO';
 
 -- ------------------------------------------------------------- functions
 DELIMITER ;;
