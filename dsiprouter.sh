@@ -2417,6 +2417,11 @@ function installDsiprouter() {
 
     # configure dsiprouter modules (must be run after potential credential updates above)
     installModules
+    # the rest of the fork schema, on the tables the modules just created (cdrs)
+    updateForkSchema || {
+        printerr "fork schema could not be applied (dsiprouter schema)"
+        exit 1
+    }
 
     # update the rest of the settings
     updateDsiprouterConfig
@@ -2593,6 +2598,15 @@ function installKamailio() {
         configureKamailioDB
         generateKamailioConfig
         updateKamailioConfig
+        # the config loads tables and views at startup that the dSIPRouter modules (cdrs,
+        # dsip_dnid_lnp_mapping, ...) and the fork schema (ai_screening_settings, dsip_lrn_tn_ocn_map, ...)
+        # create; a fresh DB has neither, and installModules runs later (installDsiprouter). Create them
+        # before Kamailio first starts; installModules and the fork schema run again after the GUI install.
+        installModuleSchemas
+        updateForkSchema || {
+            printerr "fork schema could not be applied (dsiprouter schema)"
+            exit 1
+        }
         updateKamailioStartup
     else
         printerr "kamailio install failed"
@@ -2641,6 +2655,18 @@ function uninstallKamailio() {
     printdbg "kamailio was uninstalled"
 }
 
+
+# usage:    installModuleSchemas
+# notes:    the dSIPRouter modules that only create DB tables/views (and set config flags);
+#           fusionpbx (Docker) and the rest need the GUI install and run in installModules
+function installModuleSchemas() {
+    local MODULE
+    for MODULE in cdr dnid_enrichment custom_routing domain certificates; do
+        if [[ -e ${DSIP_PROJECT_DIR}/gui/modules/${MODULE}/install.sh ]]; then
+            ${DSIP_PROJECT_DIR}/gui/modules/${MODULE}/install.sh
+        fi
+    done
+}
 
 function installModules() {
     # Install / Uninstall dSIPModules
