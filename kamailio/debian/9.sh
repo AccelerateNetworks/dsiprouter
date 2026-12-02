@@ -178,7 +178,7 @@ EOF
     (
         cd ${SRC_DIR}/libjwt &&
         autoreconf -i &&
-        ./configure --prefix=/usr --without-gnutls &&
+        ./configure --prefix=/usr &&
         make -j $NPROC &&
         # libjwt 2.x files left behind share the soname and would win in ldconfig
         rm -f /usr/lib/libjwt.so /usr/lib/libjwt.so.2* /usr/lib/libjwt.la /usr/lib/libjwt.a &&
