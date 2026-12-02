@@ -3,7 +3,7 @@ import os
 import re
 import unittest
 
-from _helpers import KAMCFG, STIRCFG, preprocess_roles, sql_statements, RAW_PV, extract_route
+from _helpers import KAMCFG, STIRCFG, REPO, preprocess_roles, sql_statements, RAW_PV, extract_route
 
 with open(KAMCFG) as _f:
     CFG = _f.read()
@@ -217,6 +217,88 @@ class EarlyRejectAccounting(unittest.TestCase):
         j = tail.index('else if (t_check_status("503")) {')
         self.assertIn('t_reply("503", "Service Unavailable");', tail[j:j + 120])
         self.assertLess(j, tail.index('route(RTPENGINEDELETE);'))
+
+
+class RingGuard(unittest.TestCase):
+    """A branch to a carrier that answers 100 Trying and never rings for the
+    call's terminating network gets a short first-response timer; 18x/2xx
+    restores the defaults; a timeout advances to the next carrier, and the PBX
+    gets 503 if none is left."""
+
+    def test_htables_from_the_views(self):
+        self.assertIn("ringguard=>size=6;autoexpire=0;dbtable=dsip_lcr_ring_guard_h;cols='guard_key,timeout_ms';", CFG)
+        self.assertIn("ringguardocn=>size=12;autoexpire=0;dbtable=dsip_lcr_ring_guard_ocn;cols='ocn,network';", CFG)
+        with open(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')) as f:
+            schema = f.read()
+        for obj in ('TABLE IF NOT EXISTS `dsip_lcr_ring_guard`', 'VIEW IF NOT EXISTS `dsip_lcr_ring_guard_h`',
+                    'VIEW IF NOT EXISTS `dsip_lcr_ring_guard_ocn`'):
+            self.assertIn(obj, schema)
+        # the views come after dsip_npanxx_carrier exists
+        self.assertLess(schema.index('TABLE IF NOT EXISTS `dsip_npanxx_carrier`'),
+                        schema.index('VIEW IF NOT EXISTS `dsip_lcr_ring_guard_ocn`'))
+
+    def test_armed_per_outbound_branch(self):
+        lcr = preprocess_roles(CFG, 'LCR')
+        br = extract_route(lcr, 'MANAGE_BRANCH')
+        self.assertIn('route(RING_GUARD_ARM);', br)
+        arm = extract_route(lcr, 'RING_GUARD_ARM')
+        self.assertLess(arm.index('if ($var(dir_in) == 1) {'), arm.index('t_set_fr('))
+        self.assertIn('t_set_fr($var(rg_ms), $var(rg_ms));', arm)        # also covers no 100 at all
+        self.assertIn('$(avp(dr_attrs){s.select,0,,})', arm)              # follows use_next_gw()
+        self.assertIn('$sht(ringguard=>$var(rg_gwid):ANY)', arm)      # keyed on the gateway
+        self.assertNotIn('gw2gwgroup', arm)                               # a gateway is in several lists
+        # a later unguarded branch gets the default timers back
+        self.assertIn('else if ($var(rg_prev) == "1") {\n\t\tt_reset_fr();', arm)
+
+    def test_disarmed_on_ringing_or_answer_of_its_own_branch(self):
+        lcr = preprocess_roles(CFG, 'LCR')
+        rep = extract_route(lcr, 'MANAGE_REPLY')
+        i = rep.index('if ($dlg_var(ring_guard) == "1" && t_check_status("18[03]|2[0-9][0-9]")')
+        self.assertIn('&& $T_branch_idx == $(dlg_var(ring_guard_br){s.int})) {', rep[i:i + 160])
+        self.assertLess(i, rep.index('t_reset_fr();'))
+        self.assertIn('$dlg_var(ring_guard_br) = $T_branch_idx;', extract_route(lcr, 'RING_GUARD_ARM'))
+
+    def test_capped_and_ocn_map_reloaded(self):
+        lcr = preprocess_roles(CFG, 'LCR')
+        arm = extract_route(lcr, 'RING_GUARD_ARM')
+        self.assertLess(arm.index('if ($var(rg_ms) > 30000) {'), arm.index('t_set_fr('))
+        # no dialog var write on unguarded branches
+        self.assertNotIn('$dlg_var(ring_guard) = "0";\n\tif ($var(dir_in)', arm)
+        self.assertIn('modparam("rtimer", "exec", "timer=ringguardocn;route=RING_GUARD_OCN_RELOAD")', CFG)
+        self.assertIn('"method": "htable.reload", "params": ["ringguardocn"]', extract_route(lcr, 'RING_GUARD_OCN_RELOAD'))
+
+    @staticmethod
+    def open_ifdefs(text, pos):
+        """#!ifdef/#!ifndef names still open at pos (#!else keeps the name)."""
+        stack = []
+        for m in re.finditer(r'^#!(ifdef|ifndef|endif)\b ?(\S*)', text[:pos], re.M):
+            if m.group(1) == 'endif':
+                stack.pop()
+            else:
+                stack.append(m.group(2))
+        return stack
+
+    def test_guard_code_only_under_with_lcr(self):
+        """It once landed inside #!ifdef WITH_BLOCK3XX (undefined) and never ran."""
+        lcr = preprocess_roles(CFG, 'LCR')
+        for marker in ('$var(rg_fired) = 1;', 'else if ($var(rg_fired) == 1) {', 'route(RING_GUARD_ARM);',
+                       'if ($dlg_var(ring_guard) == "1" && t_check_status("18[03]|2[0-9][0-9]")',
+                       'modparam("rtimer", "exec", "timer=ringguardocn'):
+            names = self.open_ifdefs(lcr, lcr.index(marker))
+            self.assertIn('WITH_LCR', names, marker)
+            for n in names:   # every enclosing #!ifdef is one the config defines
+                self.assertRegex(lcr, rf'(?m)^#!define {n}\b', f'{marker} sits under #!ifdef {n}')
+
+    def test_timeout_advances_and_last_gets_503(self):
+        fr = extract_route(preprocess_roles(CFG, 'LCR'), 'MANAGE_FAILURE')
+        self.assertIn('[RING_GUARD] <$ci> no 180/183 within', fr)
+        self.assertLess(fr.index('[RING_GUARD] <$ci> no 180/183 within'), fr.index('use_next_gw()'))
+        # expiry is TM's faked 408 with FL_TIMEOUT; a carrier's own 487 is not a guard expiry
+        self.assertIn('if ($dlg_var(ring_guard) == "1" && t_branch_timeout()) {', fr)
+        self.assertNotIn('t_check_status("487")', fr[fr.index('$var(rg_fired) = 0;'):fr.index('$var(rg_fired) = 1;')])
+        self.assertLess(fr.index('if (t_is_canceled()) {'), fr.index('$var(rg_fired) = 1;'))
+        j = fr.index('else if ($var(rg_fired) == 1) {')
+        self.assertIn('t_reply("503", "No Ringback");', fr[j:j + 120])
 
 
 class DeclinePath(unittest.TestCase):
