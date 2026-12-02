@@ -40,3 +40,26 @@ ALTER TABLE missed_calls
 ALTER TABLE acc ADD COLUMN IF NOT EXISTS x_ai_call_id varchar(64) DEFAULT NULL;
 ALTER TABLE missed_calls ADD COLUMN IF NOT EXISTS x_ai_call_id varchar(64) DEFAULT NULL;
 ALTER TABLE acc ADD INDEX IF NOT EXISTS acc_x_ai_call_id (x_ai_call_id);
+
+-- 2026-12-02: one config for every node. db_extra is now the union of the
+-- former lcr and sbc lists, and missed_calls gets every column acc has
+-- (types copied from acc). invite_ts/ring_ts stay NOT NULL: acc writes ''
+-- (not NULL) for a missing value, so the config guarantees them instead
+-- (RELAY creates a dialog for every initial INVITE; BYEs are accounted only
+-- for a known dialog).
+ALTER TABLE missed_calls
+    ADD COLUMN IF NOT EXISTS media_ip varchar(255) DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS lrn varchar(20) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lata varchar(10) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lcr_carrier varchar(64) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lcr_ocn varchar(10) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS invite_ts int(11) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS ring_ts int(11) NOT NULL DEFAULT 0;
+ALTER TABLE acc
+    ADD COLUMN IF NOT EXISTS media_ip varchar(255) DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS lrn varchar(20) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lata varchar(10) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lcr_carrier varchar(64) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS lcr_ocn varchar(10) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS invite_ts int(11) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS ring_ts int(11) NOT NULL DEFAULT 0;
