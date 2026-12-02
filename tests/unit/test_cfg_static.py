@@ -31,28 +31,72 @@ class SqlEscaping(unittest.TestCase):
             self.assertEqual(RAW_PV.findall(m.group(1)), [], m.group(0))
 
 
-class RoleStructure(unittest.TestCase):
+class UnifiedStructure(unittest.TestCase):
+    """One config runs every node in both directions (no host roles)."""
 
-    def test_role_blocks_balanced(self):
-        for role in ROLES:
-            preprocess_roles(CFG, role)
-            preprocess_roles(STIR, role)
+    def test_no_role_switches_left(self):
+        self.assertNotIn('WITH_ROLE_', CFG)
+        self.assertNotIn('WITH_ROLE_', STIR)
 
-    def test_role_selected_before_first_use(self):
-        first_use = CFG.index('WITH_ROLE_SBC\n')
-        self.assertLess(CFG.index('#!import_file "/etc/dsiprouter/kamailio/kamailio_local.cfg"'),
-                        first_use)
+    def test_routes_defined_once(self):
+        names = re.findall(r'^route\[([A-Z0-9_]+)\]', CFG, re.M)
+        self.assertEqual(sorted({n for n in names if names.count(n) > 1}), [])
 
-    def test_each_role_defines_routes_once(self):
-        for role in ROLES:
-            names = re.findall(r'^route\[([A-Z0-9_]+)\]', preprocess_roles(CFG, role), re.M)
-            dup = sorted({n for n in names if names.count(n) > 1})
-            self.assertEqual(dup, [], f'{role}: duplicate routes')
+    def test_host_values_have_safe_defaults(self):
+        i = CFG.index('#!import_file "/etc/dsiprouter/kamailio/kamailio_local.cfg"')
+        for name in ('GWG_CARRIERX', 'GWG_AMRWB_GW'):
+            # -1 matches no gateway group: a node that does not name it skips the rule
+            self.assertIn(f'#!ifndef {name}\n#!substdef "!{name}!-1!g"\n#!endif', CFG)
+            self.assertLess(i, CFG.index(f'#!ifndef {name}'))
+        for name, default in (('KAM_CHILDREN', '5'), ('KAM_MHOMED', '0'), ('SIPTRACE_ON', '0')):
+            self.assertLess(i, CFG.index(f'#!trydef {name} {default}'))
+        self.assertIn('#!ifdef WITH_WG_TUNNEL\n#!define WG_TUNNEL_ON 1', CFG)
 
-    @unittest.expectedFailure
-    def test_roles_mutually_exclusive(self):
-        """Known gap (Gemini review): nothing stops both roles being defined."""
-        self.assertRegex(CFG, r'#!ifdef WITH_ROLE_SBC\s*\n#!undef WITH_ROLE_LCR')
+    def test_direction_reaches_the_dialog(self):
+        body = extract_route(CFG, 'SETUP_DIALOG')
+        self.assertLess(body.index('dlg_manage();'), body.index('$dlg_var(calltype) = $avp(calltype);'))
+
+
+class DirectionSplit(unittest.TestCase):
+    """Where the former roles differed: inbound (from a carrier) behaves as the
+    sbc role did, outbound as the lcr role did."""
+
+    def test_failover_codes_by_direction(self):
+        fail = extract_route(CFG, 'MANAGE_FAILURE')
+        self.assertIn('($avp(calltype) == "inbound" && (t_check_status("408|5[0-9][0-9]") || !t_any_replied()))', fail)
+        self.assertIn('($avp(calltype) != "inbound" && (t_check_status("[0-6][0-9][0-9]") || !t_any_replied()))', fail)
+        # lcr's next-carrier re-validation only outbound; sbc's trunk-full skip otherwise
+        self.assertLess(fail.index('if ($avp(calltype) != "inbound") {'), fail.index('route(LCR_CHECK_CARRIER_VALID);'))
+        self.assertIn('route(TRUNK_SKIP_FULL);', fail)
+        disp = re.search(r'failure_route\[DISPATCHER_NEXT\]\s*\{(.*?)\n\}', CFG, re.S).group(1)
+        self.assertIn('$avp(calltype) == "inbound" && (t_check_status("408|5[0-9][0-9]")', disp)
+
+    def test_accounting_flags_by_direction(self):
+        relay = extract_route(CFG, 'RELAY')
+        i = relay.index('setflag(FLT_ACCMISSED);')
+        self.assertIn('if ($avp(calltype) == "inbound") {', relay[i - 900:i])
+        self.assertIn('setflag(FLT_ACCFAILED);', relay[i:i + 120])
+        # the NOT NULL INT acc columns are defaulted on every path
+        self.assertLess(relay.index('if ($dlg_var(invite_ts) == $null) {'), i)
+        self.assertIn('dst_user=$avp(acc_dst_user)', CFG)
+
+    def test_codec_rules_by_direction(self):
+        for route in ('RTPENGINEOFFER', 'RTPENGINEANSWER'):
+            body = extract_route(CFG, route)
+            carrierx = body.index('$dlg_var(dst_gwgroupid) == "GWG_CARRIERX" && !isbflagset(FLB_SRC_CARRIER)')
+            inbound = body.index('else if (($avp(calltype) == "inbound" || $dlg_var(calltype) == "inbound")) {')
+            self.assertLess(carrierx, inbound, route)
+            self.assertNotIn('== "12"', body)
+            self.assertNotIn('== "30"', body)
+        self.assertIn('route(AMRWB_BELOW_OPUS);', extract_route(CFG, 'RTPENGINEOFFER'))
+        self.assertIn('if (WG_TUNNEL_ON == 1 && is_in_subnet($var(rtpe_dst_host)', extract_route(CFG, 'RTPENGINEOFFER'))
+
+    def test_inbound_only_enrichment(self):
+        lnp = extract_route(CFG, 'ENRICH_DNID_LNP')
+        self.assertIn('if (!isbflagset(FLB_SRC_CARRIER)) {', lnp)
+        # the WireGuard socket route is only called on a node that has the tunnel
+        self.assertEqual(CFG.count('route(FORCE_SOCKET_SELECT);'), 1)
+        self.assertRegex(CFG, r'#!ifdef WITH_WG_TUNNEL\n(?:\t#[^\n]*\n|\n)*\troute\(FORCE_SOCKET_SELECT\);\n#!endif')
 
 
 class DeclinePath(unittest.TestCase):
