@@ -153,10 +153,14 @@ class NodeCap(unittest.TestCase):
         self.assertIn('#!ifdef KAM_MAX_CALLS\n#!define KAM_MAX_CALLS_ON\n#!endif', CFG)
         body = re.search(r'^request_route \{(.*?)^\}', CFG, re.S | re.M).group(1)
         i = body.index('#!ifdef KAM_MAX_CALLS_ON')
-        self.assertLess(body.index('route(WITHINDLG);'), i)
+        # after retransmission handling and AUTH (silent drop for unknown sources)
+        self.assertLess(body.index('route(HANDLE_RETRANS);'), i)
+        self.assertLess(body.index('route(AUTH);'), i)
         blk = body[i:body.index('#!endif', i)]
-        self.assertIn('if (is_method("INVITE") && !has_totag() && !t_check_trans()) {', blk)
-        self.assertIn('if ($stat(active_dialogs) >= KAM_MAX_CALLS) {', blk)
+        self.assertIn('if (is_method("INVITE") && !has_totag()) {', blk)
+        self.assertIn('$var(cur_calls) = $stat(active_dialogs) + $stat(early_dialogs);', blk)
+        self.assertIn('if ($var(cur_calls) >= $var(max_calls)) {', blk)
+        self.assertNotIn('KAM_MAX_CALLS:', blk)   # a #!define is not expanded inside strings
         self.assertIn('sl_send_reply("503", "Node Call Capacity Exceeded");', blk)
 
 
