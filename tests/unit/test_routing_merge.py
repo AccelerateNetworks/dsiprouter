@@ -137,8 +137,9 @@ SECONDARY = {
 }
 
 
-def merge(p=PRIMARY, s=SECONDARY, offset=100000):
-    return rm.Merger('lcr', rm.parse_dump(dump(p)), 'sbc', rm.parse_dump(dump(s)), offset=offset).run()
+def merge(p=PRIMARY, s=SECONDARY, offset=100000, decisions=None):
+    return rm.Merger('lcr', rm.parse_dump(dump(p)), 'sbc', rm.parse_dump(dump(s)), offset=offset,
+                     decisions=decisions).run()
 
 
 def by(m, table, col):
@@ -358,6 +359,139 @@ class Allocation(unittest.TestCase):
             sp.add_primary(i)
         sp.assign('sbc', [11, 12])
         self.assertEqual((sp.get('sbc', 12), sp.get('sbc', 11)), (12, 13))
+
+
+CC1, CC2 = '192.0.2.50', '192.0.2.51'      # carrier C: UDP on the primary, TLS on the secondary
+
+
+def with_decision_data():
+    p = {k: list(v) for k, v in PRIMARY.items()}
+    s = {k: list(v) for k, v in SECONDARY.items()}
+    p['dr_gw_lists'] += [grp(33, [6, 7], 8, 'CarrierC')]
+    p['dr_gateways'] += [gw(6, 8, f'{CC1}:5060', 33, 6), gw(7, 8, f'{CC2}:5060', 33, 7)]
+    p['address'] += [(6, 8, CC1, 32, 0, 'name:CarrierC,gwgroup:33'), (7, 8, CC2, 32, 0, 'name:CarrierC,gwgroup:33')]
+    p['dispatcher'] += [disp(6, 33, CC1, 6), disp(7, 33, CC2, 7)]
+    p['dsip_gwgroup2lb'] += [('33', '33', '0', '0', '0')]
+    p['dr_rules'] += [rule(5, 8000, '+1555', '6,7,1')]
+    s['dr_gw_lists'] += [grp(9, [8, 9], 8, 'CarrierC'), grp(15, [10], 8, 'Mixed')]
+    s['dr_gateways'] += [gw(8, 8, f'{CC1}:5061', 9, 11, transport='sips_tls'),
+                         gw(9, 8, f'{CC2}:5061', 9, 12, transport='sips_tls'), gw(10, 8, f'{C1}:5060', 15, 13)]
+    s['address'] += [(11, 8, CC1, 32, 0, 'name:CarrierC,gwgroup:9'), (12, 8, CC2, 32, 0, 'name:CarrierC,gwgroup:9'),
+                     (13, 8, C1, 32, 0, 'name:Mixed,gwgroup:15')]
+    s['dispatcher'] += [disp(8, 9, CC1, 8), disp(9, 9, CC2, 9), disp(10, 15, C1, 10), disp(11, 7, CB, 99)]
+    s['dsip_gwgroup2lb'] += [('9', '9', '0', '0', '0'), ('15', '15', '0', '0', '0')]
+    s['dr_rules'] += [rule(10, 8000, '+1444', '#9'), rule(11, 8000, '+1333', '#15'), rule(12, 8000, '+1444', '#9')]
+    s['dsip_call_settings'] += [(15, 3, None)]
+    return p, s
+
+
+DECISIONS = {
+    'drop_rules': [{'host': 'sbc', 'ruleid': 4, 'why': 'default outbound follows LCR'},
+                   {'host': 'sbc', 'ruleid': 12, 'why': 'duplicate of rule 10'}],
+    'map_gwgroups': [{'host': 'sbc', 'gwgroup': 9, 'into': 33, 'order': 'secondary_first'},
+                     {'host': 'sbc', 'gwgroup': 12, 'into': 12, 'order': 'secondary_first'}],
+    'drop_gateways': [{'host': 'lcr', 'gwid': 6}, {'host': 'lcr', 'gwid': 7}],
+    'dissolve_gwgroups': [{'host': 'sbc', 'gwgroup': 15}],
+    'prefer_secondary_gateway': [{'host': 'sbc', 'gwid': 4}],
+    'drop_dangling_refs': True,
+    'per_node_tables': {'dsip_trunk_limits': {
+        'lcr': {'from': ['lcr']},
+        'edge': {'from': ['sbc', 'lcr'], 'cap': 40, 'set': {'carrier_a': 60}}}},
+}
+
+
+class Decided(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        p, s = with_decision_data()
+        cls.undecided = merge(p, s)
+        cls.m = merge(p, s, decisions=DECISIONS)
+
+    def test_without_decisions_only_reported(self):
+        k = {c[1] for c in self.undecided.conflicts if c[0] == 'operator'}
+        self.assertIn('rule-prefix-overlap', k)
+        self.assertIn('gateway-fields-differ', k)
+        self.assertFalse([c for c in self.undecided.conflicts if c[0] == 'decided'])
+
+    def test_no_operator_conflicts_left(self):
+        decidable = {'rule-prefix-overlap', 'gateway-fields-differ', 'duplicate-gwgroup-same-name',
+                     'gwgroup-shares-gateways', 'address-in-two-gwgroups'}
+        before = {c[1] for c in self.undecided.conflicts if c[0] == 'operator'}
+        self.assertTrue(decidable <= before)
+        left = {c[1] for c in self.m.conflicts if c[0] == 'operator'}
+        self.assertEqual(left & decidable, set())
+
+    def test_mapped_group_takes_secondary_gateways(self):
+        groups = by(self.m, 'dr_gw_lists', 'id')
+        self.assertEqual(groups['33']['gwlist'], '8,9')
+        self.assertNotIn('9', groups)
+        gws = by(self.m, 'dr_gateways', 'gwid')
+        self.assertNotIn('6', gws)
+        self.assertNotIn('7', gws)
+        self.assertEqual(rm.kv_get(gws['8']['description'], 'gwgroup'), '33')
+        self.assertTrue(gws['8']['attrs'].startswith('8,8,,sips_tls'))
+        cc = [a for a in self.m.out['address'] if a['ip_addr'] in (CC1, CC2)]
+        self.assertEqual(sorted(str(a['id']) for a in cc), ['11', '12'], 'one address row per IP')
+        d = [r for r in self.m.out['dispatcher'] if str(r['setid']) == '33']
+        self.assertEqual(sorted(r['destination'] for r in d), [f'sip:{CC1}:5060', f'sip:{CC2}:5060'])
+        self.assertEqual(sorted(rm._disp_gwid(r) for r in d), ['8', '9'])
+        rules = {r['prefix']: r['gwlist'] for r in self.m.out['dr_rules'] if str(r['groupid']) == '8000'}
+        self.assertEqual(rules['+1444'], '#33')
+        self.assertEqual(rules['+1555'], '1', 'dropped gateways leave plain gwlists')
+        self.assertEqual(len([r for r in self.m.out['dr_rules'] if r['prefix'] == '+1444']), 1)
+
+    def test_secondary_first_order(self):
+        self.assertEqual(by(self.m, 'dr_gw_lists', 'id')['12']['gwlist'], '100003,3')
+        self.assertEqual(self.m.ns['gwgroup'].get('sbc', 12), 12)
+
+    def test_dissolved_group(self):
+        self.assertEqual(self.m.ns['gwid'].get('sbc', 10), 1)
+        self.assertIsNone(self.m.ns['gwgroup'].get('sbc', 15))
+        self.assertNotIn('15', by(self.m, 'dr_gw_lists', 'id'))
+        self.assertFalse([r for r in self.m.out['dr_rules'] if r['prefix'] == '+1333'])
+        self.assertFalse([r for r in self.m.out['dispatcher'] if str(r['setid']) == '15'])
+        self.assertNotIn('15', by(self.m, 'dsip_call_settings', 'gwgroupid'))
+        self.assertNotIn('15', by(self.m, 'dsip_gwgroup2lb', 'gwgroupid'))
+        self.assertEqual(len([a for a in self.m.out['address'] if a['ip_addr'] == C1]), 1)
+        self.assertIn(('gwgroup', 'sbc', '15', '', 'dissolved'), set(self.m.id_map_rows()))
+
+    def test_prefer_secondary_gateway(self):
+        g = by(self.m, 'dr_gateways', 'gwid')['3']
+        self.assertEqual(g['attrs'], '3,9,,sip_tcp,proxy')
+        d = [r for r in self.m.out['dispatcher'] if rm._disp_gwid(r) == '3']
+        self.assertEqual(len(d), 1)
+
+    def test_dropped_rules_and_dangling(self):
+        kinds_ = {(c[0], c[1], c[4]) for c in self.m.conflicts}
+        self.assertIn(('decided', 'rule-dropped', '4'), kinds_)
+        self.assertIn(('decided', 'rule-dropped', '12'), kinds_)
+        self.assertIn(('decided', 'dangling-ref-dropped', '11'), kinds_)
+        self.assertFalse([r for r in self.m.out['dispatcher'] if rm._disp_gwid(r) == '99'])
+        self.assertEqual([(r['prefix'], r['gwlist']) for r in self.m.out['dr_rules']
+                          if str(r['groupid']) == '8000' and r['prefix'] == ''], [('', '#500')])
+
+    def test_per_node_table(self):
+        self.assertNotIn('dsip_trunk_limits', self.m.present)
+        self.assertNotIn('dsip_trunk_limits', self.m.sql())
+        sql = self.m.per_node_sql()
+        self.assertEqual(sorted(sql), ['edge', 'lcr'])
+        edge = rm.parse_dump(sql['edge'])['dsip_trunk_limits']['rows']
+        self.assertEqual({r['trunk']: str(r['max_calls']) for r in edge}, {'carrier_a': '60', 'carrier_b': '30'})
+        lcr = rm.parse_dump(sql['lcr'])['dsip_trunk_limits']['rows']
+        self.assertEqual([str(r['max_calls']) for r in lcr], ['100'])
+
+    def test_validation_clean(self):
+        self.assertEqual(rm.validate(self.m.out), {})
+
+    def test_bad_decisions(self):
+        p, s = with_decision_data()
+        for bad in ({'typo': 1}, {'map_gwgroups': [{'host': 'lcr', 'gwgroup': 1, 'into': 1}]},
+                    {'map_gwgroups': [{'host': 'sbc', 'gwgroup': 404, 'into': 1}]},
+                    {'drop_gateways': [{'host': 'lcr', 'gwid': 404}]},
+                    {'per_node_tables': {'address': {}}}):
+            with self.assertRaises(rm.MergeError, msg=bad):
+                merge(p, s, decisions=bad)
 
 
 class Cli(unittest.TestCase):

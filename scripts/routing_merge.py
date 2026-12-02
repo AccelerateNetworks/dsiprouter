@@ -23,6 +23,11 @@ Outputs in DIR (mode 600, they hold routing data and credentials):
     refs_rewrite-HOST.sql  (with --refs) UPDATEs for replicated class B rows
                     that point at a renumbered id; apply on the table's owner
     report.txt      row counts and a conflict summary
+    trunk_limits-NODE.sql  (with per_node_tables in --decisions) per-node rows
+
+Operator decisions (--decisions FILE, JSON) settle conflicts explicitly; see
+the Decisions class. Without the file nothing is decided and every conflict
+is only reported. Decisions name host ids, so keep the file with the dumps.
 
 ID scheme
 ---------
@@ -49,6 +54,7 @@ ID scheme
 
 Conflicts
 ---------
+decided   settled by --decisions (what was done is in action/detail).
 operator  needs a decision. action says what the merge did: "omitted" (the
           secondary row is left out), "primary-kept" (one key, two values;
           the primary value is in the dataset), "both-kept" (likely the same
@@ -62,6 +68,7 @@ Stdlib only. The tool never connects to a database.
 import argparse
 import collections
 import hashlib
+import json
 import os
 import re
 import sys
@@ -355,20 +362,85 @@ CLASS_B_REFS = {
 }
 
 
+class Decisions:
+    """Operator decisions (--decisions FILE, JSON). Every key is optional:
+
+    drop_rules          [{"host", "ruleid", "why"}]  rules left out
+    map_gwgroups        [{"host": secondary, "gwgroup", "into": primary gwgroup,
+                          "order": "secondary_first" | "primary_first"}]
+                        the secondary group becomes the primary one; its
+                        gateways that have no same-address twin there are
+                        added to the primary gwlist in that order
+    dissolve_gwgroups   [{"host": secondary, "gwgroup"}]  the group goes away;
+                        each gateway becomes the primary gateway with the
+                        same type + address; references to the group are
+                        dropped (reported)
+    drop_gateways       [{"host": primary, "gwid"}]  removed with their address
+                        and dispatcher rows and from every gwlist
+    prefer_secondary_gateway [{"host": secondary, "gwid"}]  for a unified
+                        gateway take the secondary strip/pri_prefix/attrs and
+                        dispatcher flags/priority/attrs
+    drop_dangling_refs  true: drop rows whose gwid/rule reference does not
+                        exist on their own host
+    per_node_tables     {"dsip_trunk_limits": {NODE: {"from": [hosts],
+                          "cap": N, "set": {trunk: N}}}}  the table is left
+                        out of merged.sql; trunk_limits-NODE.sql per node
+    note                free text
+    """
+    KEYS = {'drop_rules', 'map_gwgroups', 'dissolve_gwgroups', 'drop_gateways', 'prefer_secondary_gateway',
+            'drop_dangling_refs', 'per_node_tables', 'note'}
+    PER_NODE = {'dsip_trunk_limits': ('ip', 'trunk', 'max_calls')}
+
+    def __init__(self, d, primary, secondary):
+        bad = set(d) - self.KEYS
+        if bad:
+            raise MergeError(f'decisions: unknown key(s) {sorted(bad)}')
+
+        def items(key, host=None):
+            for e in d.get(key, []):
+                if host and e.get('host') != host:
+                    raise MergeError(f'decisions: {key} must name host {host}: {e}')
+                yield e
+        self.drop_rules = {(e['host'], str(e['ruleid'])): e.get('why', '') for e in items('drop_rules')}
+        self.map_gwgroups = {str(e['gwgroup']): (str(e['into']), e.get('order', 'primary_first'))
+                             for e in items('map_gwgroups', secondary)}
+        for _, order in self.map_gwgroups.values():
+            if order not in ('primary_first', 'secondary_first'):
+                raise MergeError(f'decisions: order {order!r}')
+        self.dissolve = {str(e['gwgroup']) for e in items('dissolve_gwgroups', secondary)}
+        self.drop_pgw = {str(e['gwid']) for e in items('drop_gateways', primary)}
+        self.prefer_sgw = {str(e['gwid']) for e in items('prefer_secondary_gateway', secondary)}
+        self.drop_dangling = bool(d.get('drop_dangling_refs'))
+        self.per_node = d.get('per_node_tables', {})
+        for t in self.per_node:
+            if t not in self.PER_NODE:
+                raise MergeError(f'decisions: per_node_tables supports {sorted(self.PER_NODE)}, not {t}')
+
+
+def _disp_gwid(r):
+    m = re.search(r'(^|;)gwid=(\d+)', r.get('description') or '')
+    return m.group(2) if m else None
+
+
 def _sortkey(v):
     i = ival(v)
     return (0, i, '') if i is not None else (1, 0, str(v))
 
 
 class Merger:
-    def __init__(self, primary, pdata, secondary, sdata, offset=100000):
+    def __init__(self, primary, pdata, secondary, sdata, offset=100000, decisions=None):
         self.P, self.S = primary, secondary
         self.data = {primary: pdata, secondary: sdata}
         self.offset = offset
         self.conflicts = []
         self.out = {}
         self.columns = {}
-        self.present = sorted(t for t in TABLE_ORDER if t in pdata or t in sdata)
+        self.dec = Decisions(decisions or {}, primary, secondary)
+        self.present = sorted(t for t in TABLE_ORDER if (t in pdata or t in sdata) and t not in self.dec.per_node)
+        self.extra_members = {}     # primary gwgroup -> (order, [secondary gwids])
+        self.dropped_sgw = set()
+        self.dropped_paddr = set()
+        self.dissolved_setids = set()
         for t in self.present:
             cols = (pdata.get(t) or {}).get('cols') or (sdata.get(t) or {}).get('cols')
             self.columns[t] = cols
@@ -441,11 +513,54 @@ class Merger:
                 self.conflict('info', 'lcr-sync-list-dropped', 'dr_gw_lists', S, r['id'], 'omitted',
                               'regenerated by the LCR sync on the writer')
 
+        dec = self.dec
+        for gw in sorted(dec.drop_pgw, key=int):
+            if gw not in pgw:
+                raise MergeError(f'decisions: {P} has no gateway {gw}')
+            self.conflict('decided', 'gateway-dropped', 'dr_gateways', P, gw, 'omitted',
+                          f'{pgw[gw]["address"]} removed from every gwlist')
+        live = {m: r for m, r in pgw.items() if m not in dec.drop_pgw}
+        for gid, (into, order) in sorted(dec.map_gwgroups.items(), key=lambda x: int(x[0])):
+            if gid not in sg or into not in pg:
+                raise MergeError(f'decisions: map_gwgroups {S} {gid} -> {P} {into}: group missing')
+            gns.unify(S, gid, into)
+            pmem = {(live[m]['type'], live[m]['address']): m for m in pg[into]['members'] if m in live}
+            extra = []
+            for m in sg[gid]['members']:
+                pm = pmem.get((sgw[m]['type'], sgw[m]['address'])) if m in sgw else None
+                if pm is not None:
+                    wns.unify(S, m, pm)
+                    self._compare_gw(sgw[m], pgw[pm])
+                elif m in sgw:
+                    extra.append(m)
+            self.extra_members[into] = (order, extra)
+            self.conflict('decided', 'gwgroup-mapped', 'dr_gw_lists', S, gid, 'unified',
+                          f'into {into} ({order}); gateways added: {",".join(extra) or "none"}')
+        for gid in sorted(dec.dissolve, key=int):
+            if gid not in sg:
+                raise MergeError(f'decisions: {S} has no gateway group {gid}')
+            for m in sg[gid]['members']:
+                twins = sorted((x for x, r in live.items() if m in sgw and
+                                (r['type'], r['address']) == (sgw[m]['type'], sgw[m]['address'])), key=int)
+                if twins:
+                    wns.unify(S, m, twins[0])
+                    self._compare_gw(sgw[m], pgw[twins[0]])
+                    self.conflict('decided', 'gwgroup-dissolved', 'dr_gw_lists', S, gid, 'omitted',
+                                  f'gateway {m} -> {P} gateway {twins[0]} (group '
+                                  f'{kv_get(pgw[twins[0]]["description"], "gwgroup")})')
+                else:
+                    self.dropped_sgw.add(m)
+                    self.conflict('decided', 'gateway-dropped', 'dr_gateways', S, m, 'omitted',
+                                  f'in dissolved group {gid} and not on {P}')
+
+        decided = set(dec.map_gwgroups) | dec.dissolve
         by_sig = collections.defaultdict(list)
         for gid, g in pg.items():
             if g['sig']:
                 by_sig[(g['type'], g['sig'])].append(gid)
         for gid in sorted(sg, key=int):
+            if gid in decided:
+                continue
             g = sg[gid]
             match = sorted(by_sig.get((g['type'], g['sig']), []), key=int)
             if g['sig'] and match and len(g['members']) == len(pg[match[0]]['members']):
@@ -462,12 +577,14 @@ class Merger:
                         if pm is not None:
                             wns.unify(S, m, pm)
                             self._compare_gw(sgw[m], pgw[pm])
-        gns.assign(S, [gid for gid in sg if gns.get(S, gid) is None])
-        wns.assign(S, [g for g in sgw if wns.get(S, g) is None])
+        gns.assign(S, [gid for gid in sg if gns.get(S, gid) is None and gid not in dec.dissolve])
+        wns.assign(S, [g for g in sgw if wns.get(S, g) is None and g not in self.dropped_sgw])
+        self.dropped_paddr = {kv_get(pgw[g]['description'], 'addr_id') for g in dec.drop_pgw} - {None, ''}
+        self.prefer_pgw = {str(wns.get(S, g)) for g in dec.prefer_sgw if wns.get(S, g) is not None}
 
         # same carrier/PBX defined under different groups
         for gid in sorted(sg, key=int):
-            if gns.how.get((S, gid)) == 'unified':
+            if gns.how.get((S, gid)) == 'unified' or gid in decided:
                 continue
             g = sg[gid]
             for pid in sorted(pg, key=int):
@@ -496,7 +613,10 @@ class Merger:
         diffs = [c for c in ('strip', 'pri_prefix') if str(s[c]) != str(p[c])]
         if (s['attrs'] or '').split(',')[2:] != (p['attrs'] or '').split(',')[2:]:
             diffs.append('attrs')
-        if diffs:
+        if diffs and str(s['gwid']) in self.dec.prefer_sgw:
+            self.conflict('decided', 'gateway-fields-from-secondary', 'dr_gateways', self.S, s['gwid'],
+                          'secondary-kept', f'unified with gwid {p["gwid"]}; {",".join(diffs)} from {self.S}')
+        elif diffs:
             self.conflict('operator', 'gateway-fields-differ', 'dr_gateways', self.S, s['gwid'], 'primary-kept',
                           f'unified with gwid {p["gwid"]}; differs in {",".join(diffs)}')
 
@@ -504,9 +624,11 @@ class Merger:
     def merge_address(self):
         P, S = self.P, self.S
         ans = self.ns['address']
-        prow = self.rows(P, 'address')
-        for r in prow:
+        prow = [r for r in self.rows(P, 'address') if str(r['id']) not in self.dropped_paddr]
+        for r in self.rows(P, 'address'):
             ans.add_primary(r['id'])
+        for a in sorted(self.dropped_paddr, key=int):
+            self.conflict('decided', 'address-dropped', 'address', P, a, 'omitted', 'its gateway was dropped')
         psig = {}
         pip = collections.defaultdict(list)
         for r in sorted(prow, key=lambda r: int(r['id'])):
@@ -514,6 +636,11 @@ class Merger:
             pip[(r['ip_addr'], str(r['mask']))].append(r)
         omit = set()
         for r in sorted(self.rows(S, 'address'), key=lambda r: int(r['id'])):
+            if kv_get(r['tag'], 'gwgroup') in self.dec.dissolve:
+                omit.add(str(r['id']))
+                self.conflict('decided', 'ref-to-dissolved-group', 'address', S, r['id'], 'omitted',
+                              f'gwgroup:{kv_get(r["tag"], "gwgroup")}')
+                continue
             sig = self._addr_sig(S, r)
             if sig in psig:
                 ans.unify(S, r['id'], psig[sig])
@@ -530,7 +657,7 @@ class Merger:
                               f'gwgroup {",".join(sorted({str(kv_get(x["tag"], "gwgroup")) for x in same_ip}))} on {P}')
         ans.assign(S, [r['id'] for r in self.rows(S, 'address')
                        if ans.get(S, r['id']) is None and str(r['id']) not in omit])
-        for r in self.rows(P, 'address'):
+        for r in prow:
             self.emit('address', dict(r))
         for r in self.rows(S, 'address'):
             if ans.how.get((S, str(r['id']))) in ('kept', 'remapped'):
@@ -575,6 +702,9 @@ class Merger:
         for r in self.rows(S, 'dsip_gwgroup2lb'):
             slb.setdefault(str(r['gwgroupid']), str(r['setid']))
         for gid, setid in sorted(slb.items(), key=lambda x: int(x[0])):
+            if gid in self.dec.dissolve:
+                self.dissolved_setids.add(setid)
+                continue
             ng = self.ns['gwgroup'].get(S, gid)
             if ng is None:
                 continue
@@ -593,16 +723,46 @@ class Merger:
             sns.how[(S, str(ival(setid)))] = 'unified' if how == 'unified' else 'follows-gwgroup'
             sns.used.add(target)
         olds = [r['setid'] for r in self.rows(S, 'dispatcher')] + list(slb.values())
-        sns.assign(S, [o for o in olds if sns.get(S, o) is None])
+        sns.assign(S, [o for o in olds if sns.get(S, o) is None and str(o) not in self.dissolved_setids])
 
     def emit_groups_and_gateways(self):
         P, S = self.P, self.S
+        dec = self.dec
+        sync_changed = 0
         for r in self.rows(P, 'dr_gw_lists'):
-            self.emit('dr_gw_lists', dict(r))
+            n = dict(r)
+            members = [m for m in (r['gwlist'] or '').split(',') if m and m not in dec.drop_pgw]
+            if str(r['id']) in self.extra_members:
+                order, extra = self.extra_members[str(r['id'])]
+                extra = [str(self.ns['gwid'].get(S, m)) for m in extra]
+                members = extra + members if order == 'secondary_first' else members + extra
+            members = list(dict.fromkeys(members))
+            if ','.join(members) != (r['gwlist'] or ''):
+                n['gwlist'] = ','.join(members)
+                if is_lcr_sync_list(r):
+                    sync_changed += 1
+                else:
+                    self.conflict('decided', 'gwlist-changed', 'dr_gw_lists', P, r['id'], 'rewritten',
+                                  f'{r["gwlist"]} -> {n["gwlist"]}')
+            self.emit('dr_gw_lists', n)
+        if sync_changed:
+            self.conflict('decided', 'gwlist-changed', 'dr_gw_lists', P, 'lcr_sync', 'rewritten',
+                          f'{sync_changed} lcr_sync lists lost dropped gateways')
         for r in self.rows(P, 'dr_gateways'):
-            self.emit('dr_gateways', dict(r))
+            if str(r['gwid']) in dec.drop_pgw:
+                continue
+            n = dict(r)
+            if str(r['gwid']) in self.prefer_pgw:
+                s = next(x for x in self.rows(S, 'dr_gateways')
+                         if str(self.ns['gwid'].get(S, x['gwid'])) == str(r['gwid']) and
+                         str(x['gwid']) in dec.prefer_sgw)
+                for c in ('strip', 'pri_prefix'):
+                    n[c] = s[c]
+                n['attrs'] = ','.join([str(r['gwid']), str(r['type'])] + (s['attrs'] or '').split(',')[2:])
+            self.emit('dr_gateways', n)
         for r in self.rows(S, 'dr_gw_lists'):
-            if is_lcr_sync_list(r) or self.ns['gwgroup'].how.get((S, str(r['id']))) == 'unified':
+            if (is_lcr_sync_list(r) or self.ns['gwgroup'].how.get((S, str(r['id']))) == 'unified'
+                    or str(r['id']) in dec.dissolve):
                 continue
             n = dict(r)
             n['id'] = like(r['id'], self.ns['gwgroup'].get(S, r['id']))
@@ -615,7 +775,7 @@ class Merger:
                 n['description'] = kv_set(r['description'], key, self.ns['setid'].get(S, sid))
             self.emit('dr_gw_lists', n)
         for r in self.rows(S, 'dr_gateways'):
-            if self.ns['gwid'].how.get((S, str(r['gwid']))) == 'unified':
+            if self.ns['gwid'].how.get((S, str(r['gwid']))) == 'unified' or str(r['gwid']) in self.dropped_sgw:
                 continue
             n = dict(r)
             new = self.ns['gwid'].get(S, r['gwid'])
@@ -652,12 +812,29 @@ class Merger:
         P, S = self.P, self.S
         dns = self.ns['dispatcher']
         psig = {}
+        dec = self.dec
+        sgws = {str(x['gwid']) for x in self.rows(S, 'dr_gateways')}
         for r in sorted(self.rows(P, 'dispatcher'), key=lambda r: int(r['id'])):
             dns.add_primary(r['id'])
-            psig.setdefault(self._disp_sig(r), r)
-            self.emit('dispatcher', dict(r))
+            g = _disp_gwid(r)
+            if g in dec.drop_pgw:
+                self.conflict('decided', 'dispatcher-dropped', 'dispatcher', P, r['id'], 'omitted',
+                              f'gateway {g} was dropped')
+                continue
+            n = dict(r)
+            psig.setdefault(self._disp_sig(r), n)
+            self.emit('dispatcher', n)
         new_rows = []
         for r in sorted(self.rows(S, 'dispatcher'), key=lambda r: int(r['id'])):
+            g = _disp_gwid(r)
+            if str(r['setid']) in self.dissolved_setids or g in self.dropped_sgw:
+                self.conflict('decided', 'ref-to-dissolved-group', 'dispatcher', S, r['id'], 'omitted',
+                              f'setid {r["setid"]}')
+                continue
+            if dec.drop_dangling and g is not None and g not in sgws:
+                self.conflict('decided', 'dangling-ref-dropped', 'dispatcher', S, r['id'], 'omitted',
+                              f'gwid={g} does not exist on {S}')
+                continue
             n = dict(r)
             n['setid'] = like(r['setid'], self.ns['setid'].get(S, r['setid']))
             n['description'] = self._disp_desc(S, r['description'], r['id'])
@@ -666,7 +843,12 @@ class Merger:
                 p = psig[sig]
                 dns.unify(S, r['id'], p['id'])
                 diff = [c for c in ('flags', 'priority', 'attrs') if str(p[c]) != str(n[c])]
-                if diff:
+                if diff and _disp_gwid(n) in self.prefer_pgw:
+                    for c in diff:
+                        p[c] = n[c]
+                    self.conflict('decided', 'dispatcher-fields-from-secondary', 'dispatcher', S, r['id'],
+                                  'secondary-kept', f'unified with id {p["id"]}; {",".join(diff)} from {S}')
+                elif diff:
                     self.conflict('operator', 'value-differs', 'dispatcher', S, r['id'], 'primary-kept',
                                   f'unified with id {p["id"]}; ' + '; '.join(f'{c} {n[c]} here vs {p[c]}' for c in diff))
             else:
@@ -688,10 +870,27 @@ class Merger:
     def merge_rules(self):
         P, S = self.P, self.S
         rns = self.ns['ruleid']
-        prules = sorted(self.rows(P, 'dr_rules'), key=lambda r: int(r['ruleid']))
-        for r in prules:
+        dec = self.dec
+        prules = []
+        for r in sorted(self.rows(P, 'dr_rules'), key=lambda r: int(r['ruleid'])):
             rns.add_primary(r['ruleid'])
-            self.emit('dr_rules', dict(r))
+            if (P, str(r['ruleid'])) in dec.drop_rules:
+                self.conflict('decided', 'rule-dropped', 'dr_rules', P, r['ruleid'], 'omitted',
+                              dec.drop_rules[(P, str(r['ruleid']))])
+                continue
+            n = dict(r)
+            if dec.drop_pgw and not (r['gwlist'] or '').startswith('#'):
+                toks = [t for t in re.split(r'[,;]', r['gwlist'] or '') if t.split('=')[0] not in dec.drop_pgw]
+                if ','.join(toks) != r['gwlist']:
+                    if not toks:
+                        self.conflict('decided', 'rule-dropped', 'dr_rules', P, r['ruleid'], 'omitted',
+                                      'all its gateways were dropped')
+                        continue
+                    n['gwlist'] = ','.join(toks)
+                    self.conflict('decided', 'gwlist-changed', 'dr_rules', P, r['ruleid'], 'rewritten',
+                                  f'{r["gwlist"]} -> {n["gwlist"]}')
+            prules.append(n)
+            self.emit('dr_rules', n)
         pgroups = collections.defaultdict(list)
         for r in prules:
             pgroups[str(r['groupid'])].append(r)
@@ -710,7 +909,14 @@ class Merger:
         for r in prules:
             pbody.setdefault(self._rule_body(P, r, r['groupid'])[0], r['ruleid'])
 
-        srules = sorted(self.rows(S, 'dr_rules'), key=lambda r: int(r['ruleid']))
+        srules = []
+        for r in sorted(self.rows(S, 'dr_rules'), key=lambda r: int(r['ruleid'])):
+            if (S, str(r['ruleid'])) in dec.drop_rules:
+                self.conflict('decided', 'rule-dropped', 'dr_rules', S, r['ruleid'], 'omitted',
+                              f'group {r["groupid"]} prefix {r["prefix"]!r} -> {r["gwlist"]}: '
+                              + dec.drop_rules[(S, str(r['ruleid']))])
+            else:
+                srules.append(r)
         sgroups = collections.defaultdict(list)
         for r in srules:
             sgroups[str(r['groupid'])].append(r)
@@ -743,6 +949,12 @@ class Merger:
         for r in srules:
             g = str(r['groupid'])
             cls = group_class(g)
+            refs = {t.split('=')[0].strip()[1:] for t in re.split(r'[,;]', r['gwlist'] or '')
+                    if t.strip().startswith('#')}
+            if refs & dec.dissolve:
+                self.conflict('decided', 'ref-to-dissolved-group', 'dr_rules', S, r['ruleid'], 'omitted',
+                              f'group {g} prefix {r["prefix"]!r} -> {r["gwlist"]}')
+                continue
             if cls == 'sync':
                 self.conflict('info', 'lcr-sync-rule-dropped', 'dr_rules', S, r['ruleid'], 'omitted',
                               'regenerated by the LCR sync on the writer')
@@ -815,6 +1027,9 @@ class Merger:
             n = dict(r)
             if r.get(col) in (None, ''):
                 return n
+            if str(r[col]) in self.dec.dissolve:
+                self.conflict('decided', 'ref-to-dissolved-group', table, self.S, r[col], 'omitted', f'{col}={r[col]}')
+                return None
             g = self.ns['gwgroup'].get(self.S, r[col])
             if g is None:
                 self.conflict('info', 'dangling-gwgroup-ref', table, self.S, r[col],
@@ -832,8 +1047,9 @@ class Merger:
                          self._map_gwgroup_col('dsip_notification', 'gwgroupid'),
                          compare_cols=['method', 'value'])
         # per-host share of a carrier limit (HA_PLAN 2.1): a difference is for the operator
-        self.merge_keyed('dsip_trunk_limits', lambda r: (r['ip'],), dict,
-                         compare_cols=['trunk', 'max_calls'])
+        if 'dsip_trunk_limits' not in self.dec.per_node:
+            self.merge_keyed('dsip_trunk_limits', lambda r: (r['ip'],), dict,
+                             compare_cols=['trunk', 'max_calls'])
 
         # dsip_gwgroup2lb: secondary rows follow group + setid maps
         def lb(r):
@@ -868,7 +1084,8 @@ class Merger:
                 n = dict(r)
                 rid = self.ns['ruleid'].get(S, r['dr_ruleid'])
                 if rid is None and str(r['dr_ruleid']) not in {str(x['ruleid']) for x in self.rows(S, 'dr_rules')}:
-                    self.conflict('info', 'dangling-rule-ref', t, S, r['dr_ruleid'], 'omitted',
+                    self.conflict('decided' if self.dec.drop_dangling else 'info',
+                                  'dangling-rule-ref', t, S, r['dr_ruleid'], 'omitted',
                                   f'no dr_rules row {r["dr_ruleid"]} on {S}: the row does nothing there')
                     return None
                 if rid is None:
@@ -1065,6 +1282,52 @@ class Merger:
     def id_map_rows(self):
         for name in sorted(self.ns):
             yield from self.ns[name].rows()
+        for g in sorted(self.dec.drop_pgw, key=int):
+            yield 'gwid', self.P, g, '', 'dropped'
+        for g in sorted(self.dropped_sgw, key=int):
+            yield 'gwid', self.S, g, '', 'dropped'
+        for g in sorted(self.dec.dissolve, key=int):
+            yield 'gwgroup', self.S, g, '', 'dissolved'
+
+    def per_node_sql(self):
+        """{node: SQL} for the tables the decisions keep per node."""
+        res = {}
+        for table, nodes in sorted(self.dec.per_node.items()):
+            key, name, value = Decisions.PER_NODE[table]
+            for node, spec in sorted(nodes.items()):
+                rows, seen = [], set()
+                for host in spec.get('from', [node]):
+                    if host not in self.data:
+                        raise MergeError(f'decisions: per_node_tables {table} {node}: unknown host {host}')
+                    for r in sorted(self.rows(host, table), key=lambda r: str(r[key])):
+                        if r[key] in seen:
+                            continue
+                        seen.add(r[key])
+                        n = dict(r)
+                        v = ival(r[value])
+                        if r[name] in spec.get('set', {}):
+                            v = int(spec['set'][r[name]])
+                        elif spec.get('cap') is not None:
+                            v = min(v, int(spec['cap']))
+                        n[value] = like(r[value], v)
+                        rows.append(n)
+                cols = self.columns_of(table)
+                sql = [f'-- {table} for node {node}, generated by scripts/routing_merge.py',
+                       'START TRANSACTION;', f'DELETE FROM `{table}`;']
+                if rows:
+                    sql.append(f'INSERT INTO `{table}` (' + ', '.join(f'`{c}`' for c in cols) + ') VALUES\n'
+                               + ',\n'.join('(' + ','.join(sql_value(r.get(c)) for c in cols) + ')' for r in rows)
+                               + ';')
+                sql.append('COMMIT;')
+                res.setdefault(node, []).extend(sql)
+        return {node: '\n'.join(lines) + '\n' for node, lines in res.items()}
+
+    def columns_of(self, table):
+        for h in (self.P, self.S):
+            c = (self.data[h].get(table) or {}).get('cols')
+            if c:
+                return c
+        raise MergeError(f'{table}: no rows to take the column list from')
 
     def counts(self):
         res = []
@@ -1258,6 +1521,7 @@ def main(argv=None):
     ap.add_argument('--secondary', required=True, type=_host_file, help='HOST=DUMP to merge in (sbc)')
     ap.add_argument('--out', required=True, help='output directory (created mode 700)')
     ap.add_argument('--offset', type=int, default=100000, help='added to secondary ids the primary uses')
+    ap.add_argument('--decisions', help='JSON file of operator decisions (see Decisions); keep it out of the repo')
     ap.add_argument('--refs', action='append', default=[],
                     help='HOST=DUMP:table[,table] replicated rows (owned by HOST) to check for renumbered ids')
     a = ap.parse_args(argv)
@@ -1269,15 +1533,24 @@ def main(argv=None):
         digests.append(f'-- {host}: sha256 {hashlib.sha256(texts[host].encode("utf-8", "surrogateescape")).hexdigest()[:16]}')
     if a.primary[0] == a.secondary[0]:
         ap.error('primary and secondary need different host names')
+    decisions = {}
+    if a.decisions:
+        with open(a.decisions, encoding='utf-8') as f:
+            raw = f.read()
+        decisions = json.loads(raw)
+        digests.append(f'-- decisions: sha256 {hashlib.sha256(raw.encode()).hexdigest()[:16]}')
     try:
         m = Merger(a.primary[0], parse_dump(texts[a.primary[0]]), a.secondary[0],
-                   parse_dump(texts[a.secondary[0]]), offset=a.offset).run()
+                   parse_dump(texts[a.secondary[0]]), offset=a.offset, decisions=decisions).run()
+        per_node = m.per_node_sql()
     except MergeError as e:
         print(f'routing_merge: {e}', file=sys.stderr)
         return 2
 
     os.makedirs(a.out, mode=0o700, exist_ok=True)
     _write(os.path.join(a.out, 'merged.sql'), m.sql('\n'.join(digests)))
+    for node, text in per_node.items():
+        _write(os.path.join(a.out, f'trunk_limits-{node}.sql'), text)
     _write(os.path.join(a.out, 'id_map.tsv'),
            _tsv([('namespace', 'host', 'old_id', 'new_id', 'how')] + list(m.id_map_rows())))
     for spec in a.refs:
