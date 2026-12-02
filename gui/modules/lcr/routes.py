@@ -396,7 +396,7 @@ def _ensure_carrier_dr_rule(db, gwgroupid, carrier_name):
     independent of the rate-deck sync job - which only ever creates dr_rules
     rows for carriers that win an NPA/NXX rate comparison, at unrelated
     sequentially-assigned groupids (50001, 50002, ...). Without this, a brand
-    new carrier or override 500s with "No rules defined for number" until it
+    new carrier or override 503s with "No rules defined for number" until it
     happens to win a rate comparison in a future sync.
 
     IMPORTANT: this range must never overlap sync_to_kamailio()'s own
