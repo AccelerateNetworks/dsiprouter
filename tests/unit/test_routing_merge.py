@@ -389,12 +389,49 @@ class UpstreamIds(unittest.TestCase):
         self.assertIn(('operator', 'upstream-id', 'dr_gateways', '3'), ks)
         self.assertNotIn(('operator', 'upstream-id', 'dr_gw_lists', '1'), ks)   # matches the seed
 
+    def test_seed_match_is_by_host(self):
+        sm = rm._seed_matches
+        self.assertTrue(sm('gwid', '54.172.60.0', '54.172.60.0:5060'))
+        self.assertTrue(sm('dispatcher', 'sip:54.172.60.0:5060', 'sip:54.172.60.0'))
+        self.assertTrue(sm('dispatcher', 'sip:term.example.net:5060', 'sip:TERM.example.net:5061;transport=tls'))
+        self.assertFalse(sm('gwid', '54.172.60.1', '54.172.60.15'))
+        self.assertFalse(sm('address', '52.114.7.24', '152.114.7.24'))
+        self.assertTrue(sm('address', '2001:db8::1', '2001:db8::1'))
+        self.assertFalse(sm('gwgroup', 'type:8', 'type:8'))        # no name: never the seed
+        self.assertTrue(sm('ruleid', 'name:Default Outbound Route', 'name:Default Outbound Route,x:1'))
+
+    def test_secondary_seed_row_keeps_its_id(self):
+        # the primary dropped an upstream seed address row that the secondary still has
+        up = {'address': {9: '192.0.2.99'}}
+        s = {k: list(v) for k, v in SECONDARY.items()}
+        s['address'] += [(9, 8, '192.0.2.99', 32, 0, 'name:Legacy seed,gwgroup:0'),
+                         (10, 8, '192.0.2.100', 32, 0, 'name:Ours,gwgroup:0')]
+        up['address'][10] = '192.0.2.250'                     # seed 10 is someone else
+        m = rm.Merger('lcr', rm.parse_dump(dump(PRIMARY)), 'sbc', rm.parse_dump(dump(s)), upstream=up).run()
+        self.assertEqual(m.ns['address'].how[('sbc', '9')], 'kept')
+        self.assertEqual(m.ns['address'].get('sbc', 10), 100010)
+        self.assertNotIn('upstream-id', {c[1] for c in m.conflicts})
+
+    def test_setid_without_group_avoids_seed_setids(self):
+        s = {k: list(v) for k, v in SECONDARY.items()}
+        s['dispatcher'] += [disp(20, 4, '192.0.2.77', 0)]     # set 4 has no gateway group
+        up = {'setid': {4: '4'}}
+        m = rm.Merger('lcr', rm.parse_dump(dump(PRIMARY)), 'sbc', rm.parse_dump(dump(s)), upstream=up).run()
+        self.assertEqual(m.ns['setid'].get('sbc', 4), 100004)
+        self.assertEqual(m.ns['setid'].get('sbc', 7), 7)        # follows group 7 (not reserved here)
+
+    def test_missing_defaults_dir_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(rm.MergeError):
+                rm.load_upstream_seeds(d)
+
     def test_repo_seeds_load(self):
         seeds = rm.load_upstream_seeds(os.path.join(REPO, 'kamailio', 'defaults'))
         self.assertEqual(max(seeds['gwid']), 55)
         self.assertEqual(sorted(seeds['gwgroup']), list(range(1, 11)))
         self.assertIn('Twilio', seeds['gwgroup'][1])
         self.assertEqual(seeds['ruleid'][1], 'name:Default Outbound Route')
+        self.assertEqual(sorted(seeds['setid']), list(range(1, 11)))
         self.assertEqual(rm.load_upstream_seeds(''), {})
 
 

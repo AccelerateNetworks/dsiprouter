@@ -45,7 +45,8 @@ ID scheme
   the LCR (10000-19999) and forward (20000-49999) ranges are allocated as the
   next free id in their range instead, so they keep their meaning.
 * Upstream dSIPRouter ships seed rows with fixed ids (kamailio/defaults/*.csv:
-  gateways 1-55, gateway groups 1-10, address 1-75, dispatcher 1-55, rule 1).
+  gateways 1-55, gateway groups 1-10, address 1-75, dispatcher 1-55 with
+  setids 1-10, rule 1).
   Those ids are reserved: a secondary id in the seed set is "kept" only when
   the secondary row is that seed row, otherwise it is remapped, and a merged row that sits on a seed id but
   does not match the seed row is reported as an upstream-id conflict. The
@@ -442,6 +443,8 @@ UPSTREAM_SEEDS = {
     'address': ('address.csv', ';', 0, 2, 'address', 'id', 'ip_addr'),
     'dispatcher': ('dispatcher.csv', ',', 0, 2, 'dispatcher', 'id', 'destination'),
     'ruleid': ('dr_rules.csv', ';', 0, 7, 'dr_rules', 'ruleid', 'description'),
+    # setids are only reserved (no row to compare): seed groups keep theirs by following the group
+    'setid': ('dispatcher.csv', ',', 1, 1, None, None, None),
 }
 
 
@@ -450,10 +453,12 @@ def load_upstream_seeds(directory):
     seeds = {}
     if not directory:
         return seeds
+    missing = [f for f, *_r in UPSTREAM_SEEDS.values() if not os.path.exists(os.path.join(directory, f))]
+    if missing:
+        raise MergeError(f'upstream defaults: {directory} lacks {sorted(set(missing))} '
+                         '(use --upstream-defaults "" to merge without reserving upstream ids)')
     for ns, (fname, sep, ic, cc, *_rest) in UPSTREAM_SEEDS.items():
         path = os.path.join(directory, fname)
-        if not os.path.exists(path):
-            continue
         with open(path, encoding='utf-8') as f:
             for line in f:
                 parts = line.rstrip('\n').split(sep)
@@ -462,11 +467,23 @@ def load_upstream_seeds(directory):
     return seeds
 
 
+def _uri_host(v):
+    """Host part of 'sip:h:port;params', 'h:port' or 'h' (lower case)."""
+    v = re.sub(r'^sips?:', '', (v or '').strip().lower()).split(';', 1)[0]
+    if v.startswith('['):
+        return v.split(']', 1)[0] + ']'
+    return v.rsplit(':', 1)[0] if v.count(':') == 1 else v
+
+
 def _seed_matches(ns, seed, value):
+    """Is a row with this content the upstream seed row? Groups and rules are the seed
+    when they carry its name (members and targets are operator settings); gateways,
+    address and dispatcher rows when they point at the same host."""
     value = '' if value is None else str(value)
-    if ns in ('gwgroup', 'ruleid'):   # compare the name; members/targets are operator settings
-        return kv_get(seed, 'name') == kv_get(value, 'name')
-    return seed == value or seed in value  # dispatcher seed 'sip:h:5060' vs stored, address host vs host:port
+    if ns in ('gwgroup', 'ruleid'):
+        name = kv_get(seed, 'name')
+        return name is not None and name == kv_get(value, 'name')
+    return bool(_uri_host(seed)) and _uri_host(seed) == _uri_host(value)
 
 
 class Merger:
@@ -491,6 +508,9 @@ class Merger:
         for ns, seeds in self.upstream.items():
             # a secondary row that is the seed row itself may keep its seed id
             table, idcol, col = UPSTREAM_SEEDS[ns][4:]
+            if table is None:
+                reserved[ns] = set(seeds)
+                continue
             same = {ival(r.get(idcol)) for r in (sdata.get(table) or {}).get('rows') or []
                     if ival(r.get(idcol)) in seeds and _seed_matches(ns, seeds[ival(r.get(idcol))], r.get(col))}
             reserved[ns] = set(seeds) - same
@@ -1300,6 +1320,8 @@ class Merger:
         """Merged rows that sit on an upstream seed id with other content."""
         for ns, seeds in sorted(self.upstream.items()):
             table, idcol, col = UPSTREAM_SEEDS[ns][4:]
+            if table is None:
+                continue
             for r in self.out.get(table, []):
                 i = ival(r.get(idcol))
                 if i in seeds and not _seed_matches(ns, seeds[i], r.get(col)):
