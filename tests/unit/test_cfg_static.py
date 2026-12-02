@@ -164,6 +164,61 @@ class NodeCap(unittest.TestCase):
         self.assertIn('sl_send_reply("503", "Node Call Capacity Exceeded");', blk)
 
 
+class EarlyRejectAccounting(unittest.TestCase):
+    """A request rejected before its dialog exists gets one complete acc row
+    written by the config, and the acc module writes none (its db_extra reads
+    dialog vars that are not set yet, so its insert failed: lcr 2026-12-02
+    05:51:06, an async-LNP call rejected with 500 "No rules defined" left no
+    row). Rejects for a missing route are 503 so the PBX can fail over."""
+
+    def test_helper_flushes_flags_into_the_transaction(self):
+        b = extract_route(CFG, 'ACC_ROW_WRITTEN')
+        for f in ('FLT_ACC', 'FLT_ACCFAILED', 'FLT_ACCMISSED'):
+            self.assertIn(f'resetflag({f});', b)
+        self.assertIn('if (defined $T(id_index)) {', b)   # 0 is a valid index
+        self.assertIn('t_flush_flags();', b)
+
+    def test_every_request_route_acc_insert_suppresses_the_module_row(self):
+        """Each sql_query INSERT INTO acc outside the failure/reply routes is
+        followed by route(ACC_ROW_WRITTEN) before the reply that ends it."""
+        for role in ('LCR', 'SBC'):
+            cfg = preprocess_roles(CFG, role)
+            for m in re.finditer(r'sql_query\("kam", "INSERT INTO acc ', cfg):
+                head = cfg[:m.start()]
+                route = re.findall(r'^(?:failure_route|onreply_route|route)\[(\w+)\]', head, re.M)[-1]
+                if route in ('MANAGE_FAILURE',):
+                    continue
+                tail = cfg[m.end():]
+                reply = re.search(r'(sl_reply|send_reply|sl_send_reply|t_reply)\(', tail)
+                self.assertIsNotNone(reply, f'{role} route[{route}]: no reply after the acc insert')
+                self.assertIn('route(ACC_ROW_WRITTEN);', tail[:reply.start()],
+                              f'{role} route[{route}] acc insert at offset {m.start()}')
+
+    def test_no_route_rejects_are_503_with_a_row(self):
+        self.assertNotIn('"500", "No rules defined for number"', CFG)
+        self.assertNotIn("'500','No LCR Routes'", CFG)
+        self.assertNotIn("'500','No Inbound Route'", CFG)
+        # inbound: the DID is not ours -> 404 (503 would mark the node down at the carrier)
+        self.assertIn("'404','No Inbound Route'", CFG)
+        self.assertIn('sl_reply("404", "No rules defined for number");', CFG)
+        b = extract_route(preprocess_roles(CFG, 'LCR'), 'LCR_DO_ROUTING')
+        tail = b[b.rindex('No rules defined for $fu going to $tu'):]
+        self.assertIn("'503','No LCR Routes'", tail)
+        self.assertIn('route(ACC_ROW_WRITTEN);', tail)
+        self.assertIn('send_reply("503", "No rules defined for number");', tail)
+
+    def test_carrier_503s_reach_the_pbx_as_503(self):
+        """All carriers 503: TM relays the best reply, and a relayed 503 becomes
+        500 (RFC 3261 16.7). MANAGE_FAILURE replies 503 itself when no gateway is
+        left and the request did not come from a carrier."""
+        b = extract_route(preprocess_roles(CFG, 'LCR'), 'MANAGE_FAILURE')
+        i = b.index('if (!route(NEXTHOP_FAILOVER)) {')
+        tail = b[i:]
+        j = tail.index('else if (t_check_status("503")) {')
+        self.assertIn('t_reply("503", "Service Unavailable");', tail[j:j + 120])
+        self.assertLess(j, tail.index('route(RTPENGINEDELETE);'))
+
+
 class DeclinePath(unittest.TestCase):
     """Live until this fix: every carrier 603 reached the caller as 500
     (1-20/day since 2026-11-19). MANAGE_REPLY stores the code with
