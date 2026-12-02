@@ -86,8 +86,12 @@ class DirectionSplit(unittest.TestCase):
     def test_in_dialog_failures_relayed_untouched(self):
         fail = extract_route(CFG, 'MANAGE_FAILURE')
         guard = fail.index('if (has_totag()) {\n\t\texit;')
-        self.assertLess(fail.index('t_check_status("401|407")'), guard)   # uac auth retry still runs
+        # before anything that could tear down media (cancel handling) or fail over
+        self.assertLess(guard, fail.index('if (t_is_canceled()) {'))
         self.assertLess(guard, fail.index('if (use_next_gw()) {'))
+        self.assertNotIn('#!ifdef', fail[:guard])
+        self.assertIn('!strempty($dlg_var(lcr_trk)) && !strempty($dlg_var(carrier_tag)) && !strempty($dlg_var(media_ip)) && $dlg_var(answer_ts) == $null',
+                      extract_route(CFG, 'RTPENGINEDELETE'))
 
     def test_accounting(self):
         relay = extract_route(CFG, 'RELAY')
