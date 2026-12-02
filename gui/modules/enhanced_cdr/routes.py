@@ -1325,6 +1325,10 @@ def getEnhancedCDRS(gwgroupid):
         # Deduplicate: for each call_id keep only the row with the highest duration.
         # ROW_NUMBER() OVER (PARTITION BY call_id ORDER BY call_duration DESC) = 1
         # ensures the completed CDR wins over the 0-duration ACC record.
+        # Ring guard rows (one acc row per carrier attempt Kamailio abandoned for
+        # not ringing, sip_reason 'Ring Guard: ...') are records of their own: each
+        # gets its own partition, so it is listed and never stands in for the
+        # call's outcome.
         dedup = f"""
             SELECT
                 cdr_id, call_start_time, call_duration, call_direction,
@@ -1334,7 +1338,8 @@ def getEnhancedCDRS(gwgroupid):
             FROM (
                 SELECT *,
                     ROW_NUMBER() OVER (
-                        PARTITION BY call_id
+                        PARTITION BY call_id,
+                            CASE WHEN sip_reason LIKE 'Ring Guard%%' THEN cdr_id ELSE 0 END
                         ORDER BY call_duration DESC
                     ) AS _rn
                 FROM ({union}) t_union

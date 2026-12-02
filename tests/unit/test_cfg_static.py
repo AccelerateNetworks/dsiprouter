@@ -300,6 +300,26 @@ class RingGuard(unittest.TestCase):
         j = fr.index('else if ($var(rg_fired) == 1) {')
         self.assertIn('t_reply("503", "No Ringback");', fr[j:j + 120])
 
+    def test_each_abandoned_attempt_gets_its_own_acc_row(self):
+        fr = extract_route(preprocess_roles(CFG, 'LCR'), 'MANAGE_FAILURE')
+        i = fr.index('$var(rg_fired) = 1;')
+        blk = fr[i:fr.index('#!ifdef WITH_BLOCK3XX') if '#!ifdef WITH_BLOCK3XX' in fr else fr.index('use_next_gw()')]
+        self.assertIn('INSERT INTO acc', blk)
+        # written before the failover moves lcr_trk/dst_gwgroupid/invite_ts on to the next carrier
+        self.assertLess(fr.index('INSERT INTO acc', i), fr.index('use_next_gw()'))
+        ins = blk[blk.index('INSERT INTO acc'):]
+        # no to-tag (kamailio_cdrs() pairs INVITE and BYE on tags); the CDR views key on the reason
+        self.assertIn("VALUES ('INVITE','$(ft{s.escape.common})','',", ins)
+        self.assertIn("'408','Ring Guard: ", ins)
+        self.assertIn('if (!($avp(lcr_override_stop) == 1)) {', blk)
+
+    def test_cdr_views_keep_guard_rows_apart(self):
+        with open(os.path.join(REPO, 'gui', 'modules', 'enhanced_cdr', 'routes.py')) as f:
+            ecdr = f.read()
+        self.assertIn("CASE WHEN sip_reason LIKE 'Ring Guard%%' THEN cdr_id ELSE 0 END", ecdr)
+        with open(os.path.join(REPO, 'gui', 'modules', 'ai_screening', 'outcomes.py')) as f:
+            self.assertIn("sip_reason NOT LIKE 'Ring Guard%%'", f.read())
+
 
 class DeclinePath(unittest.TestCase):
     """Live until this fix: every carrier 603 reached the caller as 500

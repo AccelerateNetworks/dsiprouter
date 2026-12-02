@@ -88,11 +88,13 @@ def list_outcomes(limit=DEFAULT_LIMIT, verdict=None):
             call_ids = [r['call_id'] for r in results]
 
             # one pass over acc: every INVITE from one of these callers since the
-            # oldest verdict, plus anything carrying one of these X-AI-Call-Ids
+            # oldest verdict, plus anything carrying one of these X-AI-Call-Ids.
+            # Ring guard rows (one per carrier attempt abandoned for not ringing)
+            # are not legs: the call's own row follows them.
             cur.execute(f"""
                 SELECT id, callid, time, sip_code, src_ip, src_user, dst_ouser, dst_user, calltype, x_ai_call_id
                 FROM acc
-                WHERE method = 'INVITE' AND time >= %s
+                WHERE method = 'INVITE' AND time >= %s AND sip_reason NOT LIKE 'Ring Guard%%'
                   AND (src_user IN ({_in_clause(caller_forms) or "''"})
                        OR x_ai_call_id IN ({_in_clause(call_ids)}))
                 ORDER BY id
