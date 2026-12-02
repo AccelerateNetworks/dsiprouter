@@ -59,44 +59,80 @@ class UnifiedStructure(unittest.TestCase):
 
 class DirectionSplit(unittest.TestCase):
     """Where the former roles differed: inbound (from a carrier) behaves as the
-    sbc role did, outbound as the lcr role did."""
+    sbc role did, outbound as the lcr role did. route[CALL_DIRECTION] decides,
+    from $avp(calltype) or (reply routes, in-dialog requests) $dlg_var(calltype)."""
+
+    def test_direction_helper(self):
+        body = extract_route(CFG, 'CALL_DIRECTION')
+        self.assertIn('if ($avp(calltype) == "inbound" || $dlg_var(calltype) == "inbound") {', body)
+        for route in ('RELAY', 'SET_DST_MEDIA', 'RTPENGINEOFFER', 'RTPENGINEANSWER'):
+            self.assertTrue(extract_route(CFG, route).split('\n', 2)[1].strip() == 'route(CALL_DIRECTION);', route)
+        for fr in ('MANAGE_FAILURE', 'DISPATCHER_NEXT'):
+            body = re.search(r'failure_route\[%s\]\s*\{\n(.*?)\n' % fr, CFG).group(1)
+            self.assertEqual(body.strip(), 'route(CALL_DIRECTION);', fr)
+        # only the helper (and NEXTHOP's assignment) reads calltype directly
+        reads = [l for l in CFG.split('\n') if re.search(r'\$avp\(calltype\) [!=]= "', l) and not l.lstrip().startswith('#')]
+        self.assertEqual(len(reads), 1, reads)
 
     def test_failover_codes_by_direction(self):
         fail = extract_route(CFG, 'MANAGE_FAILURE')
-        self.assertIn('($avp(calltype) == "inbound" && (t_check_status("408|5[0-9][0-9]") || !t_any_replied()))', fail)
-        self.assertIn('($avp(calltype) != "inbound" && (t_check_status("[0-6][0-9][0-9]") || !t_any_replied()))', fail)
-        # lcr's next-carrier re-validation only outbound; sbc's trunk-full skip otherwise
-        self.assertLess(fail.index('if ($avp(calltype) != "inbound") {'), fail.index('route(LCR_CHECK_CARRIER_VALID);'))
+        self.assertIn('($var(dir_in) == 1 && (t_check_status("408|5[0-9][0-9]") || !t_any_replied()))', fail)
+        self.assertIn('($var(dir_in) == 0 && (t_check_status("[0-6][0-9][0-9]") || !t_any_replied()))', fail)
+        self.assertLess(fail.index('if ($var(dir_in) == 0) {'), fail.index('route(LCR_CHECK_CARRIER_VALID);'))
         self.assertIn('route(TRUNK_SKIP_FULL);', fail)
         disp = re.search(r'failure_route\[DISPATCHER_NEXT\]\s*\{(.*?)\n\}', CFG, re.S).group(1)
-        self.assertIn('$avp(calltype) == "inbound" && (t_check_status("408|5[0-9][0-9]")', disp)
+        self.assertIn('$var(dir_in) == 1 && (t_check_status("408|5[0-9][0-9]")', disp)
 
-    def test_accounting_flags_by_direction(self):
+    def test_in_dialog_failures_relayed_untouched(self):
+        fail = extract_route(CFG, 'MANAGE_FAILURE')
+        guard = fail.index('if (has_totag()) {\n\t\texit;')
+        self.assertLess(fail.index('t_check_status("401|407")'), guard)   # uac auth retry still runs
+        self.assertLess(guard, fail.index('if (use_next_gw()) {'))
+
+    def test_accounting(self):
         relay = extract_route(CFG, 'RELAY')
         i = relay.index('setflag(FLT_ACCMISSED);')
-        self.assertIn('if ($avp(calltype) == "inbound") {', relay[i - 900:i])
+        self.assertIn('if ($var(dir_in) == 1) {', relay[i - 900:i])
         self.assertIn('setflag(FLT_ACCFAILED);', relay[i:i + 120])
-        # the NOT NULL INT acc columns are defaulted on every path
         self.assertLess(relay.index('if ($dlg_var(invite_ts) == $null) {'), i)
         self.assertIn('dst_user=$avp(acc_dst_user)', CFG)
+        # every initial INVITE has a dialog for acc's dlg_var columns
+        self.assertLess(relay.index('if (is_method("INVITE") && !has_totag() && !is_known_dlg()) {\n\t\tdlg_manage();'),
+                        relay.index('setflag(FLT_ACC);'))
+        # BYE accounting only for a known dialog, with dst_user set
+        wd = extract_route(CFG, 'WITHINDLG')
+        self.assertEqual(wd.count('if (is_known_dlg()) {\n\t\t\t\troute(CALL_DIRECTION);'), 2)
+        self.assertEqual(len(re.findall(r'if \(is_method\("BYE"\)\) \{\n(?:\t+#[^\n]*\n)*\t+setflag\(FLT_ACC\)', wd)), 0)
+        # the union db_extra columns exist on missed_calls too
+        mig = open(os.path.join(os.path.dirname(KAMCFG), '..', 'defaults', 'missed_calls_acc_extra_columns.sql')).read()
+        for col in ('media_ip', 'lrn', 'lata', 'lcr_carrier', 'lcr_ocn', 'invite_ts', 'ring_ts', 'x_ai_call_id'):
+            self.assertRegex(mig, r'ALTER TABLE missed_calls[^;]*ADD COLUMN IF NOT EXISTS %s ' % col)
+
+    def test_lcr_quality_only_for_lcr_calls(self):
+        reply = re.search(r'onreply_route\[MANAGE_REPLY\]\s*\{(.*?)\n\}', CFG, re.S).group(1)
+        self.assertIn('if (t_check_status("183") && has_body("application/sdp") && !strempty($dlg_var(lcr_trk))) {', reply)
+        self.assertIn('(is_present_hf("Reason") || is_present_hf("Warning")) && !strempty($dlg_var(lcr_trk))) {', reply)
+        self.assertIn('if (strempty($dlg_var(lcr_trk)) || strempty($dlg_var(media_ip))) {', extract_route(CFG, 'CARRIER_MEDIA_RECORD'))
+        self.assertIn('if (!strempty($dlg_var(lcr_trk)) && !strempty($dlg_var(carrier_tag))', extract_route(CFG, 'RTPENGINEDELETE'))
 
     def test_codec_rules_by_direction(self):
         for route in ('RTPENGINEOFFER', 'RTPENGINEANSWER'):
             body = extract_route(CFG, route)
-            carrierx = body.index('$dlg_var(dst_gwgroupid) == "GWG_CARRIERX" && !isbflagset(FLB_SRC_CARRIER)')
-            inbound = body.index('else if (($avp(calltype) == "inbound" || $dlg_var(calltype) == "inbound")) {')
-            self.assertLess(carrierx, inbound, route)
+            carrierx = body.index('$dlg_var(dst_gwgroupid) == "GWG_CARRIERX" && $var(dir_in) == 0')
+            self.assertLess(carrierx, body.index('else if ($var(dir_in) == 1) {'), route)
             self.assertNotIn('== "12"', body)
             self.assertNotIn('== "30"', body)
         self.assertIn('route(AMRWB_BELOW_OPUS);', extract_route(CFG, 'RTPENGINEOFFER'))
         self.assertIn('if (WG_TUNNEL_ON == 1 && is_in_subnet($var(rtpe_dst_host)', extract_route(CFG, 'RTPENGINEOFFER'))
 
-    def test_inbound_only_enrichment(self):
-        lnp = extract_route(CFG, 'ENRICH_DNID_LNP')
-        self.assertIn('if (!isbflagset(FLB_SRC_CARRIER)) {', lnp)
-        # the WireGuard socket route is only called on a node that has the tunnel
+    def test_host_only_paths(self):
+        self.assertIn('if (!isbflagset(FLB_SRC_CARRIER)) {', extract_route(CFG, 'ENRICH_DNID_LNP'))
         self.assertEqual(CFG.count('route(FORCE_SOCKET_SELECT);'), 1)
         self.assertRegex(CFG, r'#!ifdef WITH_WG_TUNNEL\n(?:\t#[^\n]*\n|\n)*\troute\(FORCE_SOCKET_SELECT\);\n#!endif')
+        rr = extract_route(CFG, 'SET_RECORD_ROUTE')
+        self.assertEqual(rr.count('is_in_subnet('), rr.count('WG_TUNNEL_ON == 1 && is_in_subnet('))
+        relay = extract_route(CFG, 'RELAY')
+        self.assertIn('if (!has_totag() && !is_method("CANCEL")) {', relay)
 
 
 class DeclinePath(unittest.TestCase):
