@@ -62,16 +62,15 @@ class Config(unittest.TestCase):
         # not inside STIRSHAKEN_INBOUND (which returns early without Identity)
         inbound = extract_route(self.ss_sbc, 'STIRSHAKEN_INBOUND')
         self.assertNotIn('route(DID_REPUTATION_CHECK)', inbound)
-        self.assertNotIn('route[DID_REPUTATION_CHECK]', self.ss_lcr)
-        rr = preprocess_roles(self.cfg, 'SBC')
+        rr = self.cfg
         i = rr.index('route(STIRSHAKEN_INBOUND);')
         j = rr.index('route(DID_REPUTATION_CHECK);')
         self.assertGreater(j, i)
         between = rr[i:j]
         # after the closing brace of the stir_shaken_enabled test
         self.assertRegex(between, r'route\(STIRSHAKEN_INBOUND\);\n\t\}')
-        # and not in the LCR role
-        self.assertNotIn('route(DID_REPUTATION_CHECK);', preprocess_roles(self.cfg, 'LCR'))
+        # inbound only: the route itself ignores anything not from a carrier
+        self.assertIn('if (!isbflagset(FLB_SRC_CARRIER)) {', extract_route(self.ss_sbc, 'DID_REPUTATION_CHECK'))
         # TN_SPAM_CHECK still precedes it (inside STIRSHAKEN_INBOUND)
         self.assertIn('route(TN_SPAM_CHECK);', inbound)
 
@@ -204,7 +203,7 @@ class Config(unittest.TestCase):
     CARRIED = ('orig_tn', 'dest_tn', 'attest_value', 'ocn_code', 'x5u', 'iat', 'ss_verified')
 
     def test_lookup_lives_in_nexthop_not_request_route(self):
-        sbc = preprocess_roles(self.cfg, 'SBC')
+        sbc = self.cfg
         rr = sbc[sbc.index('\nrequest_route {'):sbc.index('\nreply_route {')]
         self.assertNotIn('DID_REPUTATION_LOOKUP', rr)
         self.assertNotIn('t_newtran', rr)
@@ -212,8 +211,8 @@ class Config(unittest.TestCase):
         i = nh.index('route(DID_REPUTATION_LOOKUP);')
         self.assertRegex(nh[i:i + 80], r'route\(DID_REPUTATION_LOOKUP\);\s*if \(\$rc == 2\) \{\s*exit;')
         self.assertLess(i, nh.index('do_routing('))
-        # LCR role never sees it
-        self.assertNotIn('DID_REPUTATION_LOOKUP', slice_route(preprocess_roles(self.cfg, 'LCR'), 'NEXTHOP'))
+        # outbound never suspends: the route returns for anything not from a carrier
+        self.assertIn('if (!isbflagset(FLB_SRC_CARRIER)) {', self.lookup_body())
         # gated by the toggle
         self.assertIn('#!ifdef WITH_DID_REPUTATION', nh[max(0, i - 400):i])
 
@@ -273,7 +272,7 @@ class Config(unittest.TestCase):
         lk, rp = self.lookup_body(), self.reply_body()
         self.assertNotRegex(lk, r'\$dlg_var\(\w+\)')
         self.assertNotRegex(rp, r'\$dlg_var\(\w+\)')
-        sbc = preprocess_roles(self.cfg, 'SBC')
+        sbc = self.cfg
         src = slice_route(sbc, 'SET_CALLSRC_INFO')
         persist = slice_route(sbc, 'PERSIST_SRC_DLGVARS')
         for v in self.CARRIED_DLG:
@@ -284,8 +283,6 @@ class Config(unittest.TestCase):
         nh = slice_route(sbc, 'NEXTHOP')
         i = nh.index('route(PERSIST_SRC_DLGVARS);')
         self.assertEqual(nh[:i].rstrip().split('\n')[-1].strip(), 'route(SETUP_DIALOG);')
-        # LCR keeps its own bridge untouched
-        self.assertNotIn('$dlg_var(', slice_route(preprocess_roles(self.cfg, 'LCR'), 'PERSIST_SRC_DLGVARS'))
 
     def test_carry_list_covers_every_var_set_before_and_read_after(self):
         """Audit: every $var(), $dlg_var() and $xavu() that a route which only
@@ -385,15 +382,18 @@ class Config(unittest.TestCase):
         self.assertLess(lk.index('t_newtran()'), lk.index('$avp(didrep_tm) = 1;'))
         self.assertLess(lk.index('$avp(didrep_tm) = 1;'), lk.index('http_async_query'))
         # callers assign integer literals, never quoted strings
-        sbc = preprocess_roles(self.cfg, 'SBC') + self.ss_sbc
+        sbc = self.cfg + self.ss_sbc
         self.assertEqual(re.findall(r'\$var\(fr_code\) = "', sbc), [])
-        self.assertGreaterEqual(len(re.findall(r'\$var\(fr_code\) = \d{3};', sbc)), 14)
-        # and every reject downstream of the resume goes through it
-        sbc = preprocess_roles(self.cfg, 'SBC')
+        # 12: the unified config answers the early rejects (acc row + 503) with send_reply()
+        self.assertGreaterEqual(len(re.findall(r'\$var\(fr_code\) = \d{3};', sbc)), 12)
+        # and every reject downstream of the resume goes through it, or through
+        # send_reply() (stateful whenever a transaction exists)
+        sbc = self.cfg
         for route in ('NEXTHOP', 'CNAM_LOOKUP_PBX_SINCH', 'ATTEST_DOWNGRADE_CHECK', 'LRN_IPES_CHECK',
                       'LRN_OCN_BLOCK_CHECK', 'RULE67_ONVOY_MISMATCH', 'CHECK_CALL_LIMIT', 'MAINTMODE_CHECK'):
-            self.assertNotRegex(slice_route(sbc, route), r'\bsl_(send_)?reply\("', route)
-            self.assertIn('route(FINAL_REPLY);', slice_route(sbc, route), route)
+            body = slice_route(sbc, route)
+            self.assertNotRegex(body, r'\bsl_(send_)?reply\("', route)
+            self.assertTrue('route(FINAL_REPLY);' in body or 'send_reply(' in body, route)
 
     def test_canceled_call_is_not_routed_after_the_resume(self):
         b = self.reply_body()
@@ -425,7 +425,8 @@ class Config(unittest.TestCase):
         self.assertLess(lk.index('$avp(calltype) = "inbound";'), lk.index('t_newtran()'))
 
     def test_async_workers_not_a_single_one_on_sbc(self):
-        self.assertRegex(self.cfg, r'#!ifdef WITH_ROLE_SBC\nmodparam\("http_async_client", "workers", 5\)\n#!else\nmodparam\("http_async_client", "workers", 1\)')
+        # one config for every node: as many async workers as SIP workers
+        self.assertIn('modparam("http_async_client", "workers", KAM_CHILDREN)', self.cfg)
 
     def test_lookup_params_and_negative_caches(self):
         self.assertIn('did_reputation.lookup_enabled = 1', self.cfg)
