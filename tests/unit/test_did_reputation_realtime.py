@@ -41,7 +41,7 @@ class Config(unittest.TestCase):
 
     def test_params_and_htables(self):
         for line in ('did_reputation.enabled = 1', 'did_reputation.dno_action = 2',
-                     'did_reputation.spam_action = 1', 'did_reputation.redress_url = DID_REP_REDRESS_URL',
+                     'did_reputation.spam_action = DID_REP_SPAM_ACTION', 'did_reputation.redress_url = DID_REP_REDRESS_URL',
                      '#!trydef DID_REP_REDRESS_URL ""'):
             self.assertIn(line, self.cfg)
         for line in (
