@@ -1,0 +1,21 @@
+# Public redress form for blocked callers (gui/modules/redress), exposed on a
+# public HTTPS vhost of the operator's choosing; only this one path is proxied
+# to the GUI. The vhost must already define server_name and TLS.
+#
+# 1. In the http context (e.g. at the top of the vhost file):
+limit_req_zone $binary_remote_addr zone=redress:1m rate=10r/m;
+#
+# 2. Inside that vhost's "server { listen 443 ssl; ... }" block:
+#    location = /redress {
+#        limit_req zone=redress burst=5 nodelay;
+#        client_max_body_size 16k;
+#        proxy_pass http://dsiprouter;          # upstream from dsiprouter.conf
+#        proxy_set_header Host $host;
+#        proxy_set_header X-Real-IP $remote_addr;
+#        proxy_set_header X-Forwarded-For $remote_addr;
+#        proxy_set_header X-Forwarded-Proto https;
+#    }
+#
+# 3. Point Kamailio's 603+ at it: in kamailio_local.cfg
+#        #!define DID_REP_REDRESS_URL "https://<that vhost>/redress"
+#    and set DID_REP_REDRESS_NOTIFY / DID_REP_REDRESS_COMPANY in settings.py.
