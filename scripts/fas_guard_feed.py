@@ -368,10 +368,22 @@ def local_media_ip():
     return "127.0.0.1"
 
 
-def listen_sdp(ip, port):
+def listen_sdp(ip, port, offer=None):
+    """our answer to rtpengine's subscription offer: it only accepts an answer that keeps
+    the offered codecs it would send (G.711 and telephone-event/CN as offered), so mirror
+    those; None when the offer has no G.711 (re-subscribe asking for PCMU)"""
+    keep = [("0", "PCMU/8000"), ("8", "PCMA/8000")]
+    if offer:
+        maps = dict(re.findall(r"a=rtpmap:(\d+) ([^\r\n]+)", offer))
+        m = re.search(r"m=audio \d+ [A-Z/]+ ([\d ]+)", offer)
+        pts = m.group(1).split() if m else []
+        keep = [(pt, maps.get(pt, {"0": "PCMU/8000", "8": "PCMA/8000"}.get(pt, ""))) for pt in pts]
+        keep = [(pt, c) for pt, c in keep if c.split("/")[0].upper() in ("PCMU", "PCMA", "TELEPHONE-EVENT", "CN")]
+        if not any(c.split("/")[0].upper() in ("PCMU", "PCMA") for _, c in keep):
+            return None
     return ("v=0\r\no=fasguard 1 1 IN IP4 %s\r\ns=fasguard\r\nc=IN IP4 %s\r\nt=0 0\r\n"
-            "m=audio %d RTP/AVP 0 8\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=recvonly\r\n"
-            % (ip, ip, port))
+            "m=audio %d RTP/AVP %s\r\n%sa=recvonly\r\n"
+            % (ip, ip, port, " ".join(pt for pt, _ in keep), "".join(f"a=rtpmap:{pt} {c}\r\n" for pt, c in keep)))
 
 
 def listen_for_ringback(ng_addr, call_id, tag, window=None, ip=None):
@@ -390,8 +402,17 @@ def listen_for_ringback(ng_addr, call_id, tag, window=None, ip=None):
         sub = r.get("to-tag")
         if not sub:
             return "error|subscribe request: no to-tag (" + ",".join(sorted(r))[:50] + ")"
-        r = ng.query_cmd({"command": "subscribe answer", "call-id": call_id, "to-tag": sub,
-                          "sdp": listen_sdp(ip, rx.getsockname()[1])})
+        answer = listen_sdp(ip, rx.getsockname()[1], r.get("sdp", ""))
+        if answer is None:
+            # no G.711 offered: ask rtpengine to transcode this subscription to PCMU
+            ng.query_cmd({"command": "unsubscribe", "call-id": call_id, "to-tag": sub})
+            r = ng.query_cmd({"command": "subscribe request", "call-id": call_id, "from-tag": tag,
+                              "codec": {"transcode": ["PCMU"]}})
+            sub = r.get("to-tag")
+            answer = listen_sdp(ip, rx.getsockname()[1], r.get("sdp", "")) if sub else None
+            if answer is None:
+                return "error|subscribe: no G.711 offered"
+        r = ng.query_cmd({"command": "subscribe answer", "call-id": call_id, "to-tag": sub, "sdp": answer})
         if r.get("result") != "ok":
             return "error|subscribe answer: " + str(r.get("error-reason", r.get("result")))[:60]
         det, end = ToneDetector(), time.monotonic() + window

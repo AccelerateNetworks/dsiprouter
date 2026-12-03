@@ -1,0 +1,15 @@
+[Unit]
+Description=FAS guard B2BUA: redial answered calls on another carrier without the PBX
+After=network-online.target kamailio.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# signalling only, 127.0.0.1:5090 (SIP) and :5091 (redial requests from Kamailio);
+# sets Kamailio's htable fasb2b "alive" every 5 s, so Kamailio only hairpins while it runs
+ExecStart=/usr/bin/python3 /opt/dsiprouter/scripts/fas_b2bua.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

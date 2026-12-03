@@ -30,6 +30,14 @@
 -- listens to the carrier's audio for fake ringback (440 + 480 Hz) and a "fake ringback"
 -- decision is logged when it hears it. A media rule with tone_check 1 and max_retries 0
 -- only listens (no cancel, no decision row of its own).
+--
+-- redial 1: Kamailio hairpins the calls a verifier redial rule covers (its
+-- carrier gwgroup and network, view dsip_lcr_fas_guard_b) through scripts/fas_b2bua.py;
+-- when the rule fires on such a call once answered (a verifier rule after
+-- answered_wait_ms, or fake ringback heard by the listener on a tone_check rule), the
+-- B2BUA ends that carrier's leg and dials again, skipping that carrier, while the PBX's
+-- call stays up (it is re-INVITEd onto the new leg's media). A call that was not
+-- hairpinned (the B2BUA was down) gets answered_action instead.
 -- Each decision is a dsip_lcr_fas_guard_log row as it happens, each abandoned attempt
 -- an acc row (487, sip_reason 'FAS Guard: ...').
 --
@@ -52,6 +60,7 @@ CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard` (
   `answered_action` enum('label','hangup') NOT NULL DEFAULT 'label' COMMENT 'verifier: an answered call the rule fires on is labelled, or hung up',
   `answered_wait_ms` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'verifier: wait for an answered call (0 = wait_ms)',
   `tone_check` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'listen for fake ringback on answered calls the rule matches',
+  `redial` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'redial answered calls the rule fires on through the B2BUA (answered_action when not hairpinned)',
   `enabled` tinyint(1) NOT NULL DEFAULT 1,
   `description` varchar(255) NOT NULL DEFAULT '',
   `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -102,19 +111,21 @@ WHERE `r`.`rule` = 'verifier' AND `r`.`enabled` = 1 AND (`r`.`gwgroupid` = 0 OR 
 GROUP BY `scope_key`;
 
 -- htable fasgr: verifier rule id ->
---   "trigger_code:require_code:wait_ms:max_retries:action:answered_action:answered_wait_ms:tone_check"
+--   "trigger_code:require_code:wait_ms:max_retries:action:answered_action:answered_wait_ms:tone_check:redial"
 -- (require_code 0 = no requirement)
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_r` AS
 SELECT CAST(`id` AS CHAR) AS `rule_id`,
        CONCAT(CRC32(`trigger_label`), ':', IF(`require_label` = '', 0, CRC32(`require_label`)), ':',
               `wait_ms`, ':', `max_retries`, ':', `action`, ':', `answered_action`, ':',
-              IF(`answered_wait_ms` > 0, `answered_wait_ms`, `wait_ms`), ':', `tone_check`) AS `rule_val`
+              IF(`answered_wait_ms` > 0, `answered_wait_ms`, `wait_ms`), ':', `tone_check`, ':', `redial`) AS `rule_val`
 FROM `dsip_lcr_fas_guard` WHERE `rule` = 'verifier' AND `enabled` = 1;
 
--- htable fasgm: "<gwid>:<media label>" -> "rule_id:max_retries:action:tone_check"; gwid 0 = every carrier
+-- htable fasgm: "<gwid>:<media label>" -> "rule_id:max_retries:action:tone_check:redial";
+-- gwid 0 = every carrier
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_m` AS
 SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`trigger_label`) AS `scope_key`,
-       CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`), ':', MIN(`r`.`action`), ':', MAX(`r`.`tone_check`)) AS `rule_val`
+       CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`), ':', MIN(`r`.`action`), ':', MAX(`r`.`tone_check`), ':',
+              MAX(`r`.`redial`)) AS `rule_val`
 FROM `dsip_lcr_fas_guard` `r`
 LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid`
 LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0
@@ -137,3 +148,14 @@ JOIN `dsip_lcr_fas_guard` `r` ON `r`.`rule` = 'media' AND `r`.`enabled` = 1
 WHERE `l`.`ip_addr` NOT LIKE '%:%'
   AND (`l`.`ip_addr` NOT LIKE '%/%' OR `l`.`ip_addr` LIKE '%/24' OR `l`.`ip_addr` LIKE '%/16')
 GROUP BY `ip_key`;
+
+-- htable fasgb: "<gwid>:<network>" -> 1 where a verifier rule redials answered calls
+-- (gwid 0 = every carrier): Kamailio hairpins those calls through the B2BUA
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_b` AS
+SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`network`) AS `scope_key`, '1' AS `redial`
+FROM `dsip_lcr_fas_guard` `r`
+LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid`
+LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0
+WHERE `r`.`rule` = 'verifier' AND `r`.`enabled` = 1 AND `r`.`redial` = 1
+  AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL)
+GROUP BY `scope_key`;
