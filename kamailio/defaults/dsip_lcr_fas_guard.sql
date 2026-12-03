@@ -16,8 +16,10 @@
 -- dsip_lcr_ring_guard_ocn; OTHER for the rest) or ANY. Rules overlap freely: an
 -- attempt is retried when any rule that applies to it fires.
 --
--- A fired attempt is cancelled and sent again to the same gateway, at most
--- max_retries times per call; after that, or once answered, it is only labelled.
+-- A fired attempt is cancelled before answer and, by the rule's action, sent again to
+-- the same gateway (retry_same) or on to the next carrier in the route (next_carrier;
+-- 503 to the PBX when none is left), at most max_retries times per call; after that,
+-- or once answered, it is only labelled (max_retries 0: label only).
 -- Each decision is a dsip_lcr_fas_guard_log row as it happens, each abandoned attempt
 -- an acc row (487, sip_reason 'FAS Guard: ...').
 --
@@ -26,6 +28,7 @@
 --     kamcmd htable.reload fasgm; kamcmd htable.reload fasgmip
 -- (all reload hourly; the feed re-reads labels every minute).
 -- Created by resources/schema/fork_schema.sql (apply.sh); this file is the reference copy.
+-- Upgrading a host that has older views: run the view statements as CREATE OR REPLACE.
 CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard` (
   `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
   `rule` enum('verifier','media') NOT NULL,
@@ -34,7 +37,8 @@ CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard` (
   `trigger_label` varchar(128) NOT NULL COMMENT 'verifier: dsip_asn_overrides label; media: dsip_media_ip_labels label without its trailing ?',
   `require_label` varchar(128) NOT NULL DEFAULT '' COMMENT 'verifier: dsip_asn_overrides label that must also have fetched; empty = none',
   `wait_ms` int(10) unsigned NOT NULL DEFAULT 4000 COMMENT 'verifier: how long after signing require_label has to fetch',
-  `max_retries` tinyint(3) unsigned NOT NULL DEFAULT 1 COMMENT 'same-gateway retries per call',
+  `max_retries` tinyint(3) unsigned NOT NULL DEFAULT 1 COMMENT 'attempts the guard may abandon per call (0 = label only)',
+  `action` enum('retry_same','next_carrier') NOT NULL DEFAULT 'retry_same' COMMENT 'after abandoning: the same gateway again, or the next carrier',
   `enabled` tinyint(1) NOT NULL DEFAULT 1,
   `description` varchar(255) NOT NULL DEFAULT '',
   `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -84,18 +88,18 @@ LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0
 WHERE `r`.`rule` = 'verifier' AND `r`.`enabled` = 1 AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL)
 GROUP BY `scope_key`;
 
--- htable fasgr: verifier rule id -> "trigger_code:require_code:wait_ms:max_retries"
+-- htable fasgr: verifier rule id -> "trigger_code:require_code:wait_ms:max_retries:action"
 -- (require_code 0 = no requirement)
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_r` AS
 SELECT CAST(`id` AS CHAR) AS `rule_id`,
        CONCAT(CRC32(`trigger_label`), ':', IF(`require_label` = '', 0, CRC32(`require_label`)), ':',
-              `wait_ms`, ':', `max_retries`) AS `rule_val`
+              `wait_ms`, ':', `max_retries`, ':', `action`) AS `rule_val`
 FROM `dsip_lcr_fas_guard` WHERE `rule` = 'verifier' AND `enabled` = 1;
 
--- htable fasgm: "<gwid>:<media label>" -> "rule_id:max_retries"; gwid 0 = every carrier
+-- htable fasgm: "<gwid>:<media label>" -> "rule_id:max_retries:action"; gwid 0 = every carrier
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_m` AS
 SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`trigger_label`) AS `scope_key`,
-       CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`)) AS `rule_val`
+       CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`), ':', MIN(`r`.`action`)) AS `rule_val`
 FROM `dsip_lcr_fas_guard` `r`
 LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid`
 LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0

@@ -355,6 +355,25 @@ class StirShakenSignsDialogInitiatingOnly(unittest.TestCase):
         self.assertIn('remove_hf("Identity");\n        return;', r[i:i + 80])
 
 
+class CarrierRtpSource(unittest.TestCase):
+    """carrier_call_media.actual_rtp_ip recorded the PBX: the PBX's reply to a carrier's
+    re-INVITE overwrote carrier_tag, and teardown also fell back to the caller's tag."""
+
+    def test_tag_only_from_replies_to_invites_toward_the_carrier(self):
+        lcr = preprocess_roles(CFG, 'LCR')
+        self.assertIn('if ($rm == "INVITE" && !isbflagset(FLB_SRC_CARRIER)) {\n\t\t\t\t\t\tpv_printf("$dlg_var(carrier_tag)", "$tt");', lcr)
+
+    def test_resolution_prefers_the_callee_side_and_never_a_pbx(self):
+        lcr = preprocess_roles(CFG, 'LCR')
+        r = extract_route(lcr, 'RTPE_CARRIER_ENDPOINT')
+        self.assertLess(r.index('$dlg_var(carrier_tag)'), r.index('$dlg(to_tag)'))
+        self.assertLess(r.index('$dlg(to_tag)'), r.index('$dlg(from_tag)'))
+        self.assertIn('if (!allow_address(FLT_PBX, "$var(ce_ip)", 0)) {', extract_route(lcr, 'RTPE_CARRIER_ENDPOINT_TRY'))
+        d = extract_route(lcr, 'RTPENGINEDELETE')
+        self.assertEqual(d.count('route(RTPE_CARRIER_ENDPOINT);'), 2)
+        self.assertNotIn('$var(res_tag) = $dlg(from_tag);', d)
+
+
 class NoRealNumbers(unittest.TestCase):
     """Configs ship to a public fork: only 555-01xx fictional numbers (plus
     upstream's MS Teams example) may appear."""
