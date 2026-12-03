@@ -54,7 +54,7 @@ class Config(unittest.TestCase):
         self.assertRegex(self.cfg, r'#!ifndef WITHOUT_DID_REPUTATION\n#!trydef WITH_DID_REPUTATION\n#!endif')
         m = re.search(r'#!ifdef WITH_DID_REPUTATION\n((?:(?!#!endif).*\n)*?)#!endif', self.cfg)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1).count('modparam("htable"'), 6)
+        self.assertEqual(m.group(1).count('modparam("htable"'), 8)
         i = self.cfg.index('route(DID_REPUTATION_CHECK);')
         self.assertIn('#!ifdef WITH_DID_REPUTATION', self.cfg[i - 400:i])
         self.assertIn('#!ifdef WITH_DID_REPUTATION', read(SS))

@@ -57,7 +57,8 @@ PER_HOST_KEYS = {'dsip_node_start'}
 SKIP = re.compile(r'_(backup_)?\d{8}$|_false_\d{8}$')
 # shipped in their own file, applied only on hosts that run the feature
 # (kamailio/defaults/dsip_did_reputation_views.sql; WITHOUT_DID_REPUTATION)
-SEPARATE = {'dsip_did_reputation_h', 'dsip_did_name_h', 'dsip_did_reputation_allow'}
+SEPARATE = {'dsip_did_reputation_h', 'dsip_did_name_h', 'dsip_did_reputation_allow',
+            'dsip_nanp_npa', 'dsip_stir_cert_status', 'dsip_stir_crl', 'dsip_fcc_banned'}
 FORK_FUNCTIONS = ('ip_to_net_label',)
 # role names used openly in the code; other host labels are sanitized
 ROLE_LABELS = {'lcr', 'sbc', 'www', 'api'}
