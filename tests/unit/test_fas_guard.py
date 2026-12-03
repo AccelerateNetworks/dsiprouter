@@ -139,9 +139,26 @@ class Config(unittest.TestCase):
         self.assertLess(i, fr.index('use_next_gw()'))
         r = extract_route(LCR, 'FAS_GUARD_RETRY')
         self.assertIn('$ru = $sht(fascall=>$ci::ru);', r)
-        self.assertIn("'487','FAS Guard: ", r)
+        self.assertIn('route(FAS_GUARD_ACC_ROW);', r)
+        self.assertIn("'487','FAS Guard: ", extract_route(LCR, 'FAS_GUARD_ACC_ROW'))
         self.assertNotIn('use_next_gw', r)
         self.assertTrue(r.rstrip().endswith('route(RELAY);\n\texit;') or 'route(RELAY);\n\texit;' in r)
+
+    def test_next_carrier_falls_through_to_failover(self):
+        fr = extract_route(LCR, 'MANAGE_FAILURE')
+        i = fr.index('if ($var(fg_act) == "next_carrier") {')
+        self.assertLess(i, fr.index('use_next_gw()'))
+        self.assertIn('route(FAS_GUARD_ADVANCE);\n\t\t\t\t$var(fg_adv) = 1;', fr)
+        a = extract_route(LCR, 'FAS_GUARD_ADVANCE')
+        self.assertIn('route(FAS_GUARD_ACC_ROW);', a)
+        self.assertNotIn('exit', a)
+        # no carrier left after an abandoned attempt: 503, not the 487
+        j = fr.index('else if ($var(fg_adv) == 1) {')
+        self.assertIn('t_reply("503", "Service Unavailable");', fr[j:j + 200])
+        # the action travels with the decision on every path
+        for r, src in (('FAS_GUARD_EVAL', '$(var(fe_rule){s.select,4,:})'), ('FAS_GUARD_RTP_EVAL', '$(var(fm_cfg){s.select,2,:})'),
+                       ('FAS_GUARD_MEDIA', '$(var(fm_cfg){s.select,2,:})')):
+            self.assertIn('::act) = ' + src, extract_route(LCR, r))
 
     def test_schema(self):
         with open(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')) as f:
