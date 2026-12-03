@@ -90,7 +90,7 @@ def load(db, cache, settings_attrs):
     rep.get_cached_many = lambda tns: {t: cache[t] for t in tns if t in cache and cache[t]['looked_up_at'] is not None}
     rep.looked_up = []
 
-    def lookup(tn):
+    def lookup(tn, max_age_days=90):
         rep.looked_up.append(tn)
         return cache.get(tn)
     rep.lookup = lookup
@@ -136,14 +136,35 @@ class OutboundAlert(unittest.TestCase):
             self.assertNotIn('12065550100', body)
             # the stale clean number was re-bought, the fresh spam one was not
             self.assertEqual(rep.looked_up, ['12065550100'])
-            # second run: already reported with the same verdict
+            # second run: already reported with the same verdict, nothing to say
             self.assertEqual(mod.run(), 0)
             self.assertEqual(send.call_count, 1)
-            # a changed verdict inside the week stays quiet; after a week it is reported again
-            db.alerted['12065550199']['risk'] = 'caution'
-            self.assertEqual(mod.run(), 0)
+            # still spam after a week: one weekly reminder
             db.alerted['12065550199']['alerted_at'] = NOW - timedelta(days=7, minutes=1)
             self.assertEqual(mod.run(), 1)
+            self.assertIn('STILL FLAGGED', send.call_args[0][2])
+            self.assertEqual(mod.run(), 0)
+
+    def test_improvement_is_reported_once_after_the_weekly_recheck(self):
+        db = FakeDB()
+        db.recent = {'28': ['+12065550133']}
+        week_old = NOW - timedelta(days=8)
+        db.alerted = {'12065550133': {'orig_tn': '12065550133', 'risk': 'spam', 'alerted_at': NOW - timedelta(days=2)}}
+        cache = {'12065550133': _row('12065550133', 'clean', looked_up_at=week_old)}
+        mod, rep = load(db, cache, {'DID_REPUTATION_OUTBOUND_ALERTS': {'28': ['team@example.org']}})
+        with mock.patch.object(mod, '_send') as send:
+            self.assertEqual(mod.run(), 1)
+            self.assertEqual(rep.looked_up, ['12065550133'])     # reported number re-bought after a week
+            subject, body = send.call_args[0][1:]
+            self.assertIn('1 no longer flagged', subject)
+            self.assertIn('was spam, now clean', body)
+            # stays clean: never mentioned again
+            cache['12065550133']['looked_up_at'] = NOW
+            self.assertEqual(mod.run(), 0)
+            # flagged again later: reported as a change
+            cache['12065550133'].update(risk='spam', hiya_reputation_level='SPAM')
+            self.assertEqual(mod.run(), 1)
+            self.assertIn('was clean, now spam', send.call_args[0][2])
 
     def test_caution_only_when_configured(self):
         db = FakeDB()
