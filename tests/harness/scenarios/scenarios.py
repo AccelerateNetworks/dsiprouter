@@ -1155,6 +1155,70 @@ async def i16_didrep_spam_blocks_real_subscribers_only(S):
         S.rpc("cfg.sets", "did_reputation", "redress_url", "")
 
 
+async def i17_caller_id_that_cannot_exist(S):
+    # 64.1200(o): a caller ID with an impossible format or an area code not in
+    # service ("invalid"), or in an exchange NANPA has not assigned ("unallocated"),
+    # is declined with the 603+; an assigned exchange and an area code without
+    # exchange data (Canada) go through. The lab table has NANPA's real data.
+    did, = S.need("IN_DID")
+    S.uas("pbx", ["answer"])
+    S.rpc("cfg.sets", "did_reputation", "redress_url", REDRESS)
+    S.rpc("cfg.seti", "did_reputation", "invalid_action", "2")
+    S.rpc("cfg.seti", "did_reputation", "unallocated_action", "2")
+    got = {}
+    # 555 is not assigned anywhere; mark it assigned in 425 for the "assigned" case
+    # (position 356 of the map = exchange 555) so only placeholder numbers are dialed
+    sql("UPDATE dsip_nanp_npa SET nxxmap = INSERT(nxxmap, 356, 1, '1') WHERE npa = '425'")
+    S.rpc("htable.reload", "nanp")
+    try:
+        for what, tn in (("format", "+10125550170"), ("npa_not_in_service", "+12005550171"),
+                         ("exchange_unassigned", "+12065550172"), ("assigned", "+14255550173"),
+                         ("canada", "+14165550174")):
+            c, r = await S.call(BULKVS, did, tn, final_timeout=10, answer_hold=0.4)
+            got[what] = r.code if r else None
+        S.check(got["format"] == 603, "impossible format: 603")
+        S.check(got["npa_not_in_service"] == 603, "area code not in service: 603")
+        S.check(got["exchange_unassigned"] == 603, "exchange not assigned: 603")
+        S.check(got["assigned"] == 200, "assigned exchange: answered")
+        S.check(got["canada"] == 200, "area code without exchange data: answered")
+        S.note(f"codes={got}")
+    finally:
+        sql("UPDATE dsip_nanp_npa SET nxxmap = INSERT(nxxmap, 356, 1, '0') WHERE npa = '425'")
+        S.rpc("htable.reload", "nanp")
+        S.rpc("cfg.seti", "did_reputation", "invalid_action", "1")
+        S.rpc("cfg.seti", "did_reputation", "unallocated_action", "1")
+        S.rpc("cfg.sets", "did_reputation", "redress_url", "")
+
+
+async def i18_bad_signing_certificate(S):
+    # a call signed with a certificate the status job marked bad (revoked) gets
+    # 437 before anything else; "untrusted" (a foreign root) is never refused
+    did, x5u = S.need("IN_DID", "X5U_OTHER")
+    S.uas("pbx", ["answer"])
+    S.rpc("cfg.seti", "stir_shaken", "bad_cert_action", "2")
+    try:
+        sql(f"REPLACE INTO dsip_stir_cert_status (x5u, state) VALUES ('{x5u}', 'bad:revoked')")
+        S.rpc("htable.reload", "stircert")
+        c = await S.ua.invite(SINCH_SEA, S.uri(did), cli(75), headers=[S.identity("A", cli(75), did, x5u)])
+        r = await c.final(10)
+        S.check(r is not None and r.code == 437, "revoked certificate: 437")
+        S.check(not any(i.invite.get("Call-ID") == c.d.call_id for i in S.ua.incoming.values()), "the PBX never saw it")
+        sql(f"REPLACE INTO dsip_stir_cert_status (x5u, state) VALUES ('{x5u}', 'untrusted')")
+        S.rpc("htable.reload", "stircert")
+        c2 = await S.ua.invite(SINCH_SEA, S.uri(did), cli(76), headers=[S.identity("A", cli(76), did, x5u)])
+        r2 = await c2.final(15)
+        S.check(r2 is not None and r2.code != 437, "untrusted certificate: not refused")
+        if r2 is not None and r2.code == 200:
+            await c2.ack()
+            await S.sleep(0.4)
+            await c2.bye()
+        S.note(f"revoked={r.code if r else None} untrusted={r2.code if r2 else None}")
+    finally:
+        sql(f"DELETE FROM dsip_stir_cert_status WHERE x5u = '{x5u}'")
+        S.rpc("htable.reload", "stircert")
+        S.rpc("cfg.seti", "stir_shaken", "bad_cert_action", "1")
+
+
 async def i13_didrep_lookup_timeout_fails_open(S):
     # the lookup service is slower than lookup_timeout_ms: the call goes through
     did, = S.need("IN_DID")
@@ -1263,5 +1327,7 @@ SCENARIOS = [
     ("i14_didrep_allowlisted_never_blocked", i14_didrep_allowlisted_never_blocked, {"role": "sbc"}),
     ("i15_didrep_cancel_during_lookup", i15_didrep_cancel_during_lookup, {"role": "sbc"}),
     ("i16_didrep_spam_blocks_real_subscribers_only", i16_didrep_spam_blocks_real_subscribers_only, {"role": "sbc"}),
+    ("i17_caller_id_that_cannot_exist", i17_caller_id_that_cannot_exist, {"role": "sbc"}),
+    ("i18_bad_signing_certificate", i18_bad_signing_certificate, {"role": "sbc"}),
     ("k01_options_keepalives", k01_options_keepalives, {"role": "both"}),
 ]
