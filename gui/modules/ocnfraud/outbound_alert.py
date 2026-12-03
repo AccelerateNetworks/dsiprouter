@@ -20,6 +20,7 @@ site data):
                                                      # host may spend per month
   DID_REPUTATION_OUTBOUND_PER_RUN = 150              # credits per run at most
   DID_REPUTATION_OUTBOUND_BCC = 'noc@example.net'    # optional internal copy
+  DID_REPUTATION_OUTBOUND_REALERT_DAYS = 7           # quiet period per number
 
 Mail goes out through the carrier mailbox (CARRIER_SMTP_*), the account the
 carrier_email module already sends with.
@@ -33,7 +34,7 @@ if sys.path[0] != '/etc/dsiprouter/gui':
 
 import argparse
 import smtplib
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 
 import settings
@@ -42,7 +43,7 @@ from .db import connection
 from . import did_reputation as rep
 
 LOOKBACK_MINUTES = 30
-REALERT_DAYS = 30
+REALERT_DAYS = 7
 
 CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS dsip_did_reputation_outbound_alert (
@@ -151,7 +152,7 @@ def _compose(gwg, flagged, calls_by_tn):
         "analytics providers (for example through the Free Caller Registry, freecallerregistry.com)",
         "or disputes the label with the listing party.",
         "",
-        f"Checked {datetime.now():%Y-%m-%d %H:%M %Z}".rstrip() + "; each number is reported once per verdict.",
+        f"Checked {datetime.now():%Y-%m-%d %H:%M %Z}".rstrip() + "; a number is reported again at most once a week.",
     ]
     return subject, "\n".join(lines) + "\n"
 
@@ -226,9 +227,11 @@ def run(dry_run=False, lookback_minutes=LOOKBACK_MINUTES):
                             "WHERE gwgroupid = %(gwg)s AND orig_tn IN %(tns)s",
                             {'gwg': gwg, 'tns': tuple(r['orig_tn'] for r in flagged_all)})
                 done = {r['orig_tn']: r for r in cur.fetchall()}
+        # a number is reported at most once per quiet period, whatever its verdict does
+        quiet = int(_setting('DID_REPUTATION_OUTBOUND_REALERT_DAYS', REALERT_DAYS))
         flagged = [r for r in flagged_all
-                   if r['orig_tn'] not in done or done[r['orig_tn']]['risk'] != r['risk']
-                   or (datetime.now() - done[r['orig_tn']]['alerted_at']).days >= REALERT_DAYS]
+                   if r['orig_tn'] not in done
+                   or datetime.now() - done[r['orig_tn']]['alerted_at'] >= timedelta(days=quiet)]
         if not flagged:
             continue
 
