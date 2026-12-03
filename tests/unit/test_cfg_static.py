@@ -434,6 +434,24 @@ class AccTimestampsFromTransactionAvps(unittest.TestCase):
             self.assertIn('route(ACC_TS_SYNC);', reply[j:j + 120])
 
 
+class SpamBlocksRealSubscribersOnly(unittest.TestCase):
+    def test_spam_block_skips_unassigned_numbers_dno_does_not(self):
+        with open(STIRCFG) as f:
+            stir = f.read()
+        b = extract_route(stir, 'DID_REPUTATION_CHECK')
+        i = b.index('$var(rep_dest) = "unassigned";')
+        self.assertIn('$sht(unassigned_numbers=>$var(rep_dial))', b[i - 200:i])
+        j = b.index('$var(best_verdict) == "spam" && $var(rep_dest) == "unassigned"')
+        self.assertIn('$var(best_act) = 1;', b[j:j + 200])
+        self.assertLess(j, b.index('route(DID_REP_REDRESS_CHECK);'))
+        self.assertIn('"dest", "$var(rep_dest)"', b)
+
+    def test_spam_action_is_a_host_define(self):
+        self.assertIn('#!trydef DID_REP_SPAM_ACTION 1', CFG)
+        self.assertIn('did_reputation.spam_action = DID_REP_SPAM_ACTION', CFG)
+        self.assertIn('did_reputation.spam_block_unassigned = 0', CFG)
+
+
 class SiptraceSendSocket(unittest.TestCase):
     def test_hep_send_socket_is_opt_in(self):
         with open(os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')) as f:
