@@ -139,6 +139,11 @@ class OutboundAlert(unittest.TestCase):
             # second run: already reported with the same verdict
             self.assertEqual(mod.run(), 0)
             self.assertEqual(send.call_count, 1)
+            # a changed verdict inside the week stays quiet; after a week it is reported again
+            db.alerted['12065550199']['risk'] = 'caution'
+            self.assertEqual(mod.run(), 0)
+            db.alerted['12065550199']['alerted_at'] = NOW - timedelta(days=7, minutes=1)
+            self.assertEqual(mod.run(), 1)
 
     def test_caution_only_when_configured(self):
         db = FakeDB()
