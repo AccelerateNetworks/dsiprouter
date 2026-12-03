@@ -402,9 +402,11 @@ class ProtectedNumberDowngradeDeclines(unittest.TestCase):
     def test_rule_b_declines_and_rule_a_still_503(self):
         b = extract_route(preprocess_roles(CFG, 'SBC'), 'ATTEST_DOWNGRADE_CHECK')
         rule_b = b[b.index('routed to protected destination, downgraded'):]
-        self.assertIn('sl_reply("603", "Declined', rule_b)
+        # through FINAL_REPLY: stateful when the call was suspended for the
+        # reputation lookup
+        self.assertIn('$var(fr_code) = 603; $var(fr_text) = "Declined', rule_b)
         rule_a = b[:b.index('# Rule B')]
-        self.assertIn('sl_reply("503"', rule_a)
+        self.assertIn('$var(fr_code) = 503;', rule_a)
 
 
 class SiptraceSendSocket(unittest.TestCase):
