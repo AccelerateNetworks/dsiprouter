@@ -374,6 +374,30 @@ class CarrierRtpSource(unittest.TestCase):
         self.assertNotIn('$var(res_tag) = $dlg(from_tag);', d)
 
 
+class CnamCacheDurability(unittest.TestCase):
+    """dbmode=1 wrote the whole cnam_cache back row by row on shutdown: with ~6k entries a
+    stop outlasted the 60 s shutdown timeout (~70 s downtime per restart, a partly lost
+    cache). Entries are written as they are cached instead."""
+
+    def test_no_shutdown_write_back(self):
+        line = [l for l in CFG.split('\n') if l.startswith('modparam("htable", "htable", "cnam_cache=>')][0]
+        self.assertIn('dbtable=htable;dbmode=0;', line)
+        self.assertNotIn('dbmode=1', ''.join(l for l in CFG.split('\n') if l.startswith('modparam("htable"')))
+
+    def test_each_cached_result_is_stored(self):
+        i = CFG.index('$sht(cnam_cache=>$var(e164)) = (str)$var(period_key)')
+        self.assertIn('route(CNAM_CACHE_STORE);', CFG[i:i + 250])
+        st = extract_route(CFG, 'CNAM_CACHE_STORE')
+        self.assertLess(st.index('DELETE FROM htable WHERE key_name='), st.index('INSERT INTO htable (key_name'))
+
+    def test_past_periods_cleaned_hourly(self):
+        self.assertIn('modparam("rtimer", "timer", "name=cnamclean;interval=3600;mode=1;")', CFG)
+        c = extract_route(CFG, 'CNAM_CACHE_CLEAN')
+        # the period rule of CNAM_LOOKUP_PBX_SINCH: a period starts on the 15th
+        self.assertIn("LEFT(key_value, 6) < DATE_FORMAT(NOW() - INTERVAL 14 DAY, '%Y%m')", c)
+        self.assertIn('if ($time(mday) < 15) {', CFG)
+
+
 class NoRealNumbers(unittest.TestCase):
     """Configs ship to a public fork: only 555-01xx fictional numbers (plus
     upstream's MS Teams example) may appear."""
