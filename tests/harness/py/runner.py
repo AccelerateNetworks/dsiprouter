@@ -135,6 +135,21 @@ class Ctx:
         with open(os.path.join(CTL, "lnp.json"), "w") as f:
             json.dump(spec, f)
 
+    def didrep(self, default=None, **per_tn):
+        """answers of the stand-in reputation service (py/stubs.py didrep)"""
+        spec = {"default": default or {}}
+        spec.update(per_tn)
+        with open(os.path.join(CTL, "didrep.json"), "w") as f:
+            json.dump(spec, f)
+
+    def didrep_hits(self, tn=None):
+        try:
+            with open(os.path.join(CTL, "didrep_hits")) as f:
+                hits = f.read().split()
+        except OSError:
+            hits = []
+        return hits if tn is None else hits.count(tn)
+
     def exec_reply(self, script, reply, arg="default"):
         d = os.path.join(CTL, "exec", script)
         os.makedirs(d, exist_ok=True)
@@ -269,6 +284,11 @@ async def main():
         os.makedirs(os.path.join(CTL, "exec"), exist_ok=True)
         ctx = Ctx(ua, env, topo, name, kam_ip, passport)
         ctx.lnp()
+        ctx.didrep()
+        try:
+            os.remove(os.path.join(CTL, "didrep_hits"))
+        except OSError:
+            pass
         start = time.time()
         status = "done"
         try:

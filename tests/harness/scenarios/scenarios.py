@@ -1046,7 +1046,8 @@ async def i06_rule67_tandem_c_route_advance(S):
 
 async def i07_rule67_downgrade_reject(S):
     # caller proven at A on a real DID, then the same caller arrives C on the
-    # protected Rule 67 destination: 503 downgrade reject (ATTEST_DOWNGRADE_CHECK rule B)
+    # protected Rule 67 destination: 603 downgrade decline (ATTEST_DOWNGRADE_CHECK rule B;
+    # a 503 made the upstream hunt every route with the same downgraded call)
     did, x5u = S.need("IN_DID", "X5U_OTHER")
     S.uas("pbx", ["answer"])
     c1, r1 = await S.call(BULKVS, did, cli(7), headers=[S.identity("A", cli(7), did, x5u)], answer_hold=0.5)
@@ -1054,7 +1055,7 @@ async def i07_rule67_downgrade_reject(S):
                            headers=[S.identity("C", cli(7), RULE67_UNASSIGNED, x5u)])
     r2 = await c2.final(30)
     S.check(r1 and r1.code == 200, "A-attested call answered")
-    S.check(r2 and r2.code == 503, "C on protected number: 503 downgrade reject")
+    S.check(r2 and r2.code == 603, "C on protected number: 603 downgrade decline")
     S.note(f"first={r1.code if r1 else None} second={r2.code if r2 else None} "
            f"reason={r2.first if r2 else None}")
 
@@ -1085,6 +1086,75 @@ async def i10_unknown_did(S):
     S.uas("pbx", ["answer"])
     c, r = await S.call(BULKVS, RULE67_UNASSIGNED, cli(10), answer_hold=0.5)
     S.note(f"final={r.code if r else None}")
+
+
+# ---------------------------------------------- real-time caller reputation
+REDRESS = "https://redress.example.invalid/blocked"
+
+
+def _rep_key(n):
+    return cli(n).lstrip("+")
+
+
+async def i11_didrep_new_caller_looked_up_allowed(S):
+    # a never-seen caller is looked up once (call suspended meanwhile), found
+    # clean and connected; the next call from it is not looked up again
+    did, = S.need("IN_DID")
+    S.uas("pbx", ["answer"])
+    c, r = await S.call(BULKVS, did, cli(61), answer_hold=0.3)
+    S.check(r and r.code == 200, "first call answered by PBX")
+    S.check(S.didrep_hits(_rep_key(61)) == 1, "looked up once")
+    S.check(_htable_value(S, "didrepseen", _rep_key(61)) != "", "remembered as clean")
+    c, r = await S.call(BULKVS, did, cli(61), answer_hold=0.3)
+    S.check(r and r.code == 200, "second call answered")
+    S.check(S.didrep_hits(_rep_key(61)) == 1, "second call not looked up again")
+
+
+async def i12_didrep_dno_blocked_603(S):
+    # Do-Not-Originate caller ID: 603 Network Blocked with the redress contact
+    did, = S.need("IN_DID")
+    S.didrep(**{_rep_key(62): {"verdict": "dno"}})
+    S.uas("pbx", ["answer"])
+    S.rpc("cfg.sets", "did_reputation", "redress_url", REDRESS)
+    try:
+        c, r = await S.call(BULKVS, did, cli(62), final_timeout=10)
+        S.check(r is not None and r.code == 603, "603 to the carrier")
+        reason = (r.get("Reason") or "") if r is not None else ""
+        S.check(REDRESS in reason, "Reason carries the redress URL")
+        S.check(not any(i.invite.get("Call-ID") == c.d.call_id for i in S.ua.incoming.values()),
+                "the PBX never saw it")
+        S.note(f"final={r.code if r else None} reason={reason}")
+    finally:
+        S.rpc("cfg.sets", "did_reputation", "redress_url", "")
+
+
+async def i13_didrep_lookup_timeout_fails_open(S):
+    # the lookup service is slower than lookup_timeout_ms: the call goes through
+    did, = S.need("IN_DID")
+    S.didrep(**{_rep_key(63): {"verdict": "dno", "delay_ms": 6000}})
+    S.uas("pbx", ["answer"])
+    S.rpc("cfg.sets", "did_reputation", "redress_url", REDRESS)
+    try:
+        t0 = time.monotonic()
+        c, r = await S.call(BULKVS, did, cli(63), answer_hold=0.3, final_timeout=15)
+        S.check(r and r.code == 200, "answered by PBX despite the timeout")
+        S.check(_htable_value(S, "didrepretry", _rep_key(63)) != "", "retry later, not cached as a verdict")
+        S.note(f"setup took {time.monotonic() - t0:.1f}s")
+    finally:
+        S.rpc("cfg.sets", "did_reputation", "redress_url", "")
+
+
+async def i14_didrep_allowlisted_never_blocked(S):
+    # an operator-allowlisted number is never acted on, whatever the verdict
+    did, = S.need("IN_DID")
+    S.didrep(**{_rep_key(64): {"verdict": "dno", "allowlisted": 1}})
+    S.uas("pbx", ["answer"])
+    S.rpc("cfg.sets", "did_reputation", "redress_url", REDRESS)
+    try:
+        c, r = await S.call(BULKVS, did, cli(64), answer_hold=0.3, final_timeout=10)
+        S.check(r and r.code == 200, "answered by PBX")
+    finally:
+        S.rpc("cfg.sets", "did_reputation", "redress_url", "")
 
 
 async def k01_options_keepalives(S):
@@ -1142,5 +1212,9 @@ SCENARIOS = [
     ("i08_rule67_tandem_hosted_allowed", i08_rule67_tandem_hosted_allowed, {"role": "sbc"}),
     ("i09_lrn_ipes_reject", i09_lrn_ipes_reject, {"role": "sbc"}),
     ("i10_unknown_did", i10_unknown_did, {"role": "sbc"}),
+    ("i11_didrep_new_caller_looked_up_allowed", i11_didrep_new_caller_looked_up_allowed, {"role": "sbc"}),
+    ("i12_didrep_dno_blocked_603", i12_didrep_dno_blocked_603, {"role": "sbc"}),
+    ("i13_didrep_lookup_timeout_fails_open", i13_didrep_lookup_timeout_fails_open, {"role": "sbc"}),
+    ("i14_didrep_allowlisted_never_blocked", i14_didrep_allowlisted_never_blocked, {"role": "sbc"}),
     ("k01_options_keepalives", k01_options_keepalives, {"role": "both"}),
 ]
