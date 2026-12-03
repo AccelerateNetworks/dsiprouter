@@ -82,7 +82,13 @@ def sendJsonRpcCmd(host, method, params=(), timeout=settings.KAM_JSONRPC_TIMEOUT
 def reloadKamailio():
     try:
         # format some settings for kam config
-        dsip_api_url = settings.DSIP_API_PROTO + '://' + '127.0.0.1' + ':' + str(settings.DSIP_API_PORT)
+        # the host's own name, not 127.0.0.1: the GUI's certificate is issued for
+        # the FQDN, so an https call to 127.0.0.1 always failed the hostname check
+        # ("no alternative certificate subject name matches target")
+        api_host = getattr(settings, 'INTERNAL_FQDN', '') or '127.0.0.1'
+        if settings.DSIP_API_PROTO != 'https':
+            api_host = '127.0.0.1'
+        dsip_api_url = settings.DSIP_API_PROTO + '://' + api_host + ':' + str(settings.DSIP_API_PORT)
         if isinstance(settings.DSIP_API_TOKEN, bytes):
             dsip_api_token = AES_CTR.decrypt(settings.DSIP_API_TOKEN)
         else:
