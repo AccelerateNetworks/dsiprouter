@@ -15,6 +15,8 @@ stirshaken_cert_cache.py, one file per x5u URL) this decides a state:
   bad:expired       expired for more than 24 hours
   expiring          expired within the last 24 hours, or not yet valid: the
                     cache may simply not have the replacement yet
+  ca_revoked        the certificate is fine but a CA above it is on the revocation
+                    list: reported, not refused (one CA can cover much traffic)
   untrusted         does not chain to a root in the STI-CA directory. NOT bad:
                     Canadian carriers sign under their own governance authority,
                     whose roots are not on the US list; such a call is
@@ -118,7 +120,8 @@ def crl_entries(crl):
                 issuer = names[0]
         except x509.ExtensionNotFound:
             pass
-        out.append((serial_hex(rc.serial_number), issuer, rc.revocation_date))
+        when = getattr(rc, 'revocation_date_utc', None) or rc.revocation_date
+        out.append((serial_hex(rc.serial_number), issuer, when))
     return out
 
 
@@ -195,7 +198,7 @@ def chain_trusted(path, ca_dir=CA_DIR):
                 pass
 
 
-def judge(cert, trusted, revoked, banned_names, banned_spcs, now):
+def judge(cert, trusted, revoked, banned_names, banned_spcs, now, chain=()):
     """state for one signing certificate. revoked: {(serial, issuer)} with
     issuer '' meaning any; banned_*: normalised names / SPCs."""
     serial = serial_hex(cert.serial_number)
@@ -214,6 +217,12 @@ def judge(cert, trusted, revoked, banned_names, banned_spcs, now):
         return 'expiring'
     if not trusted:
         return 'untrusted'
+    # A revoked issuing CA takes every certificate under it with it, possibly a
+    # large share of traffic at once: reported for a person to decide, not refused.
+    for ca in chain:
+        s, i = serial_hex(ca.serial_number), ca.issuer.rfc4514_string()
+        if (s, i) in revoked or (s, '') in revoked:
+            return 'ca_revoked'
     return 'ok'
 
 
@@ -261,7 +270,7 @@ def main():
         except Exception:
             continue
         subject_norms.update(norm_name(n) for n in subject_names(cert))
-        state = judge(cert, chain_trusted(path), revoked, banned_names, banned_spcs, now)
+        state = judge(cert, chain_trusted(path), revoked, banned_names, banned_spcs, now, chain[1:])
         not_after = getattr(cert, 'not_valid_after_utc', None) or cert.not_valid_after
         states[url] = (state, serial_hex(cert.serial_number), cert.issuer.rfc4514_string()[:255],
                        '; '.join(subject_names(cert))[:255], spc_of(cert), not_after.strftime('%Y-%m-%d %H:%M:%S'))
@@ -293,7 +302,7 @@ def main():
         changed = {u for u, s in states.items() if old.get(u) != s[0]}
         if changed:
             subprocess.run(['kamcmd', 'htable.reload', 'stircert'], capture_output=True)
-        newly_bad = [u for u in changed if states[u][0].startswith('bad:')]
+        newly_bad = [u for u in changed if states[u][0].startswith('bad:') or states[u][0] == 'ca_revoked']
         for u in newly_bad:
             print(f'cert_status: {states[u][0]} {states[u][3]} {u}')
         print(f'cert_status: {len(states)} certificates, {len(bad)} bad, {len(changed)} changed, '

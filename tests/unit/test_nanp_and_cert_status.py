@@ -109,6 +109,12 @@ class CertStatus(unittest.TestCase):
         self.assertEqual(self.judge(self.cert(days_left=-0.5)), 'expiring')
         self.assertEqual(self.judge(self.cert(days_left=-2)), 'bad:expired')
 
+    def test_revoked_ca_is_reported_not_refused(self):
+        leaf, ca = self.cert(), self.cert(org='Some CA', serial=0xCA01)
+        state = C.judge(leaf, True, {('ca01', ca.issuer.rfc4514_string())}, set(), set(), self.NOW, [ca])
+        self.assertEqual(state, 'ca_revoked')
+        self.assertFalse(state.startswith('bad:'))
+
     def test_name_normalisation(self):
         self.assertEqual(C.norm_name('VoIP Innovations, LLC'), C.norm_name('voip innovations'))
         self.assertNotEqual(C.norm_name('Acme Telecom'), C.norm_name('Acme Telecom West'))
