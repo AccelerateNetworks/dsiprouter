@@ -63,3 +63,57 @@ ALTER TABLE `acc`
 ALTER TABLE `missed_calls`
   ADD INDEX IF NOT EXISTS `idx_didrep_recent` (`calltype`, `method`, `time`),
   ALGORITHM=INPLACE, LOCK=NONE;
+
+-- nanp: which caller IDs can exist. One row per in-service NANP area code;
+-- nxxmap is 800 characters, one per exchange 200..999 ('1' assigned, '0' not),
+-- or '-' for area codes with no exchange data (Canada, Caribbean, toll-free,
+-- non-geographic). Row '000' marks the table as loaded. Filled nightly from
+-- NANPA's public reports by scripts/nanp_refresh.py.
+CREATE TABLE IF NOT EXISTS `dsip_nanp_npa` (
+  `npa` char(3) NOT NULL,
+  `nxxmap` varchar(800) NOT NULL DEFAULT '-',
+  `updated_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`npa`)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii;
+
+-- stircert: what we know about each signing certificate (keyed by the x5u URL
+-- callers present). state is 'ok' or 'bad:<reason>' (revoked, expired,
+-- untrusted, fcc_banned). Written by scripts/stirshaken_cert_status.py from
+-- the certificate cache, the STI-PA revocation list and dsip_fcc_banned.
+CREATE TABLE IF NOT EXISTS `dsip_stir_cert_status` (
+  `x5u` varchar(512) NOT NULL,
+  `state` varchar(32) NOT NULL,
+  `serial` varchar(64) NOT NULL DEFAULT '',
+  `issuer` varchar(255) NOT NULL DEFAULT '',
+  `subject` varchar(255) NOT NULL DEFAULT '',
+  `spc` varchar(16) NOT NULL DEFAULT '',
+  `not_after` datetime NULL,
+  `checked_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`x5u`),
+  KEY `idx_state` (`state`)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii;
+
+-- The STI-PA certificate revocation list as last downloaded.
+CREATE TABLE IF NOT EXISTS `dsip_stir_crl` (
+  `serial` varchar(64) NOT NULL COMMENT 'hex, lower case, no leading zeros',
+  `issuer` varchar(255) NOT NULL DEFAULT '' COMMENT 'certificate issuer named by the entry, empty if none',
+  `revoked_at` datetime NULL,
+  `first_seen` datetime NOT NULL DEFAULT current_timestamp(),
+  `last_seen` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`serial`, `issuer`)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii;
+
+-- Providers the FCC has removed from the Robocall Mitigation Database by order
+-- (not filers that withdrew or merged: those only show up as candidates for
+-- review). A certificate whose subject or SPC matches an enforced row is bad.
+CREATE TABLE IF NOT EXISTS `dsip_fcc_banned` (
+  `id` int unsigned NOT NULL AUTO_INCREMENT,
+  `rmd_number` varchar(16) NOT NULL DEFAULT '',
+  `business_name` varchar(255) NOT NULL,
+  `spc` varchar(16) NOT NULL DEFAULT '' COMMENT 'OCN/SPC in the certificate TNAuthList, when known',
+  `source` varchar(255) NOT NULL DEFAULT '' COMMENT 'FCC order, e.g. DA 26-1226',
+  `enforce` tinyint(1) NOT NULL DEFAULT 1,
+  `added_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_rmd` (`rmd_number`, `business_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
