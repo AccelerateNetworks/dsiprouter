@@ -19,10 +19,15 @@
            tags/medias/streams JSON whose endpoints are the addresses each party
            advertised (i.e. clean symmetric RTP).
   HEP      udp stub_ip:9060, logs the first line + Call-ID of each captured message.
+  didrep   http 127.0.0.1:5071, stands in for gui/didrep_service.py (no CallerAPI):
+           GET /v1/reputation/<tn> -> {"verdict","name","allowlisted","from_cache"}
+           from ctl/didrep.json; each request's tn is appended to ctl/didrep_hits.
 
 Per-scenario control (written by the scenario runner before each scenario):
   /run/sipharness/ctl/lnp.json   {"default": {...}, "<did>": {"lrn":..,"ocn":..,
                                   "spid":..,"lata":..,"status":200,"delay_ms":0}}
+  /run/sipharness/ctl/didrep.json {"default": {"verdict": "clean", ...}, "<tn>": {"verdict":
+                                  "dno", "allowlisted": 0, "name": "", "status": 200, "delay_ms": 0}}
 Logs: OUTDIR/stubs/{dns,http,rtpengine,hep}.jsonl, one JSON object per line
 with a "ts" field (used to attribute non-SIP events to scenarios by time).
 """
@@ -224,6 +229,45 @@ class HTTP:
                      f"Connection: {'close' if close else 'keep-alive'}\r\n\r\n".encode() + payload)
         await writer.drain()
         return not close
+
+
+# ------------------------------------------------------------ didrep
+async def didrep_handle(reader, writer, log):
+    try:
+        while True:
+            try:
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 60)
+            except Exception:
+                return
+            line = head.decode("latin-1").split("\r\n")[0]
+            path = line.split(" ")[1] if line.count(" ") >= 2 else ""
+            m = re.match(r"^/v1/reputation/(\d{11})$", path)
+            status, payload = 404, b'{"error":"not found"}'
+            if m:
+                tn = m.group(1)
+                with open(os.path.join(CTL, "didrep_hits"), "a") as f:
+                    f.write(tn + "\n")
+                spec = load_ctl("didrep.json", {}) or {}
+                rec = {"verdict": "clean", "name": "", "allowlisted": 0, "from_cache": 0}
+                rec.update(spec.get("default", {}))
+                rec.update(spec.get(tn, {}))
+                delay = rec.pop("delay_ms", 0)
+                status = rec.pop("status", 200)
+                if delay:
+                    await asyncio.sleep(delay / 1000)
+                payload = json.dumps(rec, sort_keys=True).encode()
+                log.w("http", scheme="http", listen="didrep:5071", method="GET", host="127.0.0.1",
+                      path=path, query=[], kind="didrep", status=status, body_len=0)
+            writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(payload)}\r\nConnection: keep-alive\r\n\r\n".encode() + payload)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------- bencode
@@ -458,6 +502,7 @@ async def main():
         await asyncio.start_server(lambda r, w: http.handle(r, w, "http", "stub:80"), stub, 80),
         await asyncio.start_server(lambda r, w: http.handle(r, w, "https", "api:5000"), "127.0.0.1", 5000,
                                    ssl=mint.server_context("127.0.0.1")),
+        await asyncio.start_server(lambda r, w: didrep_handle(r, w, log), "127.0.0.1", 5071),
     ]
     print("stubs ready", flush=True)
     await asyncio.gather(*(srv.serve_forever() for srv in servers))
