@@ -376,7 +376,7 @@ class Config(unittest.TestCase):
         body = extract_route(self.cfg, 'FINAL_REPLY')
         # Kamailio 5.8 will not convert a string PV to the integer code
         self.assertIn('$var(fr_code_int) = $(var(fr_code){s.int});', body)
-        self.assertRegex(body, r'\$avp\(didrep_tm\) == 1 \|\| isflagset\(FLT_FAILOVER\)\) \{\s*t_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
+        self.assertRegex(body, r'\$avp\(didrep_tm\) == 1 \|\| isflagset\(FLT_FAILOVER\)\) \{(?:\s*if \(.*\{\s*(?:#.*\s*)*route\(ACC_ROW_WRITTEN\);\s*\})?\s*t_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
         self.assertRegex(body, r'else \{\s*sl_reply\("\$var\(fr_code_int\)", "\$var\(fr_text\)"\);')
         # tm flag is set as soon as the transaction exists, before any failure path
         lk = self.lookup_body()
@@ -439,6 +439,11 @@ class Config(unittest.TestCase):
         self.assertIn('INSERT INTO missed_calls', cancelled)
         self.assertIn("'487','Request Terminated'", cancelled)
         self.assertIn('modparam("htable", "htable", "didrepwait=>size=8;autoexpire=60;")', self.cfg)
+
+    def test_reject_after_resume_writes_no_failing_acc_row(self):
+        body = extract_route(self.cfg, 'FINAL_REPLY')
+        i = body.index('if ($avp(didrep_tm) == 1 && !is_known_dlg()) {')
+        self.assertLess(body.index('route(ACC_ROW_WRITTEN);', i), body.index('t_reply('))
 
     def test_async_workers_not_a_single_one_on_sbc(self):
         # one config for every node: as many async workers as SIP workers
