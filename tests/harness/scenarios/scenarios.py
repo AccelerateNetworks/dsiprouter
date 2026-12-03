@@ -1157,6 +1157,24 @@ async def i14_didrep_allowlisted_never_blocked(S):
         S.rpc("cfg.sets", "did_reputation", "redress_url", "")
 
 
+async def i15_didrep_cancel_during_lookup(S):
+    # the caller gives up while the call waits for the lookup: 487, and the
+    # call still gets its missed_calls row (acc cannot write it: no dialog yet)
+    did, = S.need("IN_DID")
+    S.didrep(**{_rep_key(65): {"verdict": "clean", "delay_ms": 2500}})
+    S.uas("pbx", ["answer"])
+    c = await S.ua.invite(BULKVS, S.uri(did), cli(65))
+    await S.sleep(1.0)
+    cr = await c.cancel()
+    f = await c.final(10)
+    S.check(cr and cr.code == 200, "CANCEL 200")
+    S.check(f and f.code == 487, "INVITE 487")
+    await S.sleep(3.0)
+    rows = sql(f"SELECT sip_code, invite_ts > 0 AS ts_ok FROM missed_calls WHERE callid = '{c.d.call_id}'") or []
+    S.check(len(rows) == 1 and rows[0]["sip_code"] == "487" and rows[0]["ts_ok"] == "1", f"one missed_calls row ({rows})")
+    S.check(not any(i.invite.get("Call-ID") == c.d.call_id for i in S.ua.incoming.values()), "the PBX never saw it")
+
+
 async def k01_options_keepalives(S):
     out = []
     for ip in (SINCH_SEA, SINCH_LAX, BULKVS, CARRIERX, S.env.get("PBX_IP"), UNKNOWN):
@@ -1216,5 +1234,6 @@ SCENARIOS = [
     ("i12_didrep_dno_blocked_603", i12_didrep_dno_blocked_603, {"role": "sbc"}),
     ("i13_didrep_lookup_timeout_fails_open", i13_didrep_lookup_timeout_fails_open, {"role": "sbc"}),
     ("i14_didrep_allowlisted_never_blocked", i14_didrep_allowlisted_never_blocked, {"role": "sbc"}),
+    ("i15_didrep_cancel_during_lookup", i15_didrep_cancel_during_lookup, {"role": "sbc"}),
     ("k01_options_keepalives", k01_options_keepalives, {"role": "both"}),
 ]
