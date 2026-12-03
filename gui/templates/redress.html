@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Blocked call review</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --text:#1f2933; --muted:#5f6b76; --border:#d4d9de; --accent:#1f6feb; --err:#b42318; --ok:#067647; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171a; --card:#1d2125; --text:#e6e9ec; --muted:#9aa5b1; --border:#3a4148; --accent:#58a6ff; --err:#f97066; --ok:#47cd89; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:620px; margin:32px auto; padding:0 16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:24px; }
+  h1 { font-size:1.4rem; margin:0 0 8px; }
+  p { margin:0 0 12px; color:var(--muted); }
+  label { display:block; font-weight:600; margin:14px 0 4px; }
+  .hint { font-weight:400; color:var(--muted); font-size:.9rem; }
+  input, textarea { width:100%; padding:9px 10px; border:1px solid var(--border); border-radius:6px; background:var(--card); color:var(--text); font:inherit; }
+  textarea { min-height:120px; resize:vertical; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:0 12px; }
+  @media (max-width:520px) { .row { grid-template-columns:1fr; } }
+  button { margin-top:18px; padding:10px 18px; border:0; border-radius:6px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  .errors { border:1px solid var(--err); color:var(--err); border-radius:6px; padding:10px 12px; margin:12px 0; }
+  .ok { color:var(--ok); font-weight:600; }
+  .hp { position:absolute; left:-10000px; width:1px; height:1px; overflow:hidden; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+  {% if done %}
+    <h1>Request received</h1>
+    <p class="ok">Thank you. Our support team will review your calls and reply by email, usually within one business day.</p>
+  {% else %}
+    <h1>Blocked call review</h1>
+    <p>{{ company }} blocks calls from numbers that phone-reputation services list as spam or that should never place calls. If your calls to one of our customers were blocked and you believe that is a mistake, tell us here and we will review it.</p>
+    {% if errors %}
+      <div class="errors">{% for e in errors %}<div>{{ e }}</div>{% endfor %}</div>
+    {% endif %}
+    <form method="post" action="/redress" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="ts" value="{{ ts }}">
+      <div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+
+      <label for="phone_number">Your phone number <span class="hint">(the number your calls came from)</span></label>
+      <input id="phone_number" name="phone_number" inputmode="tel" autocomplete="tel" required value="{{ values.get('phone_number', '') }}">
+
+      <div class="row">
+        <div>
+          <label for="name">Name or business <span class="hint">(optional)</span></label>
+          <input id="name" name="name" autocomplete="name" value="{{ values.get('name', '') }}">
+        </div>
+        <div>
+          <label for="email">Email</label>
+          <input id="email" name="email" type="email" autocomplete="email" required value="{{ values.get('email', '') }}">
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="called_number">Number you called <span class="hint">(optional)</span></label>
+          <input id="called_number" name="called_number" inputmode="tel" value="{{ values.get('called_number', '') }}">
+        </div>
+        <div>
+          <label for="call_time">When <span class="hint">(optional)</span></label>
+          <input id="call_time" name="call_time" placeholder="e.g. Dec 3, around 9am Pacific" value="{{ values.get('call_time', '') }}">
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="callback">Callback number <span class="hint">(optional)</span></label>
+          <input id="callback" name="callback" inputmode="tel" value="{{ values.get('callback', '') }}">
+        </div>
+        <div>
+          <label for="ref_id">Reference id <span class="hint">(if your carrier gave one)</span></label>
+          <input id="ref_id" name="ref_id" value="{{ values.get('ref_id', ref_id) }}">
+        </div>
+      </div>
+
+      <label for="message">What happened</label>
+      <textarea id="message" name="message" required placeholder="Who you are, why you call our customer, and what you heard when the call failed.">{{ values.get('message', '') }}</textarea>
+
+      <button type="submit">Send request</button>
+    </form>
+  {% endif %}
+  </div>
+</main>
+</body>
+</html>
