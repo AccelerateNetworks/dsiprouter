@@ -433,7 +433,8 @@ class Config(unittest.TestCase):
         self.assertIn('$sht(didrepwait=>$ci) = $TS;', lk)
         # restored once routing goes on
         i = rp.index('t_is_canceled()')
-        self.assertIn('setflag(FLT_ACCMISSED);\n\tt_flush_flags();', rp[i:])
+        self.assertIn('setflag(FLT_ACCMISSED);', rp[i:])
+        self.assertNotIn('t_flush_flags()', rp)
         # HANDLE_CANCEL writes the row for a call still waiting
         hc = extract_route(self.cfg, 'HANDLE_CANCEL')
         self.assertLess(hc.index('route(DID_REPUTATION_CANCELLED);'), hc.index('t_check_trans()'))
