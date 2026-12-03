@@ -234,7 +234,7 @@ class Config(unittest.TestCase):
     def test_transaction_set_up_like_lcr_lnp_query(self):
         b = self.lookup_body()
         self.assertLess(b.index('setflag(FLT_ACC);'), b.index('t_newtran()'))
-        # FLT_ACCMISSED only after the resume: see test_cancel_while_suspended_gets_its_missed_call_row
+        self.assertLess(b.index('setflag(FLT_ACCMISSED);'), b.index('t_newtran()'))
         self.assertLess(b.index('t_newtran()'), b.index('http_async_query'))
         self.assertIn('$http_req(suspend) = 1;', b)
         self.assertIn('$http_req(timeout) = (int)$ccp(did_reputation.lookup_timeout_ms);', b)
@@ -427,13 +427,10 @@ class Config(unittest.TestCase):
 
     def test_cancel_while_suspended_gets_its_missed_call_row(self):
         lk, rp = self.lookup_body(), self.reply_body()
-        # only FLT_ACC before t_newtran: acc's invite_ts comes from the dialog
-        self.assertLess(lk.index('setflag(FLT_ACC);'), lk.index('t_newtran()'))
-        self.assertNotIn('setflag(FLT_ACCMISSED)', lk[:lk.index('t_newtran()')])
         self.assertIn('$sht(didrepwait=>$ci) = $TS;', lk)
-        # restored once routing goes on
         i = rp.index('t_is_canceled()')
-        self.assertIn('setflag(FLT_ACCMISSED);', rp[i:])
+        self.assertIn('$sht(didrepwait=>$ci) = $null;', rp[i:])
+        # flushing flags at the resume broke the answered rows (harness i01/i05)
         self.assertNotIn('t_flush_flags()', rp)
         # HANDLE_CANCEL writes the row for a call still waiting
         hc = extract_route(self.cfg, 'HANDLE_CANCEL')
