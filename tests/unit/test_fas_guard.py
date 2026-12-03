@@ -90,7 +90,7 @@ class Config(unittest.TestCase):
         self.assertNotIn('continue;', e)
         # answered or out of retries: labelled only
         self.assertLess(e.index('$var(fl_action) = "answered";'), e.index('$var(fl_action) = "retried";'))
-        self.assertIn('if ($var(fl_action) == "retried") {', e)
+        self.assertLess(e.index('$var(fl_action) = "retried";'), e.index('t_cancel_callid('))
 
     def test_media_rule_drops_the_18x_and_cancels_only_this_branch(self):
         m = extract_route(LCR, 'FAS_GUARD_MEDIA')
@@ -113,6 +113,24 @@ class Config(unittest.TestCase):
         self.assertIn('$sht(fasdone=>$var(fl_tok)::m) = 1;', extract_route(LCR, 'FAS_GUARD_MEDIA'))
         self.assertLess(r.index('$var(fl_action) = "answered";'), r.index('t_cancel_callid('))
         self.assertIn('$sht(faspend=>$ci) = 1;', extract_route(LCR, 'FAS_GUARD_TRACK'))
+
+    def test_attempts_timed_from_their_own_signing(self):
+        # $TV(s)/$TV(u) are the message's arrival: a retry signed in failure_route got
+        # the original INVITE's time and was judged as soon as the trigger fetched
+        n = extract_route(LCR, 'FAS_GUARD_NOW_MS')
+        self.assertIn('$var(fg_sec) = $TV(sn);', n)
+        self.assertLess(n.index('$TV(sn)'), n.index('$TV(un)'))
+        self.assertNotRegex(n, r'\$TV\((s|u)\)')
+
+    def test_ended_attempts_are_not_judged_and_retried_only_when_cancelled(self):
+        rep = LCR[LCR.index('onreply_route[MANAGE_REPLY] {'):]
+        self.assertIn('$sht(fasdone=>$var(fg_fin)::fin) = 1;', rep)
+        for r in ('FAS_GUARD_EVAL', 'FAS_GUARD_RTP_EVAL'):
+            b = extract_route(LCR, r)
+            self.assertIn('::fin) != $null', b)
+            i = b.index('if (!t_cancel_callid(')
+            self.assertLess(i, b.index('route(FAS_GUARD_LOG);'))
+            self.assertIn('::fire) = $null;', b[i:i + 160])
 
     def test_failure_retries_the_same_gateway_before_failover(self):
         fr = extract_route(LCR, 'MANAGE_FAILURE')
