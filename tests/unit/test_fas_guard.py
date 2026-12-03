@@ -256,8 +256,25 @@ class Config(unittest.TestCase):
         t = extract_route(LCR, 'FAS_GUARD_TIMER')
         self.assertIn('sht_iterator_start("fgtr", "fastres");', t)
         r = extract_route(LCR, 'FAS_GUARD_TONE_RESULT')
-        self.assertIn('if ($var(tr_kind) != "ringback"', r)
+        self.assertIn('if (($var(tr_kind) != "ringback" && $var(tr_kind) != "voice")', r)
         self.assertIn('"fake ringback after answer ("', r)
+
+    def test_voice_after_answer_without_the_required_lookup_is_suspected_fake_voicemail(self):
+        r = extract_route(LCR, 'FAS_GUARD_TONE_RESULT')
+        i = r.index('if ($var(tr_kind) == "voice") {')
+        blk = r[i:r.index('$var(fl_ci) = $var(tr_ci);')]
+        self.assertIn('$(var(tr_gate){s.select,3,|}) == "verifier"', blk)        # a verifier rule's gate
+        self.assertIn('if ($var(tr_req) == "0") {\n\t\t\treturn;', blk)           # it requires a fetcher
+        self.assertIn('if ($var(tr_fetched) =~ $var(tr_re)) {\n\t\t\treturn;', blk)  # who has not looked it up
+        self.assertIn('"suspected fake voicemail after answer ("', r)
+        self.assertIn('if ($var(tr_kind) == "ringback" && $(var(tr_gate){s.select,4,|}) == "1") {', r)
+
+    def test_listener_answer_mirrors_the_subscription_offer(self):
+        off = "m=audio 1 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n"
+        sdp = feed.listen_sdp('192.0.2.1', 30000, off)
+        self.assertIn('m=audio 30000 RTP/AVP 0 101', sdp)
+        self.assertIn('a=rtpmap:101 telephone-event/8000', sdp)
+        self.assertIsNone(feed.listen_sdp('192.0.2.1', 30000, "m=audio 1 RTP/AVP 96\r\na=rtpmap:96 opus/48000/2\r\n"))
 
     def test_schema(self):
         with open(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')) as f:
