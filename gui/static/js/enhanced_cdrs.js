@@ -371,6 +371,86 @@
       .replace(/'/g, '&#39;');
   }
 
+  /** Display label for a fetching IP: manual ASN override, else cached intel, else the IP. */
+  function ssFetcherLabel(ip) {
+    var override = lookupAsnOverride(ip);
+    var intel = ipIntel[ip];
+    return { label: override || (intel && (intel.asn || intel.isp || intel.org)) || ip, override: !!override };
+  }
+
+  var SS_OUTCOME_BADGE = {
+    answered: ['text-bg-success', 'answered'],
+    redialed: ['text-bg-warning', 'answered, redialed'],
+    failed:   ['text-bg-danger', 'failed'],
+    unknown:  ['text-bg-secondary', 'in progress / unknown']
+  };
+
+  /**
+   * One section per call attempt (signed branch): the carrier tried, when it
+   * was signed, how it ended, then who fetched that attempt's cert, grouped
+   * by fetching IP with the first fetch's delay since that attempt's own
+   * signing and a fetch count. Swatch colours match the timeline dots.
+   */
+  function buildAttemptsHtml(attempts, ipColor) {
+    return attempts.map(function (a) {
+      var badge = SS_OUTCOME_BADGE[a.outcome] || SS_OUTCOME_BADGE.unknown;
+      var when = (a.signed_at || '').replace(/^.*T/, '').replace(/\..*$/, '');
+      var head = '<div class="ss-wf-att-head">' +
+        '<strong>' + esc(a.carrier || ('gw ' + a.gw)) + '</strong>' +
+        ' <span class="text-muted">' + esc(when) + '</span> ' +
+        '<span class="badge ' + badge[0] + '"' + (a.reason ? ' title="' + esc(a.reason) + '"' : '') + '>' + esc(badge[1]) + '</span>' +
+        '</div>';
+
+      var order = [], byIp = {};
+      (a.lookups || []).forEach(function (l) {
+        if (!byIp.hasOwnProperty(l.fetch_ip)) { byIp[l.fetch_ip] = []; order.push(l.fetch_ip); }
+        byIp[l.fetch_ip].push(l);
+      });
+      var rows = order.length ? order.map(function (ip) {
+        var ls = byIp[ip];
+        var who = ssFetcherLabel(ip);
+        var first = Math.max(0, ls[0].delay_sec);
+        var uas = ls.map(function (l) { return l.fetch_ua; }).filter(function (u, i, arr) { return u && arr.indexOf(u) === i; });
+        var tip = ip + (uas.length ? ' (' + uas.join(', ') + ')' : '') + ' -- ' +
+          ls.map(function (l) { return '+' + fmtElapsed(Math.max(0, l.delay_sec)); }).join(', ');
+        return '<div class="ss-wf-legend-row" title="' + esc(tip) + '">' +
+          '<span class="ss-wf-swatch" style="background:' + (ipColor[ip] || '#999') + '"></span>' +
+          esc(who.label) + (who.override ? ' <span class="text-muted ti ti-pencil" title="Manually labeled (ASN override)" style="font-size:0.85em;"></span>' : '') +
+          ' <span class="text-muted">' + esc(fmtElapsed(first)) + (ls.length > 1 ? ' &times;' + ls.length : '') +
+          (who.label !== ip ? ' &middot; ' + esc(ip) : '') + '</span>' +
+          '</div>';
+      }).join('') : '<div class="ss-wf-legend-row text-muted">not looked up</div>';
+
+      return '<div class="ss-wf-att">' + head + rows + '</div>';
+    }).join('');
+  }
+
+  /**
+   * Resolve ASN/org labels for a detail's fetching IPs not yet in ipIntel,
+   * then call done() (only when something new arrived) so an open popover
+   * can be redrawn with names instead of bare IPs.
+   */
+  function fetchIpIntelForDetail(detail, done) {
+    var want = {};
+    (detail.fetches || []).forEach(function (f) {
+      if (f.fetch_ip && !ipIntel.hasOwnProperty(f.fetch_ip)) want[f.fetch_ip] = true;
+    });
+    var keys = Object.keys(want);
+    if (!keys.length) return;
+    $.ajax({
+      type: 'GET',
+      url: IP_INTEL_BASE,
+      data: { ips: keys.join(',') },
+      dataType: 'json',
+      success: function (resp) {
+        Object.keys(resp.data || {}).forEach(function (k) { ipIntel[k] = resp.data[k]; });
+        keys.forEach(function (k) { if (!ipIntel.hasOwnProperty(k)) ipIntel[k] = null; });
+        done();
+      },
+      error: function () { keys.forEach(function (k) { ipIntel[k] = null; }); }
+    });
+  }
+
   /** Build the popover's inner HTML for one call's branches + fetches. */
   function buildWaterfallHtml(detail, pinned) {
     var branches = detail.branches || [];
@@ -422,7 +502,8 @@
         '<span>' + r[1] + '</span></div>';
     }).join('');
 
-    var legend = Object.keys(ipColor).map(function (ip) {
+    var attempts = detail.attempts || [];
+    var legend = attempts.length ? buildAttemptsHtml(attempts, ipColor) : Object.keys(ipColor).map(function (ip) {
       var override = lookupAsnOverride(ip);
       var intel = ipIntel[ip];
       var label = override || (intel && (intel.asn || intel.isp || intel.org)) || ip;
@@ -443,8 +524,8 @@
         closeBtn +
         '<div class="ss-wf-track" style="height:' + TRACK_H + 'px">' + marks.join('') + '</div>' +
         '<div class="ss-wf-grid">' + grid + '</div>' +
-        '<div class="ss-wf-legend">' + legend + '</div>' +
-        '<div class="ss-wf-note text-muted">' + branches.length + (branches.length === 1 ? ' branch' : ' branches') +
+        '<div class="ss-wf-legend' + (attempts.length ? ' ss-wf-attempts' : '') + '">' + legend + '</div>' +
+        '<div class="ss-wf-note text-muted">' + branches.length + (branches.length === 1 ? ' attempt' : ' attempts') +
           ', ' + fetches.length + (fetches.length === 1 ? ' fetch' : ' fetches') +
           ' — blue ticks = signed, dots = cert fetched (log-scale time axis)</div>' +
       '</div>'
@@ -488,6 +569,12 @@
       content: buildWaterfallHtml(detail, pinned)
     });
     $cell.popover('show');
+    fetchIpIntelForDetail(detail, function () {
+      var pop = ssPopoverOf($cell);
+      if (pop && typeof pop.setContent === 'function') {
+        pop.setContent({ '.popover-body': buildWaterfallHtml(detail, pinned) });
+      }
+    });
   }
 
   function closeSSPopover(callId) {
