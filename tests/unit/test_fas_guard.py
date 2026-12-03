@@ -246,6 +246,16 @@ class Config(unittest.TestCase):
         self.assertIn('$sht(fasdone=>$var(tg_ci)::tone) = 1;', g)       # once per call
         self.assertIn('$sht(fastone=>$var(tg_ci)) = $var(tg_tag) + "|"', g)
 
+    def test_every_tone_gate_call_sets_its_media_input(self):
+        # $var(tg_media) is an input of FAS_GUARD_TONE_GATE; a $var never set in the
+        # calling process reads as integer 0 (not ""), which the gate took as a media
+        # match with reason "0" on the first late lookup after a restart.
+        import re
+        calls = [m.start() for m in re.finditer(r'route\(FAS_GUARD_TONE_GATE\);', LCR)]
+        self.assertTrue(calls)
+        for c in calls:
+            self.assertIn('$var(tg_media) =', LCR[max(0, c - 300):c], LCR[max(0, c - 300):c + 30])
+
     def test_listen_only_media_rules_and_ringback_label(self):
         for r, ci in (('FAS_GUARD_MEDIA', '$ci'), ('FAS_GUARD_RTP_EVAL', '$var(fr_ci)')):
             b = extract_route(LCR, r)
