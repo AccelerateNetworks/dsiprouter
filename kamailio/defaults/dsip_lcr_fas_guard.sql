@@ -19,7 +19,17 @@
 -- A fired attempt is cancelled before answer and, by the rule's action, sent again to
 -- the same gateway (retry_same) or on to the next carrier in the route (next_carrier;
 -- 503 to the PBX when none is left), at most max_retries times per call; after that,
--- or once answered, it is only labelled (max_retries 0: label only).
+-- or once answered, it is only labelled (max_retries 0: label only). A verifier rule
+-- with answered_action 'hangup' instead ends an answered call whose required fetcher
+-- still has not looked it up answered_wait_ms after signing (the caller and the
+-- carrier both get a BYE; the call keeps its acc rows, the BYE one written by the
+-- guard), and keeps watching an attempt it only labelled before answer.
+--
+-- tone_check 1: once the rule's trigger matched an answered call (the trigger label
+-- looked it up, or the carrier's media came from the label), scripts/fas_guard_feed.py
+-- listens to the carrier's audio for fake ringback (440 + 480 Hz) and a "fake ringback"
+-- decision is logged when it hears it. A media rule with tone_check 1 and max_retries 0
+-- only listens (no cancel, no decision row of its own).
 -- Each decision is a dsip_lcr_fas_guard_log row as it happens, each abandoned attempt
 -- an acc row (487, sip_reason 'FAS Guard: ...').
 --
@@ -39,6 +49,9 @@ CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard` (
   `wait_ms` int(10) unsigned NOT NULL DEFAULT 4000 COMMENT 'verifier: how long after signing require_label has to fetch',
   `max_retries` tinyint(3) unsigned NOT NULL DEFAULT 1 COMMENT 'attempts the guard may abandon per call (0 = label only)',
   `action` enum('retry_same','next_carrier') NOT NULL DEFAULT 'retry_same' COMMENT 'after abandoning: the same gateway again, or the next carrier',
+  `answered_action` enum('label','hangup') NOT NULL DEFAULT 'label' COMMENT 'verifier: an answered call the rule fires on is labelled, or hung up',
+  `answered_wait_ms` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'verifier: wait for an answered call (0 = wait_ms)',
+  `tone_check` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'listen for fake ringback on answered calls the rule matches',
   `enabled` tinyint(1) NOT NULL DEFAULT 1,
   `description` varchar(255) NOT NULL DEFAULT '',
   `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
@@ -88,18 +101,20 @@ LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0
 WHERE `r`.`rule` = 'verifier' AND `r`.`enabled` = 1 AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL)
 GROUP BY `scope_key`;
 
--- htable fasgr: verifier rule id -> "trigger_code:require_code:wait_ms:max_retries:action"
+-- htable fasgr: verifier rule id ->
+--   "trigger_code:require_code:wait_ms:max_retries:action:answered_action:answered_wait_ms:tone_check"
 -- (require_code 0 = no requirement)
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_r` AS
 SELECT CAST(`id` AS CHAR) AS `rule_id`,
        CONCAT(CRC32(`trigger_label`), ':', IF(`require_label` = '', 0, CRC32(`require_label`)), ':',
-              `wait_ms`, ':', `max_retries`, ':', `action`) AS `rule_val`
+              `wait_ms`, ':', `max_retries`, ':', `action`, ':', `answered_action`, ':',
+              IF(`answered_wait_ms` > 0, `answered_wait_ms`, `wait_ms`), ':', `tone_check`) AS `rule_val`
 FROM `dsip_lcr_fas_guard` WHERE `rule` = 'verifier' AND `enabled` = 1;
 
--- htable fasgm: "<gwid>:<media label>" -> "rule_id:max_retries:action"; gwid 0 = every carrier
+-- htable fasgm: "<gwid>:<media label>" -> "rule_id:max_retries:action:tone_check"; gwid 0 = every carrier
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_m` AS
 SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`trigger_label`) AS `scope_key`,
-       CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`), ':', MIN(`r`.`action`)) AS `rule_val`
+       CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`), ':', MIN(`r`.`action`), ':', MAX(`r`.`tone_check`)) AS `rule_val`
 FROM `dsip_lcr_fas_guard` `r`
 LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid`
 LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0

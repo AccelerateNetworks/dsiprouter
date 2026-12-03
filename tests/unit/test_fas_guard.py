@@ -68,6 +68,61 @@ class RtpengineMedia(unittest.TestCase):
         self.assertEqual(feed.labelled_endpoints(resp, {'198.51.100.': 'Lab B'}), [('carrier-tag', '198.51.100.40', 'Lab B')])
 
 
+class ToneListener(unittest.TestCase):
+    RATE = 8000
+
+    def run_det(self, x):
+        d = feed.ToneDetector()
+        for i in range(0, len(x), 160):
+            if d.feed(x[i:i + 160]):
+                break
+        return d.result
+
+    def tone(self, f1, f2, secs, cadence=None):
+        import math
+        out = []
+        for n in range(int(self.RATE * secs)):
+            on = cadence is None or (n // self.RATE) % cadence[1] < cadence[0]
+            out.append(int(4000 * (math.sin(2 * math.pi * f1 * n / self.RATE) + math.sin(2 * math.pi * f2 * n / self.RATE))) if on else 0)
+        return out
+
+    def test_ringback_through_g711(self):
+        import bisect
+        ring = self.tone(440, 480, 6, (2, 6))
+        for table in (feed.ULAW, feed.ALAW):
+            pairs = sorted((v, i) for i, v in enumerate(table))
+            vals = [p[0] for p in pairs]
+            enc = []
+            for v in ring:
+                j = min(max(bisect.bisect_left(vals, v), 0), 255)
+                if j and abs(vals[j - 1] - v) < abs(vals[j] - v):
+                    j -= 1
+                enc.append(table[pairs[j][1]])
+            self.assertEqual(self.run_det(enc), 'ringback')
+
+    def test_not_ringback(self):
+        import math, random
+        random.seed(3)
+        voice = [int(3000 * math.sin(2 * math.pi * (200 + 150 * math.sin(n / 900)) * n / self.RATE)
+                     * (0.5 + 0.5 * math.sin(n / 1300)) + random.gauss(0, 600)) for n in range(self.RATE * 6)]
+        self.assertEqual(self.run_det(voice), 'voice')
+        self.assertIsNone(self.run_det([int(random.gauss(0, 20)) for _ in range(self.RATE * 6)]))
+        self.assertIsNone(self.run_det(self.tone(350, 440, 4)))     # dial tone
+        self.assertIsNone(self.run_det(self.tone(480, 620, 4)))     # busy
+
+    def test_rtp_parsing_and_subscription_sdp(self):
+        pkt = bytes([0x80, 0]) + (1).to_bytes(2, 'big') + (0).to_bytes(4, 'big') + (7).to_bytes(4, 'big') + b'\xff' * 160
+        self.assertEqual(feed.rtp_payload(pkt), (0, b'\xff' * 160))
+        self.assertIsNone(feed.rtp_payload(b'\x00' * 20))
+        sdp = feed.listen_sdp('192.0.2.1', 30000)
+        self.assertIn('m=audio 30000 RTP/AVP 0 8', sdp)
+        self.assertIn('a=recvonly', sdp)
+
+    def test_ng_cookies_unique_per_client(self):
+        a, b = feed.Ng('127.0.0.1:9'), feed.Ng('127.0.0.1:9')
+        self.assertNotEqual(a.id, b.id)
+
+
 class Config(unittest.TestCase):
     def test_tracked_after_signing_with_a_token_per_retry(self):
         r = extract_route(STIR, 'STIRSHAKEN_OUTBOUND')
@@ -83,10 +138,16 @@ class Config(unittest.TestCase):
         self.assertIn('modparam("rtimer", "timer", "name=fasguard;interval=250000u;mode=1;")', LCR)
         e = extract_route(LCR, 'FAS_GUARD_EVAL')
         # rules for the branch's gateway or every carrier, its network or ANY
-        for k in ('fasgv=>$var(fe_gw):$var(fe_net)', 'fasgv=>$var(fe_gw):ANY', 'fasgv=>0:$var(fe_net)', 'fasgv=>0:ANY'):
-            self.assertIn(k, e)
+        self.assertIn('route(FAS_GUARD_RULES);', e)
+        rl = extract_route(LCR, 'FAS_GUARD_RULES')
+        for k in ('fasgv=>$var(rl_gw):$var(rl_net)', 'fasgv=>$var(rl_gw):ANY', 'fasgv=>0:$var(rl_net)', 'fasgv=>0:ANY'):
+            self.assertIn(k, rl)
+        self.assertLess(rl.index('fasgv=>$var(rl_gw):$var(rl_net)'), rl.index('fasgv=>0:ANY'))
         self.assertLess(e.index('if ($var(fe_fetched) =~ $var(fe_re)) {'), e.index('t_cancel_callid('))
-        self.assertLess(e.index('if ($var(fe_age) < $(var(fe_rule){s.select,2,:}{s.int})) {'), e.index('t_cancel_callid('))
+        self.assertLess(e.index('if ($var(fe_age) < $var(fe_thr)) {'), e.index('t_cancel_callid('))
+        # an answered call is judged on the rule's answered wait
+        i = e.index('$var(fe_thr) = $(var(fe_rule){s.select,2,:}{s.int});')
+        self.assertIn('$var(fe_thr) = $(var(fe_rule){s.select,6,:}{s.int});', e[i:i + 200])
         self.assertNotIn('continue;', e)
         # answered or out of retries: labelled only
         self.assertLess(e.index('$var(fl_action) = "answered";'), e.index('$var(fl_action) = "retried";'))
@@ -159,6 +220,44 @@ class Config(unittest.TestCase):
         for r, src in (('FAS_GUARD_EVAL', '$(var(fe_rule){s.select,4,:})'), ('FAS_GUARD_RTP_EVAL', '$(var(fm_cfg){s.select,2,:})'),
                        ('FAS_GUARD_MEDIA', '$(var(fm_cfg){s.select,2,:})')):
             self.assertIn('::act) = ' + src, extract_route(LCR, r))
+
+    def test_answered_hangup(self):
+        e = extract_route(LCR, 'FAS_GUARD_EVAL')
+        i = e.index('$var(fl_action) = "answered";')
+        self.assertIn('if ($var(fe_aa) == "hangup") {\n\t\t\troute(FAS_GUARD_HANGUP);', e[i:i + 120])
+        # labelled before answer: keep watching when the rule hangs up answered calls
+        j = e.index('$var(fl_action) = "limit";')
+        self.assertIn('$sht(fasdone=>$var(fe_tok)::lim) = 1;', e[j:j + 400])
+        h = extract_route(LCR, 'FAS_GUARD_HANGUP')
+        self.assertLess(h.index('dlg_get("$var(fe_ci)", "$var(fh_ft)", "$var(fh_tt)")'), h.index('dlg_bye("all")'))
+        # the BYE acc row the CDR builder pairs with the INVITE
+        self.assertLess(h.index('dlg_bye("all")'), h.index("VALUES ('BYE','$(var(fh_ft){s.escape.common})','$(var(fh_tt){s.escape.common})'"))
+        rep = LCR[LCR.index('onreply_route[MANAGE_REPLY] {'):]
+        self.assertIn('$sht(fascall=>$ci::tt) = $tt;', rep)
+
+    def test_tone_gate_at_answer_and_on_late_lookups(self):
+        rep = LCR[LCR.index('onreply_route[MANAGE_REPLY] {'):]
+        i = rep.index('$sht(fascall=>$ci::tt) = $tt;')
+        self.assertIn('route(FAS_GUARD_TONE_GATE);', rep[i:i + 200])
+        # a trigger lookup that arrives after the 200 still opens the gate
+        self.assertIn('route(FAS_GUARD_TONE_GATE);', extract_route(LCR, 'FAS_GUARD_EVAL'))
+        g = extract_route(LCR, 'FAS_GUARD_TONE_GATE')
+        self.assertIn('$(var(tg_rule){s.select,7,:}) == "1"', g)       # tone_check
+        self.assertIn('$sht(fasdone=>$var(tg_ci)::tone) = 1;', g)       # once per call
+        self.assertIn('$sht(fastone=>$var(tg_ci)) = $var(tg_tag) + "|"', g)
+
+    def test_listen_only_media_rules_and_ringback_label(self):
+        for r, ci in (('FAS_GUARD_MEDIA', '$ci'), ('FAS_GUARD_RTP_EVAL', '$var(fr_ci)')):
+            b = extract_route(LCR, r)
+            i = b.index('if ($(var(fm_cfg){s.select,3,:}) == "1") {')
+            j = b.index('# listen only' if r == 'FAS_GUARD_MEDIA' else 'if ($(var(fm_cfg){s.select,1,:}) == "0") {', i)
+            self.assertLess(j, b.index('$sht(fasdone=>$var(fl_tok)::m) = 1;'))
+            self.assertLess(j, b.index('route(FAS_GUARD_LOG);'))
+        t = extract_route(LCR, 'FAS_GUARD_TIMER')
+        self.assertIn('sht_iterator_start("fgtr", "fastres");', t)
+        r = extract_route(LCR, 'FAS_GUARD_TONE_RESULT')
+        self.assertIn('if ($var(tr_kind) != "ringback"', r)
+        self.assertIn('"fake ringback after answer ("', r)
 
     def test_schema(self):
         with open(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')) as f:

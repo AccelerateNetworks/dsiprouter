@@ -16,6 +16,14 @@
    media-rule label (view dsip_lcr_fas_guard_mip):
        htable fasrtp:  callid -> "tag|ip|label"
 
+3. Fake ringback (when RTPENGINE_NG is set): for each answered call Kamailio's gate
+   puts in htable fastone ("carrier tag|reason|rule id|rule kind"), subscribes to the
+   carrier leg's audio (ng "subscribe request/answer", G.711 to a local UDP port) for
+   at most TONE_WINDOW_S, and listens for the North American ringback tone (440 + 480
+   Hz) versus voice or silence; then unsubscribes and reports to Kamailio:
+       htable fastres: callid -> "ringback|ms after answer" | "voice|ms" | "silence|0"
+                       | "error|reason"
+
 Rules and labels are re-read every minute. Runs as a service (dsip-fas-guard-feed);
 the once-a-minute ingest (stirshaken_verification_ingest.py) still records every
 fetch in the database.
@@ -35,6 +43,8 @@ RTPENGINE_NG = os.environ.get("RTPENGINE_NG", "127.0.0.1:7722")
 KAMCMD = os.environ.get("KAMCMD", "kamcmd")
 MEDIA_SQL = "SELECT ip_key, label FROM dsip_lcr_fas_guard_mip"
 POLL_S = 0.5
+TONE_WINDOW_S = float(os.environ.get("FAS_TONE_WINDOW_S", "12"))
+RTPENGINE_CONF = "/etc/rtpengine/rtpengine.conf"
 LINE_RE = re.compile(r'^(?P<ip>\S+) \S+ \S+ \[[^\]]+\] "GET /(?P<token>[a-f0-9]{10}) [^"]*" (?P<status>\d{3}) ')
 LABELS_SQL = ("SELECT o.ip_addr, l.code, l.trig FROM dsip_asn_overrides o "
               "JOIN dsip_lcr_fas_guard_labels l ON l.label = o.override")
@@ -164,16 +174,21 @@ class Ng:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(1.0)
         self.n = 0
+        # rtpengine answers a repeated cookie from its cache: unique per client and request
+        self.id = os.urandom(4).hex().encode()
 
-    def query(self, call_id):
+    def query_cmd(self, cmd):
         self.n += 1
-        cookie = b"fg%d" % self.n
-        self.sock.sendto(cookie + b" " + bencode({"command": "query", "call-id": call_id}), self.addr)
+        cookie = b"fg%s-%d" % (self.id, self.n)
+        self.sock.sendto(cookie + b" " + bencode(cmd), self.addr)
         while True:
             data = self.sock.recv(1 << 20)
             c, _, body = data.partition(b" ")
             if c == cookie:
                 return bdecode(body)[0]
+
+    def query(self, call_id):
+        return self.query_cmd({"command": "query", "call-id": call_id})
 
 
 def media_label(ip, media):
@@ -240,6 +255,195 @@ def rtp_loop():
         time.sleep(POLL_S)
 
 
+# ------------------------------------------------------------------ fake ringback
+def _ulaw_table():
+    t = []
+    for b in range(256):
+        u = ~b & 0xFF
+        sign, exp, man = u & 0x80, (u >> 4) & 7, u & 0x0F
+        v = ((man << 3) + 0x84) << exp
+        v -= 0x84
+        t.append(-v if sign else v)
+    return t
+
+
+def _alaw_table():
+    t = []
+    for b in range(256):
+        a = b ^ 0x55
+        sign, exp, man = a & 0x80, (a >> 4) & 7, a & 0x0F
+        v = (man << 4) + 8 if exp == 0 else ((man << 4) + 0x108) << (exp - 1)
+        t.append(v if sign else -v)
+    return t
+
+
+ULAW, ALAW = _ulaw_table(), _alaw_table()
+
+
+def goertzel(x, f, rate=8000):
+    """power of frequency f in samples x"""
+    import math
+    w = 2 * math.pi * f / rate
+    c = 2 * math.cos(w)
+    s1 = s2 = 0.0
+    for v in x:
+        s0 = v + c * s1 - s2
+        s2, s1 = s1, s0
+    return s1 * s1 + s2 * s2 - c * s1 * s2
+
+
+class ToneDetector:
+    """50 ms blocks of 8 kHz audio: 'ringback' after RING_S of 440+480 Hz tone (short
+    gaps allowed), 'voice' after VOICE_S of non-tone sound, else 'silence'."""
+    BLOCK = 400                  # 50 ms
+    MIN_RMS = 150.0              # quieter than this is silence (16-bit scale)
+    RING_S, VOICE_S, GAP = 1.5, 1.5, 2
+
+    def __init__(self):
+        self.buf, self.blocks = [], 0
+        self.ring_run = self.gap = 0
+        self.voice = 0
+        self.result = None
+
+    def feed(self, samples):
+        self.buf.extend(samples)
+        while self.result is None and len(self.buf) >= self.BLOCK:
+            blk, self.buf = self.buf[:self.BLOCK], self.buf[self.BLOCK:]
+            self.blocks += 1
+            self._block(blk)
+        return self.result
+
+    def _block(self, x):
+        n = len(x)
+        e = sum(v * v for v in x)
+        if e / n < self.MIN_RMS ** 2:
+            kind = "quiet"
+        else:
+            p1, p2 = goertzel(x, 440), goertzel(x, 480)
+            frac = 2 * (p1 + p2) / (n * e)        # share of the energy in the two tones
+            both = min(p1, p2) > 0.15 * max(p1, p2)
+            kind = "tone" if frac > 0.7 and both else "sound" if frac < 0.4 else "mixed"
+        if kind == "tone":
+            self.ring_run += 1 + self.gap
+            self.gap = 0
+        elif self.ring_run and self.gap < self.GAP:
+            self.gap += 1
+        else:
+            self.ring_run = self.gap = 0
+        if kind == "sound":
+            self.voice += 1
+        if self.ring_run * 0.05 >= self.RING_S:
+            self.result = "ringback"
+        elif self.voice * 0.05 >= self.VOICE_S:
+            self.result = "voice"
+
+    def ms(self):
+        return int(self.blocks * 50)
+
+
+def rtp_payload(pkt):
+    """(payload type, payload) of an RTP packet, or None"""
+    if len(pkt) < 12 or pkt[0] >> 6 != 2:
+        return None
+    cc, ext, pt = pkt[0] & 0x0F, pkt[0] & 0x10, pkt[1] & 0x7F
+    off = 12 + 4 * cc
+    if ext and len(pkt) >= off + 4:
+        off += 4 + 4 * int.from_bytes(pkt[off + 2:off + 4], "big")
+    if pkt[0] & 0x20 and len(pkt) > off:
+        pkt = pkt[:len(pkt) - pkt[-1]]
+    return pt, pkt[off:]
+
+
+def local_media_ip():
+    ip = os.environ.get("FAS_TONE_IP", "")
+    if ip:
+        return ip
+    try:
+        for line in open(RTPENGINE_CONF):
+            m = re.match(r"\s*interface\s*=\s*(?:[^/\s]+/)?(\d+\.\d+\.\d+\.\d+)", line)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def listen_sdp(ip, port):
+    return ("v=0\r\no=fasguard 1 1 IN IP4 %s\r\ns=fasguard\r\nc=IN IP4 %s\r\nt=0 0\r\n"
+            "m=audio %d RTP/AVP 0 8\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=recvonly\r\n"
+            % (ip, ip, port))
+
+
+def listen_for_ringback(ng_addr, call_id, tag, window=None, ip=None):
+    """subscribe to the carrier leg's audio, listen, unsubscribe; returns 'kind|ms'"""
+    window = TONE_WINDOW_S if window is None else window
+    ip = ip or local_media_ip()
+    ng = Ng(ng_addr)
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind((ip, 0))
+    rx.settimeout(0.5)
+    sub = None
+    try:
+        r = ng.query_cmd({"command": "subscribe request", "call-id": call_id, "from-tag": tag})
+        if r.get("result") != "ok":
+            return "error|subscribe request: " + str(r.get("error-reason", r.get("result")))[:60]
+        sub = r.get("to-tag")
+        if not sub:
+            return "error|subscribe request: no to-tag (" + ",".join(sorted(r))[:50] + ")"
+        r = ng.query_cmd({"command": "subscribe answer", "call-id": call_id, "to-tag": sub,
+                          "sdp": listen_sdp(ip, rx.getsockname()[1])})
+        if r.get("result") != "ok":
+            return "error|subscribe answer: " + str(r.get("error-reason", r.get("result")))[:60]
+        det, end = ToneDetector(), time.monotonic() + window
+        while time.monotonic() < end:
+            try:
+                pkt = rx.recv(2048)
+            except socket.timeout:
+                continue
+            got = rtp_payload(pkt)
+            if not got or got[0] not in (0, 8):
+                continue
+            table = ULAW if got[0] == 0 else ALAW
+            if det.feed([table[b] for b in got[1]]):
+                return f"{det.result}|{det.ms()}"
+        return "silence|0" if det.blocks == 0 or det.result is None else f"{det.result}|{det.ms()}"
+    except (OSError, ValueError) as e:
+        return "error|" + str(e)[:60]
+    finally:
+        if sub:
+            try:
+                ng.query_cmd({"command": "unsubscribe", "call-id": call_id, "to-tag": sub})
+            except (OSError, ValueError):
+                pass
+        rx.close()
+
+
+def tone_session(call_id, tag):
+    res = listen_for_ringback(RTPENGINE_NG, call_id, tag)
+    r = subprocess.run([KAMCMD, "htable.sets", "fastres", "s:" + call_id, "s:" + res],
+                       capture_output=True, text=True, timeout=5)
+    print(f"fas_guard_feed: tone {call_id[:12]}: {res}"
+          + ("" if r.returncode == 0 else f" (kamcmd: {(r.stdout + r.stderr).strip()[:100]})"), flush=True)
+
+
+def tone_loop():
+    started = {}
+    while True:
+        now = time.monotonic()
+        try:
+            r = subprocess.run([KAMCMD, "htable.dump", "fastone"], capture_output=True, text=True, timeout=5)
+            for name, value in re.findall(r"name:\s*(.+?)\s*\n\s*value:\s*(.+?)\s*\n", r.stdout):
+                if name in started:
+                    continue
+                started[name] = now
+                tag = value.split("|", 1)[0]
+                threading.Thread(target=tone_session, args=(name, tag), daemon=True).start()
+        except Exception as e:
+            print(f"fas_guard_feed: fastone: {e}", file=sys.stderr, flush=True)
+        started = {k: t for k, t in started.items() if now - t < FORGET_S}
+        time.sleep(POLL_S)
+
+
 # ------------------------------------------------------------------ cert fetches
 def fetch_loop():
     labels, loaded = load_labels(), time.monotonic()
@@ -271,6 +475,7 @@ def main():
     loops = []
     if RTPENGINE_NG:
         loops.append(threading.Thread(target=rtp_loop, daemon=True, name="rtp"))
+        loops.append(threading.Thread(target=tone_loop, daemon=True, name="tone"))
         print(f"fas_guard_feed: polling rtpengine at {RTPENGINE_NG}", flush=True)
     if NGINX_LOG:
         loops.append(threading.Thread(target=fetch_loop, daemon=True, name="fetch"))
