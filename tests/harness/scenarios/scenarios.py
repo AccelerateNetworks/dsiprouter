@@ -261,11 +261,11 @@ TRIG, REQ, MEDIA = "Harness Trigger", "Harness Verifier", "Harness Media"
 
 
 def _fas_rule(rule, trigger, require="", wait=1000, mx=1, gwgroupid=0, network="ANY", action="retry_same",
-              answered_action="label", answered_wait=0, tone=0):
+              answered_action="label", answered_wait=0, tone=0, redial=0):
     sql("INSERT INTO dsip_lcr_fas_guard (rule, gwgroupid, network, trigger_label, require_label, wait_ms, "
-        "max_retries, action, answered_action, answered_wait_ms, tone_check, description) VALUES "
+        "max_retries, action, answered_action, answered_wait_ms, tone_check, redial, description) VALUES "
         f"('{rule}', {gwgroupid}, '{network}', '{trigger}', '{require}', {wait}, {mx}, '{action}', "
-        f"'{answered_action}', {answered_wait}, {tone}, 'harness')")
+        f"'{answered_action}', {answered_wait}, {tone}, {redial}, 'harness')")
 
 
 def _htable_value(S, table, key):
@@ -284,7 +284,7 @@ def _fas_bye_rows(call_id):
 
 
 def _fas_reload(S):
-    for t in ("fasgv", "fasgr", "fasgl", "fasgm", "fasgmip"):
+    for t in ("fasgv", "fasgr", "fasgl", "fasgm", "fasgmip", "fasgb"):
         S.rpc("htable.reload", t)
 
 
@@ -777,6 +777,127 @@ async def o28_fas_tone_gate_media_listen_only(S):
     finally:
         _fas_clean(S)
 
+
+async def _b2bua_alive(S):
+    for _ in range(40):
+        if _htable_value(S, "fasb2b", "alive"):
+            return True
+        await asyncio.sleep(0.25)
+    return False
+
+
+def _acc_callids(prefix):
+    rows = sql(f"SELECT callid, method, sip_code, sip_reason FROM acc WHERE callid LIKE '{prefix}%' ORDER BY id") or []
+    return rows
+
+
+async def _redial_flow(S, first, n, trigger_redial):
+    """a hairpinned call, answered by the first carrier; trigger_redial(cid) makes the
+    guard redial it; checks the PBX's call survives on the next carrier"""
+    S.check(await _b2bua_alive(S), "B2BUA heartbeat")
+    gwg = _gwgroup_of(S, first)
+    S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+    c = await S.ua.invite(pbx(S), S.uri(dst(n + 1)), OUT_CLI)
+    cid = c.d.call_id
+    r = await c.final(15)
+    if r is not None and r.code == 200:
+        await c.ack()
+    t1 = carriers_tried(S.ua, cid + "-fas1")
+    S.check(r is not None and r.code == 200 and len(t1) == 1 and t1[0][0] == first,
+            "hairpinned: the B2BUA's leg reached the first carrier and the PBX got its answer")
+    await trigger_redial(cid + "-fas1")
+    reinvite = None
+    end = time.monotonic() + 10
+    while time.monotonic() < end and reinvite is None:
+        try:
+            m = await asyncio.wait_for(c.d.events.get(), 0.5)
+            if getattr(m, "method", "") == "INVITE":
+                reinvite = m
+        except asyncio.TimeoutError:
+            pass
+    t2 = carriers_tried(S.ua, cid + "-fas2")
+    old = _callee_dialog(S, cid + "-fas1")
+    S.check(reinvite is not None, "the PBX was re-INVITEd onto the new leg")
+    S.check(len(t2) >= 1 and t2[-1][0] != first and t2[-1][2] == 200, "redialed to another carrier, which answered")
+    S.check(old is not None and old.ended, "the first carrier's leg was ended")
+    S.check(not c.d.ended, "the PBX's call is still up")
+    acc = _acc_callids(cid)
+    S.check(not any(a["callid"] == cid for a in acc), "no acc rows for the hairpinned leg itself")
+    S.check(any(a["callid"] == cid + "-fas2" and a["method"] == "INVITE" and a["sip_code"] == "200" for a in acc),
+            "the new carrier leg has its acc row")
+    b = await c.bye()
+    await asyncio.sleep(1.0)
+    new = _callee_dialog(S, cid + "-fas2")
+    S.check(b is not None and b.code == 200 and new is not None and new.ended, "the PBX's BYE ends the new leg")
+    S.note(f"first={first} gwg={gwg} t1={t1} t2={t2} log={_fas_log(cid + '-fas1')}")
+
+
+async def o29_fas_b2bua_redial_answered(S):
+    # a redial rule on the first carrier's group: the call goes through the B2BUA; once
+    # answered, the trigger looked it up and the required fetcher did not within the
+    # answered wait -> the B2BUA ends that leg and dials the next carrier; the PBX stays
+    first = await _first_carrier(S, dst(46))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=30000, mx=0, gwgroupid=_gwgroup_of(S, first), answered_wait=1500, redial=1)
+    _fas_reload(S)
+    try:
+        async def trig(bcid):
+            await _fas_fetched(S, bcid, [TRIG])
+        await _redial_flow(S, first, 47, trig)
+        log = sql("SELECT action, detail FROM dsip_lcr_fas_guard_log WHERE call_id LIKE '%-fas1' ORDER BY id DESC LIMIT 1") or []
+        S.check(log and log[0]["detail"].endswith("; redialed"), "decision labelled 'redialed'")
+    finally:
+        _fas_clean(S)
+
+
+async def o30_fas_b2bua_redial_on_fake_ringback(S):
+    # tone_check + redial: the listener's "ringback" verdict on the answered leg redials
+    first = await _first_carrier(S, dst(49))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=30000, mx=0, gwgroupid=_gwgroup_of(S, first), answered_wait=60000,
+              tone=1, redial=1)
+    _fas_reload(S)
+    try:
+        async def trig(bcid):
+            await _fas_fetched(S, bcid, [TRIG])
+            for _ in range(20):
+                if _htable_value(S, "fastone", bcid):
+                    break
+                await asyncio.sleep(0.2)
+            S.check(bool(_htable_value(S, "fastone", bcid)), "listening gate open on the B2BUA's leg")
+            S.rpc("htable.sets", "fastres", "s:" + bcid, "s:ringback|1500")
+        await _redial_flow(S, first, 50, trig)
+        log = sql("SELECT detail FROM dsip_lcr_fas_guard_log WHERE detail LIKE 'fake ringback%' ORDER BY id DESC LIMIT 1") or []
+        S.check(log and log[0]["detail"].endswith("; redialed"), "fake ringback labelled and redialed")
+    finally:
+        _fas_clean(S)
+
+
+async def o31_fas_b2bua_down_routes_direct(S):
+    # no heartbeat (B2BUA paused, its 'alive' entry gone): the call is routed directly
+    first = await _first_carrier(S, dst(52))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=30000, mx=0, gwgroupid=_gwgroup_of(S, first), answered_wait=1500, redial=1)
+    _fas_reload(S)
+    pid = int(open("/run/sipharness/b2bua.pid").read().strip())
+    os.kill(pid, 19)                    # SIGSTOP
+    try:
+        S.rpc("htable.delete", "fasb2b", "alive")
+        S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+        c, r = await S.call(pbx(S), dst(53), OUT_CLI, answer_hold=0.5, final_timeout=15)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check(len(carriers_tried(S.ua, c.d.call_id)) == 1 and carriers_tried(S.ua, c.d.call_id + "-fas1") == [],
+                "routed directly, not through the B2BUA")
+    finally:
+        os.kill(pid, 18)                # SIGCONT
+        _fas_clean(S)
+
 async def o10_no_route_503(S):
     # an LCR match pointing at a dr group with no rules (as at startup, before
     # drouting has its data): the PBX gets 503 so it can fail over, and the
@@ -949,6 +1070,9 @@ SCENARIOS = [
     ("o26_fas_answered_verified_stays_up", o26_fas_answered_verified_stays_up, {"role": "lcr"}),
     ("o27_fas_tone_gate_late_lookup_ringback_label", o27_fas_tone_gate_late_lookup_ringback_label, {"role": "lcr"}),
     ("o28_fas_tone_gate_media_listen_only", o28_fas_tone_gate_media_listen_only, {"role": "lcr"}),
+    ("o29_fas_b2bua_redial_answered", o29_fas_b2bua_redial_answered, {"role": "lcr"}),
+    ("o30_fas_b2bua_redial_on_fake_ringback", o30_fas_b2bua_redial_on_fake_ringback, {"role": "lcr"}),
+    ("o31_fas_b2bua_down_routes_direct", o31_fas_b2bua_down_routes_direct, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),

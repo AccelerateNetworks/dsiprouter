@@ -42,8 +42,9 @@ cleanup() {
     "$H/lib/kam.sh" stop
     [[ -f $RUN/runner.pid ]] && kill "$(cat $RUN/runner.pid)" 2>/dev/null
     [[ -f $RUN/stubs.pid ]] && kill "$(cat $RUN/stubs.pid)" 2>/dev/null
+    [[ -f $RUN/b2bua.pid ]] && kill "$(cat $RUN/b2bua.pid)" 2>/dev/null
     if [[ -f $RUN/tcpdump.pid ]]; then kill -INT "$(cat $RUN/tcpdump.pid)" 2>/dev/null; sleep 1; fi
-    rm -f $RUN/runner.pid $RUN/stubs.pid $RUN/tcpdump.pid
+    rm -f $RUN/runner.pid $RUN/stubs.pid $RUN/tcpdump.pid $RUN/b2bua.pid
     "$H/lib/netns.sh" down
     "$H/labdb.sh" stop
 }
@@ -103,6 +104,14 @@ for _ in $(seq 1 120); do
 done
 "$H/lib/kam.sh" rpc core.uptime >/dev/null 2>&1 || { log "kamailio did not come up"; exit 1; }
 sleep 3
+# the FAS guard B2BUA (scripts/fas_b2bua.py from the config's repo, copied to py/), if present
+if [[ -f $H/py/fas_b2bua.py ]]; then
+    log "fas_b2bua"
+    setsid ip netns exec $NS env FAS_B2BUA_KAMCMD="$H/lib/kam.sh rpc" python3 -I "$H/py/fas_b2bua.py" \
+        </dev/null >"$OUT/fas_b2bua.log" 2>&1 &
+    echo $! > $RUN/b2bua.pid
+    sleep 1.5
+fi
 
 log "scenarios"
 set +e
