@@ -1128,6 +1128,33 @@ async def i12_didrep_dno_blocked_603(S):
         S.rpc("cfg.sets", "did_reputation", "redress_url", "")
 
 
+async def i16_didrep_spam_blocks_real_subscribers_only(S):
+    # spam_action 2: a spam caller ID is declined (603+, redress URL) on a call to a
+    # real subscriber, but a call to a number on unassigned_numbers (the Rule 67
+    # canary) goes through and is only logged
+    did, = S.need("IN_DID")
+    key = did.lstrip("+")
+    S.didrep(**{_rep_key(66): {"verdict": "spam"}, _rep_key(67): {"verdict": "spam"}})
+    S.uas("pbx", ["answer"])
+    S.rpc("cfg.sets", "did_reputation", "redress_url", REDRESS)
+    S.rpc("cfg.seti", "did_reputation", "spam_action", "2")
+    try:
+        c, r = await S.call(BULKVS, did, cli(66), final_timeout=10)
+        S.check(r is not None and r.code == 603, "spam caller to a real subscriber: 603")
+        reason = (r.get("Reason") or "") if r is not None else ""
+        S.check(REDRESS in reason, "Reason carries the redress URL")
+        sql(f"INSERT IGNORE INTO unassigned_numbers (e164, notes) VALUES ('{key}', 'harness i16')")
+        S.rpc("htable.reload", "unassigned_numbers")
+        c2, r2 = await S.call(BULKVS, did, cli(67), final_timeout=10, answer_hold=0.5)
+        S.check(r2 is not None and r2.code == 200, "spam caller to an unassigned number: answered")
+        S.note(f"subscriber={r.code if r else None} unassigned={r2.code if r2 else None}")
+    finally:
+        sql(f"DELETE FROM unassigned_numbers WHERE e164 = '{key}' AND notes = 'harness i16'")
+        S.rpc("htable.reload", "unassigned_numbers")
+        S.rpc("cfg.seti", "did_reputation", "spam_action", "1")
+        S.rpc("cfg.sets", "did_reputation", "redress_url", "")
+
+
 async def i13_didrep_lookup_timeout_fails_open(S):
     # the lookup service is slower than lookup_timeout_ms: the call goes through
     did, = S.need("IN_DID")
@@ -1235,5 +1262,6 @@ SCENARIOS = [
     ("i13_didrep_lookup_timeout_fails_open", i13_didrep_lookup_timeout_fails_open, {"role": "sbc"}),
     ("i14_didrep_allowlisted_never_blocked", i14_didrep_allowlisted_never_blocked, {"role": "sbc"}),
     ("i15_didrep_cancel_during_lookup", i15_didrep_cancel_during_lookup, {"role": "sbc"}),
+    ("i16_didrep_spam_blocks_real_subscribers_only", i16_didrep_spam_blocks_real_subscribers_only, {"role": "sbc"}),
     ("k01_options_keepalives", k01_options_keepalives, {"role": "both"}),
 ]
