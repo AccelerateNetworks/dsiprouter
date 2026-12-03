@@ -409,6 +409,31 @@ class ProtectedNumberDowngradeDeclines(unittest.TestCase):
         self.assertIn('$var(fr_code) = 503;', rule_a)
 
 
+class AccTimestampsFromTransactionAvps(unittest.TestCase):
+    """acc wrote '' for a dlg_var the writing process could not see, and the
+    NOT NULL INT invite_ts/ring_ts columns rejected the whole row."""
+
+    def test_db_extra_reads_avps(self):
+        with open(os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')) as f:
+            cfg = f.read()
+        i = cfg.index('modparam("acc", "db_extra"')
+        extra = cfg[i:cfg.index(')', cfg.index('x_ai_call_id', i))]
+        self.assertIn('invite_ts=$avp(acc_its)', extra)
+        self.assertIn('ring_ts=$avp(acc_rts)', extra)
+        self.assertNotIn('$dlg_var(invite_ts)', extra)
+
+    def test_sync_defaults_to_zero_and_runs_where_values_change(self):
+        for role in ('LCR', 'SBC'):
+            c = preprocess_roles(CFG, role)
+            sync = extract_route(c, 'ACC_TS_SYNC')
+            self.assertIn('$avp(acc_its) = 0;', sync)
+            self.assertIn('$avp(acc_rts) = 0;', sync)
+            self.assertIn('route(ACC_TS_SYNC);', extract_route(c, 'RELAY'))
+            reply = extract_route(c, 'MANAGE_REPLY')
+            j = reply.index('pv_printf("$dlg_var(ring_ts)", "$TS");')
+            self.assertIn('route(ACC_TS_SYNC);', reply[j:j + 120])
+
+
 class SiptraceSendSocket(unittest.TestCase):
     def test_hep_send_socket_is_opt_in(self):
         with open(os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')) as f:
