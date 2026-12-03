@@ -42,9 +42,9 @@ CREATE TABLE IF NOT EXISTS `carrier_call_media` (
 
   `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
   `call_uuid` varchar(255) NOT NULL COMMENT 'SIP Call-ID',
-  `media_ip` varchar(1024) DEFAULT NULL COMMENT 'Comma-separated media IPs observed during the call',
-  `actual_rtp_ip` varchar(64) DEFAULT NULL,
+  `media_ip` varchar(1024) DEFAULT NULL,
   `created` datetime NOT NULL DEFAULT current_timestamp(),
+  `actual_rtp_ip` varchar(64) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_call_uuid` (`call_uuid`),
   KEY `idx_created` (`created`)
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS `dsip_call_recordings` (
   `matched_at` datetime NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`call_id`),
   KEY `dsip_peer_ts` (`matched_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Resolved link from a kamailio call_id to its FusionPBX (host.example.net)\n                 call recording in DigitalOcean Spaces, via fusionpbx_recording_match.py.\n                 Only ~30-40% of calls have a row -- recording is opt-in per user/extension\n                 on pbx, disclosed to both parties. Audio never touches this box; only the\n                 Spaces object key is stored, and presigned GET URLs are generated on demand.';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Resolved link from a kamailio call_id to its FusionPBX (pbx.example.net)\n                 call recording in DigitalOcean Spaces, via fusionpbx_recording_match.py.\n                 Only ~30-40% of calls have a row -- recording is opt-in per user/extension\n                 on pbx, disclosed to both parties. Audio never touches this box; only the\n                 Spaces object key is stored, and presigned GET URLs are generated on demand.';
 
 CREATE TABLE IF NOT EXISTS `dsip_carrier_billing_terms` (
 
@@ -215,6 +215,16 @@ CREATE TABLE IF NOT EXISTS `dsip_did_reputation_cache` (
   KEY `idx_looked_up_at` (`looked_up_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
+CREATE TABLE IF NOT EXISTS `dsip_did_reputation_outbound_alert` (
+
+  `orig_tn` varchar(20) NOT NULL,
+  `gwgroupid` varchar(10) NOT NULL,
+  `risk` varchar(16) NOT NULL,
+  `detail` varchar(255) NOT NULL DEFAULT '',
+  `alerted_at` datetime NOT NULL,
+  PRIMARY KEY (`orig_tn`,`gwgroupid`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Outbound caller IDs already reported to a customer trunk as flagged by CallerAPI (gui/modules/ocnfraud/outbound_alert.py)';
+
 CREATE TABLE IF NOT EXISTS `dsip_fas_email_contacts` (
 
   `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
@@ -310,14 +320,55 @@ CREATE TABLE IF NOT EXISTS `dsip_lcr_carriers` (
   UNIQUE KEY `uq_lcr_carrier_name` (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
+CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard` (
+
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `rule` enum('verifier','media') NOT NULL,
+  `gwgroupid` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'carrier gateway group (dr_gw_lists.id); 0 = every carrier',
+  `network` varchar(8) NOT NULL DEFAULT 'ANY' COMMENT 'verifier: TMO, VZW, ATT, OTHER or ANY',
+  `trigger_label` varchar(128) NOT NULL COMMENT 'verifier: dsip_asn_overrides label; media: dsip_media_ip_labels label without its trailing ?',
+  `require_label` varchar(128) NOT NULL DEFAULT '' COMMENT 'verifier: dsip_asn_overrides label that must also have fetched; empty = none',
+  `wait_ms` int(10) unsigned NOT NULL DEFAULT 4000 COMMENT 'verifier: how long after signing require_label has to fetch',
+  `max_retries` tinyint(3) unsigned NOT NULL DEFAULT 1 COMMENT 'same-gateway retries per call',
+  `action` enum('retry_same','next_carrier') NOT NULL DEFAULT 'retry_same' COMMENT 'after abandoning: the same gateway again, or the next carrier',
+  `answered_action` enum('label','hangup') NOT NULL DEFAULT 'label' COMMENT 'verifier: an answered call the rule fires on is labelled, or hung up',
+  `answered_wait_ms` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'verifier: wait for an answered call (0 = wait_ms)',
+  `tone_check` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'listen for fake ringback on answered calls the rule matches',
+  `redial` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'redial answered calls the rule fires on through the B2BUA (answered_action when not hairpinned)',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `description` varchar(255) NOT NULL DEFAULT '',
+  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_fas_guard` (`rule`,`gwgroupid`,`network`,`trigger_label`,`require_label`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='FAS guard rules: abandon and retry on the same gateway';
+
+CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard_log` (
+
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+  `call_id` varchar(255) NOT NULL,
+  `token` char(10) NOT NULL DEFAULT '' COMMENT 'cert-URL token of the attempt (dsip_stirshaken_verification.token)',
+  `carrier` varchar(64) NOT NULL DEFAULT '',
+  `gwid` int(10) unsigned NOT NULL DEFAULT 0,
+  `network` varchar(8) NOT NULL DEFAULT '',
+  `rule_id` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'dsip_lcr_fas_guard.id',
+  `rule` enum('verifier','media') NOT NULL,
+  `detail` varchar(255) NOT NULL DEFAULT '',
+  `action` enum('retried','answered','limit') NOT NULL COMMENT 'retried: cancelled and sent again; answered: matched after answer; limit: max_retries used',
+  `attempt` tinyint(3) unsigned NOT NULL DEFAULT 0 COMMENT '0 = the first attempt on this gateway',
+  PRIMARY KEY (`id`),
+  KEY `idx_fas_guard_log_call` (`call_id`),
+  KEY `idx_fas_guard_log_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='FAS guard decisions, written as they happen';
+
 CREATE TABLE IF NOT EXISTS `dsip_lcr_lrn_cache` (
 
   `tn` varchar(20) NOT NULL,
   `lrn` varchar(20) NOT NULL,
   `ocn` varchar(16) NOT NULL DEFAULT '',
-  `spid` varchar(16) NOT NULL DEFAULT '',
   `lata` varchar(16) NOT NULL DEFAULT '',
   `cached_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  `spid` varchar(16) NOT NULL DEFAULT '',
   PRIMARY KEY (`tn`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
@@ -412,6 +463,19 @@ CREATE TABLE IF NOT EXISTS `dsip_lcr_rateinfo` (
   PRIMARY KEY (`pattern`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
+CREATE TABLE IF NOT EXISTS `dsip_lcr_ring_guard` (
+
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `gwgroupid` int(10) unsigned NOT NULL COMMENT 'carrier gateway group (dr_gw_lists.id)',
+  `network` varchar(8) NOT NULL DEFAULT 'ANY' COMMENT 'TMO, VZW, ATT or ANY',
+  `timeout_ms` int(10) unsigned NOT NULL DEFAULT 8000 COMMENT 'no 180/183 within this -> next carrier',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `description` varchar(255) NOT NULL DEFAULT '',
+  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_ring_guard` (`gwgroupid`,`network`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Ring guard: short first-ring timer per carrier gwgroup and terminating network';
+
 CREATE TABLE IF NOT EXISTS `dsip_lcr_settings` (
 
   `setting_key` varchar(64) NOT NULL,
@@ -490,57 +554,6 @@ CREATE TABLE IF NOT EXISTS `dsip_media_ip_quality` (
   KEY `dsip_peer_ts` (`updated_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Rolling 7-day call-outcome stats per actual_rtp_ip, independent of which LCR carrier nominally routed the call -- catches a shared bad downstream leg that dsip_lcr_carrier_quality (keyed by lrn+carrier_id) dilutes across multiple carriers. See media_ip_quality_monitor.py.';
 
-CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard` (
-  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
-  `rule` enum('verifier','media') NOT NULL,
-  `gwgroupid` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'carrier gateway group (dr_gw_lists.id); 0 = every carrier',
-  `network` varchar(8) NOT NULL DEFAULT 'ANY' COMMENT 'verifier: TMO, VZW, ATT, OTHER or ANY',
-  `trigger_label` varchar(128) NOT NULL COMMENT 'verifier: dsip_asn_overrides label; media: dsip_media_ip_labels label without its trailing ?',
-  `require_label` varchar(128) NOT NULL DEFAULT '' COMMENT 'verifier: dsip_asn_overrides label that must also have fetched; empty = none',
-  `wait_ms` int(10) unsigned NOT NULL DEFAULT 4000 COMMENT 'verifier: how long after signing require_label has to fetch',
-  `max_retries` tinyint(3) unsigned NOT NULL DEFAULT 1 COMMENT 'attempts the guard may abandon per call (0 = label only)',
-  `action` enum('retry_same','next_carrier') NOT NULL DEFAULT 'retry_same' COMMENT 'after abandoning: the same gateway again, or the next carrier',
-  `answered_action` enum('label','hangup') NOT NULL DEFAULT 'label' COMMENT 'verifier: an answered call the rule fires on is labelled, or hung up',
-  `answered_wait_ms` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'verifier: wait for an answered call (0 = wait_ms)',
-  `tone_check` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'listen for fake ringback on answered calls the rule matches',
-  `redial` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'redial answered calls the rule fires on through the B2BUA (answered_action when not hairpinned)',
-  `enabled` tinyint(1) NOT NULL DEFAULT 1,
-  `description` varchar(255) NOT NULL DEFAULT '',
-  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_fas_guard` (`rule`,`gwgroupid`,`network`,`trigger_label`,`require_label`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='FAS guard rules: abandon and retry on the same gateway';
-
-CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard_log` (
-  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-  `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
-  `call_id` varchar(255) NOT NULL,
-  `token` char(10) NOT NULL DEFAULT '' COMMENT 'cert-URL token of the attempt (dsip_stirshaken_verification.token)',
-  `carrier` varchar(64) NOT NULL DEFAULT '',
-  `gwid` int(10) unsigned NOT NULL DEFAULT 0,
-  `network` varchar(8) NOT NULL DEFAULT '',
-  `rule_id` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'dsip_lcr_fas_guard.id',
-  `rule` enum('verifier','media') NOT NULL,
-  `detail` varchar(255) NOT NULL DEFAULT '',
-  `action` enum('retried','answered','limit') NOT NULL COMMENT 'retried: cancelled and sent again; answered: matched after answer; limit: max_retries used',
-  `attempt` tinyint(3) unsigned NOT NULL DEFAULT 0 COMMENT '0 = the first attempt on this gateway',
-  PRIMARY KEY (`id`),
-  KEY `idx_fas_guard_log_call` (`call_id`),
-  KEY `idx_fas_guard_log_created` (`created_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='FAS guard decisions, written as they happen';
-
-CREATE TABLE IF NOT EXISTS `dsip_lcr_ring_guard` (
-  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
-  `gwgroupid` int(10) unsigned NOT NULL COMMENT 'carrier gateway group (dr_gw_lists.id)',
-  `network` varchar(8) NOT NULL DEFAULT 'ANY' COMMENT 'TMO, VZW, ATT or ANY',
-  `timeout_ms` int(10) unsigned NOT NULL DEFAULT 8000 COMMENT 'no 180/183 within this -> next carrier',
-  `enabled` tinyint(1) NOT NULL DEFAULT 1,
-  `description` varchar(255) NOT NULL DEFAULT '',
-  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_ring_guard` (`gwgroupid`,`network`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Ring guard: short first-ring timer per carrier gwgroup and terminating network';
-
 CREATE TABLE IF NOT EXISTS `dsip_npanxx_carrier` (
 
   `npanxx` char(6) NOT NULL COMMENT 'NPA-NXX (first 6 digits of ported-to number)',
@@ -561,6 +574,26 @@ CREATE TABLE IF NOT EXISTS `dsip_ocn_cert_map` (
   `value_type` varchar(64) NOT NULL DEFAULT '0',
   PRIMARY KEY (`x5u`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+
+CREATE TABLE IF NOT EXISTS `dsip_redress_requests` (
+
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `phone_number` varchar(20) NOT NULL,
+  `name` varchar(128) NOT NULL DEFAULT '',
+  `email` varchar(254) NOT NULL,
+  `callback` varchar(32) NOT NULL DEFAULT '',
+  `called_number` varchar(32) NOT NULL DEFAULT '',
+  `call_time` varchar(64) NOT NULL DEFAULT '',
+  `ref_id` varchar(32) NOT NULL DEFAULT '',
+  `message` text NOT NULL,
+  `src_ip` varchar(64) NOT NULL DEFAULT '',
+  `user_agent` varchar(255) NOT NULL DEFAULT '',
+  `notified` tinyint(1) NOT NULL DEFAULT 0,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_rr_phone` (`phone_number`,`created_at`),
+  KEY `idx_rr_ip` (`src_ip`,`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Public redress requests for blocked calls (gui/modules/redress/routes.py)';
 
 CREATE TABLE IF NOT EXISTS `dsip_shaken_log` (
 
@@ -585,6 +618,15 @@ CREATE TABLE IF NOT EXISTS `dsip_shaken_log` (
   KEY `idx_created` (`created`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
+CREATE TABLE IF NOT EXISTS `dsip_sip_scanner_block` (
+
+  `ip_addr` varchar(45) NOT NULL,
+  `label` varchar(128) NOT NULL,
+  `reason` varchar(255) NOT NULL DEFAULT '',
+  `added_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`ip_addr`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='SIP scanner addresses dropped by the firewall (scripts/sip_scanner_block.py)';
+
 CREATE TABLE IF NOT EXISTS `dsip_stirshaken_fetches` (
 
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
@@ -594,7 +636,7 @@ CREATE TABLE IF NOT EXISTS `dsip_stirshaken_fetches` (
   `fetch_ua` text DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_token_fetch_at` (`token`,`fetch_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Every individual STIR/SHAKEN cert fetch event (one row per token+timestamp+IP); dsip_stirshaken_verification.fetch_count is an aggregate recomputed from this table, not incremented in place -- a naive GREATEST()-based counter undercounted fetches more than one ingest window apart.';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Every individual STIR/SHAKEN cert fetch event; dsip_stirshaken_verification.fetch_count is recomputed from a COUNT() over this table. Surrogate id PK (not a natural key on token+fetch_at+fetch_ip) because the ingest script now tracks a byte offset per log file and never re-reads a line, so it does not need content-based dedup -- two genuinely separate same-IP requests in the same millisecond would otherwise collide.';
 
 CREATE TABLE IF NOT EXISTS `dsip_stirshaken_route_profile` (
 
@@ -880,16 +922,8 @@ CREATE TABLE IF NOT EXISTS `unassigned_numbers` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
 -- --------------------------------------------------------------- columns
-ALTER TABLE `dsip_lcr_fas_guard`
-  ADD COLUMN IF NOT EXISTS `action` enum('retry_same','next_carrier') NOT NULL DEFAULT 'retry_same' COMMENT 'after abandoning: the same gateway again, or the next carrier',
-  ADD COLUMN IF NOT EXISTS `answered_action` enum('label','hangup') NOT NULL DEFAULT 'label' COMMENT 'verifier: an answered call the rule fires on is labelled, or hung up',
-  ADD COLUMN IF NOT EXISTS `answered_wait_ms` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'verifier: wait for an answered call (0 = wait_ms)',
-  ADD COLUMN IF NOT EXISTS `tone_check` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'listen for fake ringback on answered calls the rule matches',
-  ADD COLUMN IF NOT EXISTS `redial` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'redial answered calls the rule fires on through the B2BUA (answered_action when not hairpinned)',
-  ALGORITHM=INSTANT;
-
-
 ALTER TABLE `acc`
+  ADD COLUMN IF NOT EXISTS `x_ai_call_id` varchar(64) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS `media_ip` varchar(255) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS `lrn` varchar(20) NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS `lata` varchar(10) NOT NULL DEFAULT '',
@@ -897,7 +931,6 @@ ALTER TABLE `acc`
   ADD COLUMN IF NOT EXISTS `lcr_ocn` varchar(10) NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS `invite_ts` int(11) NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS `ring_ts` int(11) NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS `x_ai_call_id` varchar(64) DEFAULT NULL,
   ALGORITHM=INSTANT;
 
 ALTER TABLE `cdrs`
@@ -922,9 +955,32 @@ ALTER TABLE `missed_calls`
   ADD COLUMN IF NOT EXISTS `src_gwgroupid` varchar(10) NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS `dst_gwgroupid` varchar(10) NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS `x_ai_call_id` varchar(64) DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `media_ip` varchar(255) DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `lrn` varchar(20) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lata` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lcr_carrier` varchar(64) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `lcr_ocn` varchar(10) NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `invite_ts` int(11) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS `ring_ts` int(11) NOT NULL DEFAULT 0,
   ALGORITHM=INSTANT;
 
 -- ----------------------------------------------------------------- views
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_b` AS select concat(ifnull(`g`.`gwid`,0),':',`r`.`network`) AS `scope_key`,'1' AS `redial` from ((`dsip_lcr_fas_guard` `r` left join `dr_gw_lists` `l` on(`l`.`id` = `r`.`gwgroupid`)) left join `dr_gateways` `g` on(find_in_set(`g`.`gwid`,`l`.`gwlist`) > 0)) where `r`.`rule` = 'verifier' and `r`.`enabled` = 1 and `r`.`redial` = 1 and (`r`.`gwgroupid` = 0 or `g`.`gwid` is not null) group by concat(ifnull(`g`.`gwid`,0),':',`r`.`network`);
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_labels` AS select cast(crc32(`x`.`label`) as char charset utf8mb3) AS `code`,`x`.`label` AS `label`,max(`x`.`trig`) AS `trig` from (select `dsip_lcr_fas_guard`.`trigger_label` AS `label`,1 AS `trig` from `dsip_lcr_fas_guard` where `dsip_lcr_fas_guard`.`rule` = 'verifier' and `dsip_lcr_fas_guard`.`enabled` = 1 union all select `dsip_lcr_fas_guard`.`require_label` AS `require_label`,0 AS `0` from `dsip_lcr_fas_guard` where `dsip_lcr_fas_guard`.`rule` = 'verifier' and `dsip_lcr_fas_guard`.`enabled` = 1 and `dsip_lcr_fas_guard`.`require_label` <> '') `x` group by `x`.`label`;
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_m` AS select concat(ifnull(`g`.`gwid`,0),':',`r`.`trigger_label`) AS `scope_key`,concat(min(`r`.`id`),':',min(`r`.`max_retries`),':',min(`r`.`action`),':',max(`r`.`tone_check`),':',max(`r`.`redial`)) AS `rule_val` from ((`dsip_lcr_fas_guard` `r` left join `dr_gw_lists` `l` on(`l`.`id` = `r`.`gwgroupid`)) left join `dr_gateways` `g` on(find_in_set(`g`.`gwid`,`l`.`gwlist`) > 0)) where `r`.`rule` = 'media' and `r`.`enabled` = 1 and (`r`.`gwgroupid` = 0 or `g`.`gwid` is not null) group by concat(ifnull(`g`.`gwid`,0),':',`r`.`trigger_label`);
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_mip` AS select case when `l`.`ip_addr`  not like '%/%' then `l`.`ip_addr` when `l`.`ip_addr` like '%/24' then concat(substring_index(`l`.`ip_addr`,'.',3),'.') else concat(substring_index(`l`.`ip_addr`,'.',2),'.') end AS `ip_key`,max(`r`.`trigger_label`) AS `label` from (`dsip_media_ip_labels` `l` join `dsip_lcr_fas_guard` `r` on(`r`.`rule` = 'media' and `r`.`enabled` = 1 and `r`.`trigger_label` = trim(trailing '?' from `l`.`label`))) where `l`.`ip_addr`  not like '%:%' and (`l`.`ip_addr`  not like '%/%' or `l`.`ip_addr` like '%/24' or `l`.`ip_addr` like '%/16') group by case when `l`.`ip_addr`  not like '%/%' then `l`.`ip_addr` when `l`.`ip_addr` like '%/24' then concat(substring_index(`l`.`ip_addr`,'.',3),'.') else concat(substring_index(`l`.`ip_addr`,'.',2),'.') end;
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_r` AS select cast(`dsip_lcr_fas_guard`.`id` as char charset utf8mb3) AS `rule_id`,concat(crc32(`dsip_lcr_fas_guard`.`trigger_label`),':',if(`dsip_lcr_fas_guard`.`require_label` = '',0,crc32(`dsip_lcr_fas_guard`.`require_label`)),':',`dsip_lcr_fas_guard`.`wait_ms`,':',`dsip_lcr_fas_guard`.`max_retries`,':',`dsip_lcr_fas_guard`.`action`,':',`dsip_lcr_fas_guard`.`answered_action`,':',if(`dsip_lcr_fas_guard`.`answered_wait_ms` > 0,`dsip_lcr_fas_guard`.`answered_wait_ms`,`dsip_lcr_fas_guard`.`wait_ms`),':',`dsip_lcr_fas_guard`.`tone_check`,':',`dsip_lcr_fas_guard`.`redial`) AS `rule_val` from `dsip_lcr_fas_guard` where `dsip_lcr_fas_guard`.`rule` = 'verifier' and `dsip_lcr_fas_guard`.`enabled` = 1;
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_v` AS select concat(ifnull(`g`.`gwid`,0),':',`r`.`network`) AS `scope_key`,group_concat(`r`.`id` order by `r`.`id` ASC separator ',') AS `rule_ids` from ((`dsip_lcr_fas_guard` `r` left join `dr_gw_lists` `l` on(`l`.`id` = `r`.`gwgroupid`)) left join `dr_gateways` `g` on(find_in_set(`g`.`gwid`,`l`.`gwlist`) > 0)) where `r`.`rule` = 'verifier' and `r`.`enabled` = 1 and (`r`.`gwgroupid` = 0 or `g`.`gwid` is not null) group by concat(ifnull(`g`.`gwid`,0),':',`r`.`network`);
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_ring_guard_h` AS select concat(`g`.`gwid`,':',`r`.`network`) AS `guard_key`,cast(min(`r`.`timeout_ms`) as char charset utf8mb3) AS `timeout_ms` from ((`dsip_lcr_ring_guard` `r` join `dr_gw_lists` `l` on(`l`.`id` = `r`.`gwgroupid`)) join `dr_gateways` `g` on(find_in_set(`g`.`gwid`,`l`.`gwlist`) > 0)) where `r`.`enabled` = 1 and `r`.`timeout_ms` > 0 group by `g`.`gwid`,`r`.`network`;
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_ring_guard_ocn` AS select `x`.`ocn` AS `ocn`,case when `x`.`company` regexp 'T-MOBILE|OMNIPOINT|METROPCS|SPRINT|VOICESTREAM|POWERTEL' then 'TMO' when `x`.`company` regexp 'CINGULAR|AT&T' then 'ATT' else 'VZW' end AS `network` from (select `dsip_npanxx_carrier`.`ocn` AS `ocn`,ucase(max(`dsip_npanxx_carrier`.`company`)) AS `company` from `dsip_npanxx_carrier` where `dsip_npanxx_carrier`.`ocn` <> '' group by `dsip_npanxx_carrier`.`ocn`) `x` where `x`.`company` regexp 'T-MOBILE|OMNIPOINT|METROPCS|SPRINT|VOICESTREAM|POWERTEL|CINGULAR|AT&T|VERIZON|CELLCO';
+
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lrn_class_map` AS select `dsip_lrn_cache`.`orig_tn` AS `orig_tn`,case when `dsip_lrn_cache`.`lec_type` = 'IPES' then 'IPES' when `dsip_lrn_cache`.`ocn_code` = '' then 'UNALLOC' else `dsip_lrn_cache`.`lec_type` end AS `lrn_class` from `dsip_lrn_cache` where `dsip_lrn_cache`.`dip_error` = '';
 
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lrn_ocn_block_map` AS select `dsip_lrn_ocn_blocklist`.`ocn_code` AS `ocn_code`,`dsip_lrn_ocn_blocklist`.`carrier_group` AS `carrier_group` from `dsip_lrn_ocn_blocklist` where `dsip_lrn_ocn_blocklist`.`enforce` = 1 and `dsip_lrn_ocn_blocklist`.`never_block` = 0;
@@ -944,15 +1000,6 @@ CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_trunk_limits_h` AS select `
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `ocn_dedup_cdrs` AS select `c`.`cdr_id` AS `cdr_id`,`c`.`src_username` AS `src_username`,`c`.`src_domain` AS `src_domain`,`c`.`dst_username` AS `dst_username`,`c`.`dst_domain` AS `dst_domain`,`c`.`dst_ousername` AS `dst_ousername`,`c`.`call_start_time` AS `call_start_time`,`c`.`duration` AS `duration`,`c`.`sip_call_id` AS `sip_call_id`,`c`.`sip_from_tag` AS `sip_from_tag`,`c`.`sip_to_tag` AS `sip_to_tag`,`c`.`src_ip` AS `src_ip`,`c`.`cost` AS `cost`,`c`.`rated` AS `rated`,`c`.`created` AS `created`,`c`.`calltype` AS `calltype`,`c`.`fraud` AS `fraud`,`c`.`src_gwgroupid` AS `src_gwgroupid`,`c`.`dst_gwgroupid` AS `dst_gwgroupid` from (`cdrs` `c` join (select `cdrs`.`sip_call_id` AS `sip_call_id`,coalesce(max(case when `cdrs`.`calltype` <> '' then `cdrs`.`cdr_id` end),max(`cdrs`.`cdr_id`)) AS `pick_cdr_id` from `cdrs` group by `cdrs`.`sip_call_id`) `latest` on(`latest`.`pick_cdr_id` = `c`.`cdr_id`));
 
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `ocn_dedup_cdrs_full_live` AS select `c`.`sip_call_id` AS `sip_call_id`,`c`.`call_start_time` AS `call_start_time`,`c`.`duration` AS `duration`,`c`.`dst_username` AS `dst_username`,0 AS `is_missed` from `ocn_dedup_cdrs` `c` union all select `mc`.`callid` AS `sip_call_id`,`mc`.`time` AS `call_start_time`,0 AS `duration`,coalesce(case when `mc`.`sip_reason` like 'RULE67_ONVOY_MISMATCH:%' or `mc`.`sip_reason` like 'Route Advance%' then '+12065550100' end,`s`.`dest_tn`) AS `dst_username`,1 AS `is_missed` from (`missed_calls` `mc` left join `dsip_shaken_log` `s` on(`s`.`callid` = `mc`.`callid`)) union all select `s`.`callid` AS `sip_call_id`,`s`.`created` AS `call_start_time`,0 AS `duration`,`s`.`dest_tn` AS `dst_username`,2 AS `is_missed` from ((`dsip_shaken_log` `s` left join `ocn_dedup_cdrs` `c` on(`c`.`sip_call_id` = `s`.`callid`)) left join `missed_calls` `mc` on(`mc`.`callid` = `s`.`callid`)) where `c`.`sip_call_id` is null and `mc`.`callid` is null and `s`.`source` = 'backfill';
-
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_b` AS SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`network`) AS `scope_key`, '1' AS `redial` FROM `dsip_lcr_fas_guard` `r` LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid` LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0 WHERE `r`.`rule` = 'verifier' AND `r`.`enabled` = 1 AND `r`.`redial` = 1 AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL) GROUP BY `scope_key`;
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_labels` AS SELECT CAST(CRC32(`x`.`label`) AS CHAR) AS `code`, `x`.`label` AS `label`, MAX(`x`.`trig`) AS `trig` FROM (SELECT `trigger_label` AS `label`, 1 AS `trig` FROM `dsip_lcr_fas_guard` WHERE `rule` = 'verifier' AND `enabled` = 1 UNION ALL SELECT `require_label`, 0 FROM `dsip_lcr_fas_guard` WHERE `rule` = 'verifier' AND `enabled` = 1 AND `require_label` <> '') `x` GROUP BY `x`.`label`;
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_v` AS SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`network`) AS `scope_key`, GROUP_CONCAT(`r`.`id` ORDER BY `r`.`id`) AS `rule_ids` FROM `dsip_lcr_fas_guard` `r` LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid` LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0 WHERE `r`.`rule` = 'verifier' AND `r`.`enabled` = 1 AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL) GROUP BY `scope_key`;
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_r` AS SELECT CAST(`id` AS CHAR) AS `rule_id`, CONCAT(CRC32(`trigger_label`), ':', IF(`require_label` = '', 0, CRC32(`require_label`)), ':', `wait_ms`, ':', `max_retries`, ':', `action`, ':', `answered_action`, ':', IF(`answered_wait_ms` > 0, `answered_wait_ms`, `wait_ms`), ':', `tone_check`, ':', `redial`) AS `rule_val` FROM `dsip_lcr_fas_guard` WHERE `rule` = 'verifier' AND `enabled` = 1;
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_m` AS SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`trigger_label`) AS `scope_key`, CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`), ':', MIN(`r`.`action`), ':', MAX(`r`.`tone_check`), ':', MAX(`r`.`redial`)) AS `rule_val` FROM `dsip_lcr_fas_guard` `r` LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid` LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0 WHERE `r`.`rule` = 'media' AND `r`.`enabled` = 1 AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL) GROUP BY `scope_key`;
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_mip` AS SELECT CASE WHEN `l`.`ip_addr` NOT LIKE '%/%' THEN `l`.`ip_addr` WHEN `l`.`ip_addr` LIKE '%/24' THEN CONCAT(SUBSTRING_INDEX(`l`.`ip_addr`, '.', 3), '.') ELSE CONCAT(SUBSTRING_INDEX(`l`.`ip_addr`, '.', 2), '.') END AS `ip_key`, MAX(`r`.`trigger_label`) AS `label` FROM `dsip_media_ip_labels` `l` JOIN `dsip_lcr_fas_guard` `r` ON `r`.`rule` = 'media' AND `r`.`enabled` = 1 AND `r`.`trigger_label` = TRIM(TRAILING '?' FROM `l`.`label`) WHERE `l`.`ip_addr` NOT LIKE '%:%' AND (`l`.`ip_addr` NOT LIKE '%/%' OR `l`.`ip_addr` LIKE '%/24' OR `l`.`ip_addr` LIKE '%/16') GROUP BY `ip_key`;
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_ring_guard_h` AS SELECT CONCAT(`g`.`gwid`, ':', `r`.`network`) AS `guard_key`, CAST(MIN(`r`.`timeout_ms`) AS CHAR) AS `timeout_ms` FROM `dsip_lcr_ring_guard` `r` JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid` JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0 WHERE `r`.`enabled` = 1 AND `r`.`timeout_ms` > 0 GROUP BY `g`.`gwid`, `r`.`network`;
-CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_ring_guard_ocn` AS SELECT `x`.`ocn` AS `ocn`, CASE WHEN `x`.`company` REGEXP 'T-MOBILE|OMNIPOINT|METROPCS|SPRINT|VOICESTREAM|POWERTEL' THEN 'TMO' WHEN `x`.`company` REGEXP 'CINGULAR|AT&T' THEN 'ATT' ELSE 'VZW' END AS `network` FROM (SELECT `ocn`, UPPER(MAX(`company`)) AS `company` FROM `dsip_npanxx_carrier` WHERE `ocn` <> '' GROUP BY `ocn`) `x` WHERE `x`.`company` REGEXP 'T-MOBILE|OMNIPOINT|METROPCS|SPRINT|VOICESTREAM|POWERTEL|CINGULAR|AT&T|VERIZON|CELLCO';
 
 -- ------------------------------------------------------------- functions
 DELIMITER ;;
@@ -978,22 +1025,27 @@ DELIMITER ;
 
 -- --------------------------------------------------------------- indexes
 ALTER TABLE `acc`
+  ADD INDEX IF NOT EXISTS `acc_method_cdr_time` (`method`,`cdr_id`,`time`),
+  ADD INDEX IF NOT EXISTS `acc_x_ai_call_id` (`x_ai_call_id`),
   ADD INDEX IF NOT EXISTS `idx_acc_lrn_ocn` (`lrn`,`lcr_ocn`),
   ADD INDEX IF NOT EXISTS `idx_acc_srcgwg_time` (`src_gwgroupid`,`time`),
   ADD INDEX IF NOT EXISTS `idx_acc_dstgwg_time` (`dst_gwgroupid`,`time`),
   ADD INDEX IF NOT EXISTS `idx_acc_src_user` (`src_user`),
   ADD INDEX IF NOT EXISTS `idx_acc_dst_user` (`dst_user`),
-  ADD INDEX IF NOT EXISTS `acc_method_cdr_time` (`method`,`cdr_id`,`time`),
-  ADD INDEX IF NOT EXISTS `acc_x_ai_call_id` (`x_ai_call_id`),
+  ADD INDEX IF NOT EXISTS `idx_didrep_recent` (`calltype`,`method`,`time`),
   ALGORITHM=INPLACE, LOCK=NONE;
 
 ALTER TABLE `cdrs`
+  ADD INDEX IF NOT EXISTS `cdrs_sip_call_id_idx` (`sip_call_id`),
   ADD INDEX IF NOT EXISTS `idx_lrn_start` (`lrn`,`call_start_time`),
   ADD INDEX IF NOT EXISTS `idx_cdrs_carrier_start` (`lcr_carrier`,`call_start_time`),
   ADD INDEX IF NOT EXISTS `idx_cdrs_srcgwg_start` (`src_gwgroupid`,`call_start_time`),
   ADD INDEX IF NOT EXISTS `idx_cdrs_dstgwg_start` (`dst_gwgroupid`,`call_start_time`),
   ADD INDEX IF NOT EXISTS `idx_cdrs_src_username` (`src_username`),
   ADD INDEX IF NOT EXISTS `idx_cdrs_dst_username` (`dst_username`),
-  ADD INDEX IF NOT EXISTS `cdrs_sip_call_id_idx` (`sip_call_id`),
+  ALGORITHM=INPLACE, LOCK=NONE;
+
+ALTER TABLE `missed_calls`
+  ADD INDEX IF NOT EXISTS `idx_didrep_recent` (`calltype`,`method`,`time`),
   ALGORITHM=INPLACE, LOCK=NONE;
 
