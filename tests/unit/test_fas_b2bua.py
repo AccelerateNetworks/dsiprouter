@@ -1,6 +1,7 @@
 """FAS guard B2BUA: Kamailio hairpins calls a redial rule covers through
 scripts/fas_b2bua.py, which can move an answered call to another carrier while the
 PBX's call stays up."""
+import asyncio
 import importlib.util
 import os
 import unittest
@@ -70,7 +71,9 @@ class Kamailio(unittest.TestCase):
 
     def test_redial_skips_the_carrier_and_is_sent_to_the_b2bua(self):
         v = extract_route(LCR, 'LCR_CHECK_CARRIER_VALID')
-        self.assertIn("c.name='$(avp(fas_skip_carrier){s.escape.common})'", v)
+        # the header lists every carrier already tried, so the check is list membership
+        self.assertIn("FIND_IN_SET(c.name,'$(avp(fas_skip_carrier){s.escape.common})')>0", v)
+        self.assertNotIn("c.name='$(avp(fas_skip_carrier)", v)
         r = extract_route(LCR, 'FAS_B2BUA_REDIAL')
         self.assertIn('if ($sht(fascall=>$var(rd_ci)::b2b) == $null) {', r)
         self.assertIn('send_data("$var(rd_dst)", "$var(rd_msg)");', r)
@@ -96,6 +99,165 @@ class B2BUA(unittest.TestCase):
     def test_leg_headers_rebuilt_per_leg(self):
         for h in ('via', 'route', 'record-route', 'contact', 'call-id', 'cseq', 'from', 'to', 'x-fas-redial'):
             self.assertIn(h, b2b.LEG_HEADERS)
+
+
+class FakeB2B:
+    """stands in for the SIP side: records requests, answers A-leg re-INVITEs with 200"""
+    lhost, lport, peer = '127.0.0.1', 5090, ('127.0.0.1', 5060)
+
+    def __init__(self, reinvite_code=200):
+        self.by_b, self.sent, self.logs, self.reinvite_code = {}, [], [], reinvite_code
+        self.stats = {'calls': 0, 'redials': 0, 'ringbacks': 0}
+        self.gate = None
+
+    def log(self, s):
+        self.logs.append(s)
+
+    async def cancel(self, leg):
+        self.sent.append(('CANCEL', leg.side, None))
+
+    async def send_request(self, leg, msg, dest, invite=False):
+        self.sent.append((msg.method, leg.side, msg))
+        fut = asyncio.get_running_loop().create_future()
+        if leg.side == 'A' and msg.method == 'INVITE':
+            async def answer():
+                if self.gate:
+                    await self.gate.wait()
+                fut.set_result(b2b.Msg(f'SIP/2.0 {self.reinvite_code} X', [['CSeq', '2 INVITE']],
+                                       'v=0\r\nm=audio 30000 RTP/AVP 0\r\n' if self.reinvite_code == 200 else ''))
+            asyncio.ensure_future(answer())
+        return fut
+
+
+class Redial(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.ng = []
+        self._saved = (b2b.ng, b2b.RTPENGINE)
+
+        async def fake_ng(command, **args):
+            self.ng.append((command, args))
+            return {'result': 'ok', 'sdp': 'v=0\r\nm=audio 40002 RTP/AVP 0 101\r\n'}
+        b2b.ng, b2b.RTPENGINE = fake_ng, '127.0.0.1:7722'
+
+    def tearDown(self):
+        b2b.ng, b2b.RTPENGINE = self._saved
+
+    def call(self, fake, answered=True):
+        c = b2b.Call(fake, b2b.Msg.parse(B2BUA.INV.encode()), ('127.0.0.1', 5060))
+        if answered:
+            c.a_final = b2b.Msg('SIP/2.0 200 OK', [])
+            c.a_sdp = 'v=0\r\nm=audio 20000 RTP/AVP 8 101\r\n'
+        return c
+
+    @staticmethod
+    def skips(fake):
+        return [m.get('X-FAS-Skip-Carrier') for meth, side, m in fake.sent if meth == 'INVITE' and side == 'B']
+
+    async def settle(self):
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    async def test_every_carrier_already_tried_is_skipped(self):
+        fake = FakeB2B()
+        c = self.call(fake)
+        c.carrier = 'CarrierA'
+        self.assertTrue(await c.redial(''))
+        await c.b_sdp('v=0\r\nm=audio 5 RTP/AVP 0\r\n')
+        c.carrier = 'CarrierB'                       # the second leg was answered by B
+        self.assertTrue(await c.redial('CarrierB'))
+        self.assertEqual(self.skips(fake), ['CarrierA', 'CarrierA,CarrierB'])
+        self.assertFalse(await c.redial(''))         # MAX_REDIALS
+
+    async def test_ringback_then_the_new_legs_media(self):
+        fake = FakeB2B()
+        c = self.call(fake)
+        c.carrier = 'CarrierA'
+        await c.redial('')
+        await self.settle()
+        self.assertEqual([n for n, _ in self.ng], ['offer', 'answer', 'play media'])
+        offer, answer, play = (a for _, a in self.ng)
+        self.assertEqual(offer['call_id'], 'a1-rb1')
+        self.assertIn('RTP/AVP 8 101', offer['sdp'])                 # the codec the PBX already uses
+        self.assertNotIn('sendonly', offer['sdp'])                   # a PBX would treat that as hold
+        self.assertEqual((answer['from_tag'], answer['to_tag']), ('rb', 'pbx'))
+        self.assertEqual((play['from_tag'], play['file']), ('pbx', b2b.RINGBACK))
+        reinv = [m for meth, side, m in fake.sent if meth == 'INVITE' and side == 'A']
+        self.assertEqual(len(reinv), 1)
+        self.assertIn('m=audio 40002', reinv[0].body)                # rtpengine's ringback port
+        await c.b_sdp('v=0\r\nm=audio 5 RTP/AVP 0\r\n')
+        reinv = [m for meth, side, m in fake.sent if meth == 'INVITE' and side == 'A']
+        self.assertIn('m=audio 5 ', reinv[1].body)
+        self.assertEqual(self.ng[-1][0], 'delete')
+        self.assertIsNone(c.rb)
+        self.assertEqual(fake.stats['ringbacks'], 1)
+
+    async def test_carrier_media_waits_for_the_ringback_reinvite(self):
+        fake = FakeB2B()
+        fake.gate = asyncio.Event()                  # the PBX has not answered the ringback re-INVITE yet
+        c = self.call(fake)
+        await c.redial('CarrierA')
+        await self.settle()
+        t = asyncio.ensure_future(c.b_sdp('v=0\r\nm=audio 5 RTP/AVP 0\r\n'))
+        await self.settle()
+        self.assertEqual(len([1 for meth, side, _ in fake.sent if meth == 'INVITE' and side == 'A']), 1)
+        fake.gate.set()
+        await t
+        bodies = [m.body for meth, side, m in fake.sent if meth == 'INVITE' and side == 'A']
+        self.assertEqual(len(bodies), 2)
+        self.assertIn('m=audio 5 ', bodies[1])
+        self.assertEqual(self.ng[-1][0], 'delete')
+
+    async def test_no_ringback_when_the_new_leg_has_media_first_or_pbx_refuses(self):
+        fake = FakeB2B()
+        c = self.call(fake)
+        async with c.a_lock:                          # ringback cannot start yet
+            await c.redial('CarrierA')
+            c.redialing = False                       # the new leg's SDP won the race
+        await self.settle()
+        self.assertEqual(self.ng, [])
+        fake = FakeB2B(reinvite_code=488)
+        c = self.call(fake)
+        await c.redial('CarrierA')
+        await self.settle()
+        self.assertEqual([n for n, _ in self.ng], ['offer', 'delete'])
+        self.assertIsNone(c.rb)
+
+    async def test_ringback_off_without_rtpengine_or_before_answer(self):
+        fake = FakeB2B()
+        c = self.call(fake, answered=False)
+        await c.redial('CarrierA')
+        await self.settle()
+        b2b.RTPENGINE = ''
+        c2 = self.call(fake)
+        await c2.redial('CarrierA')
+        await self.settle()
+        self.assertEqual(self.ng, [])
+
+
+class Media(unittest.TestCase):
+    def test_bencode_round_trip(self):
+        d = {'command': 'offer', 'replace': ['origin', 'session-connection'], 'repeat-times': 20, 'sdp': 'v=0\r\n'}
+        enc = b2b.bencode(d)
+        self.assertTrue(enc.startswith(b'd7:command5:offer'))
+        self.assertEqual(b2b.bdecode(enc)[0], d)
+
+    def test_ringback_file(self):
+        import tempfile, wave
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'rb.wav')
+            b2b.write_ringback(path)
+            with wave.open(path) as w:
+                self.assertEqual((w.getnchannels(), w.getframerate(), w.getsampwidth(), w.getnframes()),
+                                 (1, 8000, 2, 48000))
+                pcm = w.readframes(48000)
+            self.assertGreater(max(abs(int.from_bytes(pcm[i:i + 2], 'little', signed=True))
+                                   for i in range(0, 32000, 2)), 4000)       # 2 s of tone
+            self.assertEqual(set(pcm[32000:]), {0})                          # 4 s of silence
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+
+    def test_ringback_offer_defaults_to_pcmu(self):
+        self.assertIn('RTP/AVP 0 101', b2b.ringback_sdp('v=0\r\nm=audio 5 RTP/AVP 9 0\r\n'))
+        self.assertIn('a=rtpmap:8 PCMA/8000', b2b.ringback_sdp('m=audio 5 RTP/AVP 8\r\n'))
 
 
 if __name__ == '__main__':

@@ -10,31 +10,46 @@ Replies, ACK, BYE, CANCEL and in-dialog requests are relayed between the legs.
 
 Redial: a datagram "redial <A Call-ID> [<carrier to skip>]" on the control port
 (Kamailio's guard sends it with send_data()) ends the current B-leg and sends a
-new one, with "X-FAS-Redial: <n>" and "X-FAS-Skip-Carrier: <carrier>". The PBX's
-call stays up: when the new B-leg's SDP arrives the A-leg is re-INVITEd with it
-(rtpengine gives every B-leg its own ports), so the PBX's media follows. If the
-new B-leg fails, the A-leg is ended.
+new one, with "X-FAS-Redial: <n>" and "X-FAS-Skip-Carrier: <carriers>": every
+carrier this call has already been answered by (comma separated), so a later
+redial never goes back to an earlier one. The PBX's call stays up: when the new
+B-leg's SDP arrives the A-leg is re-INVITEd with it (rtpengine gives every B-leg
+its own ports), so the PBX's media follows. If the new B-leg fails, the A-leg is
+ended.
+
+Ringback: between the old leg ending and the new leg's SDP the caller would hear
+nothing, and some hang up. With FAS_B2BUA_RTPENGINE set, the B2BUA opens a
+media session of its own on rtpengine ("<A Call-ID>-rb<n>"), re-INVITEs the PBX
+to it and has rtpengine play a ringback tone there until the new leg's SDP
+takes over. Any failure on the way just leaves the silence there was before.
 
 Heartbeat: every 5 s it sets Kamailio's htable fasb2b "alive" (15 s expiry) with
 FAS_B2BUA_KAMCMD; while that is missing Kamailio routes those calls directly.
 
 Environment: FAS_B2BUA_LISTEN (127.0.0.1:5090), FAS_B2BUA_PEER (Kamailio,
 127.0.0.1:5060), FAS_B2BUA_CONTROL (127.0.0.1:5091), FAS_B2BUA_MAX_REDIALS (2),
-FAS_B2BUA_KAMCMD (kamcmd; "" = no heartbeat).
+FAS_B2BUA_KAMCMD (kamcmd; "" = no heartbeat), FAS_B2BUA_RTPENGINE (rtpengine's
+ng address, e.g. 127.0.0.1:7722; "" = no ringback), FAS_B2BUA_RINGBACK (the tone
+file, written at start if missing; rtpengine must be able to read it).
 """
 import asyncio
 import os
 import random
 import re
 import shlex
+import struct
 import sys
 import time
+import wave
 
 LISTEN = os.environ.get("FAS_B2BUA_LISTEN", "127.0.0.1:5090")
 PEER = os.environ.get("FAS_B2BUA_PEER", "127.0.0.1:5060")
 CONTROL = os.environ.get("FAS_B2BUA_CONTROL", "127.0.0.1:5091")
 MAX_REDIALS = int(os.environ.get("FAS_B2BUA_MAX_REDIALS", "2"))
 KAMCMD = os.environ.get("FAS_B2BUA_KAMCMD", "kamcmd")
+RTPENGINE = os.environ.get("FAS_B2BUA_RTPENGINE", "")
+RINGBACK = os.environ.get("FAS_B2BUA_RINGBACK", "/var/lib/dsiprouter/fas_ringback.wav")
+RINGBACK_REPEATS = 20            # x 6 s: longer than any ring we wait for
 T1 = 0.5
 CRLF = "\r\n"
 # headers that belong to one leg's dialog/transaction and are rebuilt per leg
@@ -49,6 +64,114 @@ def hostport(s):
 
 def rnd(n=10):
     return "%0*x" % (n, random.getrandbits(4 * n))
+
+
+# ------------------------------------------------------------------ rtpengine (ng protocol)
+def bencode(v):
+    if isinstance(v, bool):
+        v = int(v)
+    if isinstance(v, int):
+        return b"i%de" % v
+    if isinstance(v, str):
+        v = v.encode()
+    if isinstance(v, bytes):
+        return b"%d:%s" % (len(v), v)
+    if isinstance(v, (list, tuple)):
+        return b"l" + b"".join(bencode(x) for x in v) + b"e"
+    if isinstance(v, dict):
+        return b"d" + b"".join(bencode(k) + bencode(x) for k, x in v.items()) + b"e"
+    raise TypeError(type(v))
+
+
+def bdecode(data, i=0):
+    """(value, next index); strings come back as str"""
+    c = data[i:i + 1]
+    if c == b"i":
+        j = data.index(b"e", i)
+        return int(data[i + 1:j]), j + 1
+    if c in (b"l", b"d"):
+        out, i = [], i + 1
+        while data[i:i + 1] != b"e":
+            v, i = bdecode(data, i)
+            out.append(v)
+        return (out if c == b"l" else dict(zip(out[::2], out[1::2]))), i + 1
+    j = data.index(b":", i)
+    n = int(data[i:j])
+    return data[j + 1:j + 1 + n].decode(errors="replace"), j + 1 + n
+
+
+class _NgReply(asyncio.DatagramProtocol):
+    def __init__(self, cookie, fut):
+        self.cookie, self.fut = cookie, fut
+
+    def datagram_received(self, data, addr):
+        if data.startswith(self.cookie + b" ") and not self.fut.done():
+            self.fut.set_result(data[len(self.cookie) + 1:])
+
+    def error_received(self, exc):
+        if not self.fut.done():
+            self.fut.set_result(b"")
+
+
+async def ng(command, timeout=1.0, tries=2, **args):
+    """one rtpengine ng command; the reply dict, or {} when rtpengine did not answer"""
+    if not RTPENGINE:
+        return {}
+    loop = asyncio.get_running_loop()
+    cookie = rnd(12).encode()
+    req = cookie + b" " + bencode({"command": command, **{k.replace("_", "-"): v for k, v in args.items()}})
+    fut = loop.create_future()
+    try:
+        t, _ = await loop.create_datagram_endpoint(lambda: _NgReply(cookie, fut), remote_addr=hostport(RTPENGINE))
+    except OSError:
+        return {}
+    try:
+        for _ in range(tries):
+            t.sendto(req)
+            try:
+                data = await asyncio.wait_for(asyncio.shield(fut), timeout)
+                res = bdecode(data)[0] if data else {}
+                return res if isinstance(res, dict) else {}
+            except asyncio.TimeoutError:
+                continue
+            except (ValueError, IndexError):
+                return {}
+        return {}
+    finally:
+        t.close()
+
+
+def write_ringback(path, cycles=1):
+    """the North American ringback tone (440 + 480 Hz, 2 s on, 4 s off) as an 8 kHz mono wav"""
+    import math
+    rate, frames = 8000, bytearray()
+    for _ in range(cycles):
+        for n in range(rate * 6):
+            v = 0
+            if n < rate * 2:
+                v = 0.12 * (math.sin(2 * math.pi * 440 * n / rate) + math.sin(2 * math.pi * 480 * n / rate))
+                v *= min(1.0, n / 80, (rate * 2 - n) / 80)          # 10 ms fade: no clicks
+            frames += struct.pack("<h", int(v * 32767))
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with wave.open(tmp, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+RB_CODECS = {"0": "PCMU/8000", "8": "PCMA/8000"}
+
+
+def ringback_sdp(like=""):
+    """the offer for the ringback session: the codec the PBX is already using when it is G.711"""
+    m = re.search(r"^m=audio \d+ \S+ (\d+)", like or "", re.M)
+    pt = m.group(1) if m and m.group(1) in RB_CODECS else "0"
+    return ("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+            f"m=audio 40000 RTP/AVP {pt} 101\r\na=rtpmap:{pt} {RB_CODECS[pt]}\r\n"
+            "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-16\r\na=ptime:20\r\na=sendrecv\r\n")
 
 
 # ------------------------------------------------------------------ messages
@@ -192,6 +315,10 @@ class Call:
         self.redials = 0
         self.redialing = False
         self.carrier = ""
+        self.tried = []                 # carriers that answered legs we gave up on
+        self.a_sdp = ""                 # the SDP the PBX has from us now
+        self.a_lock = asyncio.Lock()    # one re-INVITE toward the PBX at a time
+        self.rb = None                  # Call-ID of the ringback session on rtpengine
         self.created = time.monotonic()
         self.a_ack = asyncio.Event()
 
@@ -233,16 +360,72 @@ class Call:
                 await self.b2b.send_request(old, old.build("BYE"), self.b2b.peer)
             else:
                 await self.b2b.cancel(old)
+        for name in (skip, self.carrier):
+            name = (name or "").strip()
+            if name and "," not in name and name not in self.tried:
+                self.tried.append(name)
+        skip = ",".join(self.tried)
         self.b2b.log(f"{self.a.call_id[:20]} redial {self.redials} skip={skip or '-'}")
-        await self.new_b_leg(skip or self.carrier)
+        if RTPENGINE and self.a_answered:
+            asyncio.ensure_future(self.ringback())
+        await self.new_b_leg(skip)
         return True
+
+    @property
+    def a_answered(self):
+        return bool(self.a_final and 200 <= self.a_final.code < 300)
+
+    async def reinvite_a(self, body):
+        """re-INVITE the PBX (caller holds a_lock); its 2xx, or None"""
+        fut = await self.b2b.send_request(self.a, self.a.build("INVITE", body), self.b2b.peer)
+        res = await fut
+        if res is not None and 200 <= res.code < 300:
+            self.a_sdp = body
+            return res
+        return None
+
+    async def ringback(self):
+        """play ringback to the PBX until the redialed leg has media"""
+        try:
+            async with self.a_lock:
+                if not self.redialing or self.a.ended or self.rb:
+                    return                              # the new leg's SDP got here first
+                rb = f"{self.a.call_id}-rb{self.redials}"
+                res = await ng("offer", call_id=rb, from_tag="rb", sdp=ringback_sdp(self.a_sdp),
+                               replace=["origin", "session-connection"], ICE="remove",
+                               transport_protocol="RTP/AVP")
+                if res.get("result") != "ok" or not res.get("sdp"):
+                    return
+                self.rb = rb
+                ans = await self.reinvite_a(res["sdp"])
+                if ans is None or not ans.body or self.a.ended:
+                    await self.rb_stop()
+                    return
+                res = await ng("answer", call_id=rb, from_tag="rb", to_tag="pbx", sdp=ans.body,
+                               replace=["origin", "session-connection"], ICE="remove")
+                if res.get("result") == "ok":
+                    res = await ng("play media", call_id=rb, from_tag="pbx", file=RINGBACK,
+                                   repeat_times=RINGBACK_REPEATS)
+                if res.get("result") != "ok":
+                    self.b2b.log(f"{self.a.call_id[:20]} ringback not started: {res.get('error-reason', 'no reply')}")
+                else:
+                    self.b2b.stats["ringbacks"] += 1
+        except Exception as ex:                         # never let the tone cost the call
+            self.b2b.log(f"{self.a.call_id[:20]} ringback failed: {ex!r}")
+
+    async def rb_stop(self):
+        rb, self.rb = self.rb, None
+        if rb:
+            await ng("delete", call_id=rb, from_tag="rb")
 
     async def b_sdp(self, body):
         """the (new) B-leg's SDP for an A-leg that already has an answer: re-INVITE the PBX"""
-        if body and self.a_final and 200 <= self.a_final.code < 300 and self.redialing:
+        if body and self.a_answered and self.redialing:
             self.redialing = False
-            reinv = self.a.build("INVITE", body)
-            await self.b2b.send_request(self.a, reinv, self.b2b.peer)
+            async with self.a_lock:                     # after a ringback re-INVITE still in progress
+                if not self.a.ended:
+                    await self.reinvite_a(body)
+            await self.rb_stop()
 
     async def end_a(self):
         if self.a.ended:
@@ -262,7 +445,7 @@ class B2BUA(asyncio.DatagramProtocol):
         self.by_a, self.by_b = {}, {}
         self.tx = {}                 # our client transactions: branch -> (leg, msg, dest, future)
         self.transport = None
-        self.stats = {"calls": 0, "redials": 0}
+        self.stats = {"calls": 0, "redials": 0, "ringbacks": 0}
 
     def log(self, s):
         print("fas_b2bua: " + s, flush=True)
@@ -320,6 +503,7 @@ class B2BUA(asyncio.DatagramProtocol):
         self.send(r, call.src)
         if req is call.a.invite and code >= 200:
             call.a_final = r
+            call.a_sdp = body
             if code < 300:
                 asyncio.ensure_future(self._retransmit_200(call, r))
         return r
@@ -414,6 +598,8 @@ class B2BUA(asyncio.DatagramProtocol):
         return Msg(f"SIP/2.0 {code} {reason}", hdrs, body)
 
     def _forget(self, call):
+        asyncio.ensure_future(call.rb_stop())
+
         async def later():
             await asyncio.sleep(32)
             self.by_a.pop(call.a.call_id, None)
@@ -511,7 +697,8 @@ class Control(asyncio.DatagramProtocol):
             self.t.sendto(b"unknown call", addr)
         elif parts[:1] == ["stats"]:
             self.t.sendto(f"calls={self.b2b.stats['calls']} active={len(self.b2b.by_a)} "
-                          f"redials={self.b2b.stats['redials']}".encode(), addr)
+                          f"redials={self.b2b.stats['redials']} ringbacks={self.b2b.stats['ringbacks']}".encode(),
+                          addr)
 
 
 async def heartbeat(b2b):
@@ -539,7 +726,12 @@ async def main():
     b2b = B2BUA()
     await loop.create_datagram_endpoint(lambda: b2b, local_addr=hostport(LISTEN))
     await loop.create_datagram_endpoint(lambda: Control(b2b), local_addr=hostport(CONTROL))
-    b2b.log(f"listening {LISTEN}, peer {PEER}, control {CONTROL}")
+    b2b.log(f"listening {LISTEN}, peer {PEER}, control {CONTROL}, ringback {RTPENGINE or 'off'}")
+    if RTPENGINE and not os.path.exists(RINGBACK):
+        try:
+            write_ringback(RINGBACK)
+        except OSError as ex:
+            b2b.log(f"cannot write {RINGBACK}: {ex}")
     await heartbeat(b2b)
     while True:
         await asyncio.sleep(3600)
