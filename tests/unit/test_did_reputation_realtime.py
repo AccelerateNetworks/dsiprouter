@@ -54,7 +54,7 @@ class Config(unittest.TestCase):
         self.assertRegex(self.cfg, r'#!ifndef WITHOUT_DID_REPUTATION\n#!trydef WITH_DID_REPUTATION\n#!endif')
         m = re.search(r'#!ifdef WITH_DID_REPUTATION\n((?:(?!#!endif).*\n)*?)#!endif', self.cfg)
         self.assertIsNotNone(m)
-        self.assertEqual(m.group(1).count('modparam("htable"'), 5)
+        self.assertEqual(m.group(1).count('modparam("htable"'), 6)
         i = self.cfg.index('route(DID_REPUTATION_CHECK);')
         self.assertIn('#!ifdef WITH_DID_REPUTATION', self.cfg[i - 400:i])
         self.assertIn('#!ifdef WITH_DID_REPUTATION', read(SS))
@@ -234,7 +234,7 @@ class Config(unittest.TestCase):
     def test_transaction_set_up_like_lcr_lnp_query(self):
         b = self.lookup_body()
         self.assertLess(b.index('setflag(FLT_ACC);'), b.index('t_newtran()'))
-        self.assertLess(b.index('setflag(FLT_ACCMISSED);'), b.index('t_newtran()'))
+        # FLT_ACCMISSED only after the resume: see test_cancel_while_suspended_gets_its_missed_call_row
         self.assertLess(b.index('t_newtran()'), b.index('http_async_query'))
         self.assertIn('$http_req(suspend) = 1;', b)
         self.assertIn('$http_req(timeout) = (int)$ccp(did_reputation.lookup_timeout_ms);', b)
@@ -424,6 +424,23 @@ class Config(unittest.TestCase):
     def test_calltype_set_before_the_transaction_for_acc(self):
         lk = self.lookup_body()
         self.assertLess(lk.index('$avp(calltype) = "inbound";'), lk.index('t_newtran()'))
+
+    def test_cancel_while_suspended_gets_its_missed_call_row(self):
+        lk, rp = self.lookup_body(), self.reply_body()
+        # only FLT_ACC before t_newtran: acc's invite_ts comes from the dialog
+        self.assertLess(lk.index('setflag(FLT_ACC);'), lk.index('t_newtran()'))
+        self.assertNotIn('setflag(FLT_ACCMISSED)', lk[:lk.index('t_newtran()')])
+        self.assertIn('$sht(didrepwait=>$ci) = $TS;', lk)
+        # restored once routing goes on
+        i = rp.index('t_is_canceled()')
+        self.assertIn('setflag(FLT_ACCMISSED);\n\tt_flush_flags();', rp[i:])
+        # HANDLE_CANCEL writes the row for a call still waiting
+        hc = extract_route(self.cfg, 'HANDLE_CANCEL')
+        self.assertLess(hc.index('route(DID_REPUTATION_CANCELLED);'), hc.index('t_check_trans()'))
+        cancelled = extract_route(self.ss_sbc, 'DID_REPUTATION_CANCELLED')
+        self.assertIn('INSERT INTO missed_calls', cancelled)
+        self.assertIn("'487','Request Terminated'", cancelled)
+        self.assertIn('modparam("htable", "htable", "didrepwait=>size=8;autoexpire=60;")', self.cfg)
 
     def test_async_workers_not_a_single_one_on_sbc(self):
         # one config for every node: as many async workers as SIP workers
