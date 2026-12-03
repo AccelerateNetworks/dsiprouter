@@ -298,6 +298,8 @@ class UASPolicy:
       "noanswer"     no response at all (dead peer)
       "trying"       100, then nothing (never rings; wait for CANCEL)
       "slowanswer"   100, 180, 200 with SDP after 5 s
+      "ring183@IP"   100, 183 with SDP whose media IP is IP, then nothing
+      "answer183@IP" 100, 183 with SDP from IP, 200 with SDP from IP
       "<code>"       100, then that final code (e.g. "503", "486", "404")
     A list is indexed by attempt number per Call-ID within the role; the last
     entry repeats. A dict maps peer label/ip -> behaviour list, with "*" default.
@@ -380,8 +382,11 @@ class IncomingCall:
     async def run(self):
         sess = 2000 + self.attempt
         port = self.ua.rtp_port()
-        body = sdp(self.ep.ip, port, sess)
         b = self.behaviour
+        media_ip = self.ep.ip
+        if "@" in b:
+            b, media_ip = b.split("@", 1)
+        body = sdp(media_ip, port, sess)
         steps = {"answer": [(100, 0, False), (180, 0.06, False), (200, 0.12, True)],
                  "answer183": [(100, 0, False), (183, 0.06, True), (200, 0.12, True)],
                  "ring": [(100, 0, False), (180, 0.06, False)],

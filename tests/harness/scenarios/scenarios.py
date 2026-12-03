@@ -18,6 +18,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "py"))
 from runner import carriers_tried, sql  # noqa: E402
 import time  # noqa: E402
+import re  # noqa: E402
+import asyncio  # noqa: E402
 
 SINCH_SEA = "206.146.103.11"     # Sinch Seattle (STTLWAWBAC2_1903), tandem-signed traffic
 SINCH_LAX = "206.146.97.27"      # Sinch Los Angeles
@@ -176,6 +178,12 @@ def _unguard(S):
     S.rpc("htable.reload", "ringguard")
 
 
+def _guard_rows(call_id):
+    # the acc rows the ring guard writes, one per abandoned carrier attempt
+    return sql("SELECT sip_code, sip_reason, to_tag, lcr_carrier, dst_domain, invite_ts FROM acc "
+               f"WHERE callid = '{call_id}' AND sip_reason LIKE 'Ring Guard%' ORDER BY id") or []
+
+
 async def o11_ring_guard_advance(S):
     # the first carrier answers 100 Trying and never rings: with a 3 s ring guard
     # on its gwgroup the call must move to the next carrier within seconds, not
@@ -195,7 +203,11 @@ async def o11_ring_guard_advance(S):
         S.check(r is not None and r.code == 200, "answered by the next carrier")
         S.check(len(tried) >= 2 and tried[0][0] == first and tried[-1][0] != first, "first carrier skipped after the guard")
         S.check(took < 12, "advanced within the guard time, not the 30 s timer")
-        S.note(f"gwgroup={gwg} tried={tried} took={took:.1f}s")
+        g = _guard_rows(c.d.call_id)
+        S.check(len(g) == 1 and g[0]["sip_code"] == "408" and g[0]["to_tag"] == ""
+                and g[0]["dst_domain"] != "" and g[0]["invite_ts"] not in ("", "0"),
+                "one acc row for the abandoned attempt (408, no to-tag, gateway address)")
+        S.note(f"gwgroup={gwg} tried={tried} took={took:.1f}s guard_rows={g}")
     finally:
         _unguard(S)
 
@@ -215,6 +227,7 @@ async def o12_ring_guard_rings_in_time(S):
         tried = carriers_tried(S.ua, c.d.call_id)
         S.check(r is not None and r.code == 200, "answered")
         S.check(len(tried) == 1 and tried[0][0] == first, "stayed on the guarded carrier that rang")
+        S.check(_guard_rows(c.d.call_id) == [], "no ring guard row when the carrier rang")
         S.note(f"gwgroup={gwg} tried={tried}")
     finally:
         _unguard(S)
@@ -237,10 +250,246 @@ async def o13_ring_guard_all_silent_503(S):
         tried = carriers_tried(S.ua, c.d.call_id)
         S.check(r is not None and r.code == 503, "503 to the PBX")
         S.check(took < 20, "within a few guard periods, not the 66 s fr_inv_timer")
-        S.note(f"final={r.code if r else None} tried={len(tried)} took={took:.1f}s")
+        g = _guard_rows(c.d.call_id)
+        S.check(len(g) == len(tried) and len(g) > 0, "one ring guard acc row per abandoned carrier")
+        S.note(f"final={r.code if r else None} tried={len(tried)} took={took:.1f}s guard_rows={len(g)}")
     finally:
         _unguard(S)
 
+
+TRIG, REQ, MEDIA = "Harness Trigger", "Harness Verifier", "Harness Media"
+
+
+def _fas_rule(rule, trigger, require="", wait=1000, mx=1, gwgroupid=0, network="ANY"):
+    sql("INSERT INTO dsip_lcr_fas_guard (rule, gwgroupid, network, trigger_label, require_label, wait_ms, "
+        f"max_retries, description) VALUES ('{rule}', {gwgroupid}, '{network}', '{trigger}', '{require}', "
+        f"{wait}, {mx}, 'harness')")
+
+
+def _fas_reload(S):
+    for t in ("fasgv", "fasgr", "fasgl", "fasgm", "fasgmip"):
+        S.rpc("htable.reload", t)
+
+
+def _fas_clean(S):
+    sql("DELETE FROM dsip_lcr_fas_guard WHERE description = 'harness'")
+    sql("DELETE FROM dsip_media_ip_labels WHERE ip_addr = '203.0.113.77'")
+    _fas_reload(S)
+
+
+def _fas_code(label):
+    rows = sql(f"SELECT code FROM dsip_lcr_fas_guard_labels WHERE label = '{label}'") or []
+    return rows[0]["code"] if rows else ""
+
+
+def _fas_log(call_id):
+    return sql("SELECT rule, action, attempt, detail FROM dsip_lcr_fas_guard_log "
+               f"WHERE call_id = '{call_id}' ORDER BY id") or []
+
+
+def _fas_acc(call_id):
+    return sql("SELECT sip_code, sip_reason FROM acc "
+               f"WHERE callid = '{call_id}' AND sip_reason LIKE 'FAS Guard%' ORDER BY id") or []
+
+
+async def _fas_token(S, call_id):
+    for _ in range(40):
+        m = re.search(r"value:\s*([0-9a-f]{10})", S.rpc("htable.get", "fascall", "s:" + call_id + "::cur"))
+        if m:
+            return m.group(1)
+        await asyncio.sleep(0.1)
+    return ""
+
+
+async def _fas_fetched(S, call_id, labels):
+    # what scripts/fas_guard_feed.py pushes when these labels fetch the attempt's cert
+    tok = await _fas_token(S, call_id)
+    S.rpc("htable.sets", "fasf", "s:" + tok, "s:," + ",".join(_fas_code(l) for l in labels) + ",")
+    S.rpc("htable.sets", "fastrig", "s:" + tok, "s:1")
+    return tok
+
+
+async def o14_fas_verifier_retry_same_gateway(S):
+    # a rule on the first carrier's group: its trigger fetched the first attempt's
+    # cert and its required fetcher did not within 1 s -> the attempt is cancelled
+    # and sent again to the same gateway, which answers; one log row, one acc row
+    first = await _first_carrier(S, dst(17))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, gwgroupid=_gwgroup_of(S, first))
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["ring", "answer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(18)), OUT_CLI)
+        tok = await _fas_fetched(S, c.d.call_id, [TRIG])
+        S.check(bool(tok), "attempt tracked after signing")
+        r = await c.final(30)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check([t[0] for t in tried] == [first, first] and tried[0][2] == 487,
+                "cancelled, then sent again to the same gateway")
+        if r is not None and r.code == 200:
+            await c.ack()
+            await c.bye()
+        log, acc = _fas_log(c.d.call_id), _fas_acc(c.d.call_id)
+        S.check(len(log) == 1 and log[0]["action"] == "retried" and log[0]["rule"] == "verifier"
+                and log[0]["detail"].startswith(f"{TRIG} without {REQ} in "), "one 'retried' decision, labelled")
+        S.check(len(acc) == 1 and acc[0]["sip_code"] == "487", "one acc row for the abandoned attempt")
+        S.check(tok not in S.rpc("htable.get", "fascall", "s:" + c.d.call_id + "::cur"),
+                "the retry has its own cert-URL token")
+        S.note(f"tried={tried} log={log} acc={acc}")
+    finally:
+        _fas_clean(S)
+
+
+async def o15_fas_verified_no_action(S):
+    # the trigger fetched, but so did the required fetcher: nothing happens
+    first = await _first_carrier(S, dst(19))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["slowanswer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(20)), OUT_CLI)
+        await _fas_fetched(S, c.d.call_id, [TRIG, REQ])
+        r = await c.final(30)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        if r is not None and r.code == 200:
+            await c.ack()
+            await c.bye()
+        S.check(r is not None and r.code == 200 and len(tried) == 1, "answered on the first attempt")
+        S.check(_fas_log(c.d.call_id) == [], "no decision")
+        S.note(f"tried={tried}")
+    finally:
+        _fas_clean(S)
+
+
+async def o16_fas_media_label_retry_then_limit(S):
+    # the carrier's early media comes from a labelled IP on both attempts: the first
+    # 183 is not relayed and the attempt is retried on the same gateway; the second is
+    # past max_retries (1), so it is only labelled and the call connects
+    first = await _first_carrier(S, dst(21))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    sql(f"INSERT IGNORE INTO dsip_media_ip_labels (ip_addr, label) VALUES ('203.0.113.77', '{MEDIA}?')")
+    _fas_rule("media", MEDIA)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["ring183@203.0.113.77", "answer183@203.0.113.77"], "*": ["answer"]})
+        c, r = await S.call(pbx(S), dst(22), OUT_CLI, answer_hold=0.5, final_timeout=30)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        log, acc = _fas_log(c.d.call_id), _fas_acc(c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check([t[0] for t in tried] == [first, first], "retried on the same gateway once")
+        S.check([l["action"] for l in log] == ["retried", "limit"] and all(l["rule"] == "media" for l in log),
+                "retried, then labelled at the limit")
+        S.check(len(acc) == 1, "one acc row for the abandoned attempt")
+        S.note(f"tried={tried} log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o17_fas_rule_for_another_carrier(S):
+    # the same verifier pattern, but the rule is scoped to a different carrier group:
+    # nothing happens on this one
+    first = await _first_carrier(S, dst(23))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    gwg = _gwgroup_of(S, first)
+    ip = [e.ip for e in S.ua.endpoints if e.label == first][0]
+    # a group without this carrier's gateway (a gateway can sit in several groups)
+    other = sql("SELECT l.id FROM dr_gw_lists l WHERE l.description LIKE '%type:8%' "
+                f"AND l.description NOT LIKE 'lcr_sync%' AND l.id <> {gwg} AND l.gwlist <> '' AND NOT EXISTS "
+                "(SELECT 1 FROM dr_gateways g WHERE FIND_IN_SET(g.gwid, l.gwlist) "
+                f"AND g.address LIKE '{ip}%') ORDER BY l.id LIMIT 1") or []
+    if not other:
+        S.check(False, "a second carrier group")
+        return
+    _fas_rule("verifier", TRIG, REQ, gwgroupid=other[0]["id"])
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["slowanswer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(24)), OUT_CLI)
+        await _fas_fetched(S, c.d.call_id, [TRIG])
+        r = await c.final(30)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        if r is not None and r.code == 200:
+            await c.ack()
+            await c.bye()
+        S.check(r is not None and r.code == 200 and len(tried) == 1, "answered on the first attempt")
+        S.check(_fas_log(c.d.call_id) == [], "no decision")
+        S.note(f"tried={tried} rule on gwgroup {other[0]['id']}, call on {gwg}")
+    finally:
+        _fas_clean(S)
+
+
+async def o18_fas_rtp_from_label_while_ringing(S):
+    # the carrier's SDP names its own address, but rtpengine receives the early media
+    # from a labelled IP (what scripts/fas_guard_feed.py reports): retried on the same
+    # gateway before answer
+    first = await _first_carrier(S, dst(25))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    sql(f"INSERT IGNORE INTO dsip_media_ip_labels (ip_addr, label) VALUES ('203.0.113.77', '{MEDIA}?')")
+    _fas_rule("media", MEDIA)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["ring183", "answer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(26)), OUT_CLI)
+        tok = await _fas_token(S, c.d.call_id)
+        pend = S.rpc("htable.get", "faspend", "s:" + c.d.call_id)
+        S.check("value" in pend, "listed for the feed's rtpengine poll")
+        await asyncio.sleep(0.3)
+        S.rpc("htable.sets", "fasrtp", "s:" + c.d.call_id, f"s:carrier-tag|203.0.113.77|{MEDIA}")
+        r = await c.final(30)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        if r is not None and r.code == 200:
+            await c.ack()
+            await c.bye()
+        log, acc = _fas_log(c.d.call_id), _fas_acc(c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check([t[0] for t in tried] == [first, first] and tried[0][2] == 487, "cancelled, then sent again to the same gateway")
+        S.check(len(log) == 1 and log[0]["action"] == "retried" and log[0]["detail"] == f"rtp from 203.0.113.77 {MEDIA}",
+                "one 'retried' decision, labelled")
+        S.check(len(acc) == 1, "one acc row for the abandoned attempt")
+        S.note(f"tok={tok} tried={tried} log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o19_fas_rtp_from_label_after_answer(S):
+    # the labelled media starts only after answer: the call stays up, labelled
+    first = await _first_carrier(S, dst(27))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    sql(f"INSERT IGNORE INTO dsip_media_ip_labels (ip_addr, label) VALUES ('203.0.113.77', '{MEDIA}?')")
+    _fas_rule("media", MEDIA)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(28)), OUT_CLI)
+        r = await c.final(30)
+        if r is not None and r.code == 200:
+            await c.ack()
+        S.rpc("htable.sets", "fasrtp", "s:" + c.d.call_id, f"s:carrier-tag|203.0.113.77|{MEDIA}")
+        await asyncio.sleep(1.0)
+        log = _fas_log(c.d.call_id)
+        if r is not None and r.code == 200:
+            b = await c.bye()
+            S.check(b is not None and b.code == 200, "call still up, BYE 200")
+        tried = carriers_tried(S.ua, c.d.call_id)
+        S.check(len(tried) == 1, "not retried")
+        S.check([l["action"] for l in log] == ["answered"], "labelled 'answered'")
+        S.note(f"tried={tried} log={log}")
+    finally:
+        _fas_clean(S)
 
 async def o10_no_route_503(S):
     # an LCR match pointing at a dr group with no rules (as at startup, before
@@ -399,6 +648,12 @@ SCENARIOS = [
     ("o11_ring_guard_advance", o11_ring_guard_advance, {"role": "lcr", "timeout": 120}),
     ("o12_ring_guard_rings_in_time", o12_ring_guard_rings_in_time, {"role": "lcr", "timeout": 120}),
     ("o13_ring_guard_all_silent_503", o13_ring_guard_all_silent_503, {"role": "lcr", "timeout": 120}),
+    ("o14_fas_verifier_retry_same_gateway", o14_fas_verifier_retry_same_gateway, {"role": "lcr"}),
+    ("o15_fas_verified_no_action", o15_fas_verified_no_action, {"role": "lcr"}),
+    ("o16_fas_media_label_retry_then_limit", o16_fas_media_label_retry_then_limit, {"role": "lcr"}),
+    ("o17_fas_rule_for_another_carrier", o17_fas_rule_for_another_carrier, {"role": "lcr"}),
+    ("o18_fas_rtp_from_label_while_ringing", o18_fas_rtp_from_label_while_ringing, {"role": "lcr"}),
+    ("o19_fas_rtp_from_label_after_answer", o19_fas_rtp_from_label_after_answer, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
