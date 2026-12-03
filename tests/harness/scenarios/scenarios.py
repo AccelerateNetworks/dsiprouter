@@ -491,6 +491,66 @@ async def o19_fas_rtp_from_label_after_answer(S):
     finally:
         _fas_clean(S)
 
+
+async def o20_fas_retry_timed_from_its_own_signing(S):
+    # the trigger fetches each attempt at once and the required fetcher never does:
+    # every attempt, the retry included, gets the full 2 s wait from its own signing
+    first = await _first_carrier(S, dst(29))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=2000, mx=1)
+    _fas_reload(S)
+    try:
+        # the retry rings and answers after 5 s, so it is judged (at 2 s) while ringing
+        S.uas("carrier", {first: ["ring", "slowanswer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(30)), OUT_CLI)
+        t1 = await _fas_fetched(S, c.d.call_id, [TRIG])
+        t0 = time.monotonic()
+        t2 = ""
+        for _ in range(80):
+            t2 = await _fas_token(S, c.d.call_id)
+            if t2 and t2 != t1:
+                break
+            await asyncio.sleep(0.05)
+        retry_seen = time.monotonic() - t0
+        S.rpc("htable.sets", "fasf", "s:" + t2, "s:," + _fas_code(TRIG) + ",")
+        S.rpc("htable.sets", "fastrig", "s:" + t2, "s:1")
+        r = await c.final(30)
+        if r is not None and r.code == 200:
+            await c.ack()
+            await c.bye()
+        log = sql("SELECT action, attempt, detail, created_at FROM dsip_lcr_fas_guard_log "
+                  f"WHERE call_id = '{c.d.call_id}' ORDER BY id") or []
+        S.check([l["action"] for l in log] == ["retried", "limit"], "retried once, then labelled at the limit")
+        ms = [int(re.search(r" in (\d+)ms$", l["detail"]).group(1)) for l in log] if len(log) == 2 else []
+        S.check(len(ms) == 2 and all(2000 <= m < 2600 for m in ms), "each attempt judged 2 s after its own signing")
+        S.check(1.8 <= retry_seen <= 2.6, "first attempt held for the full wait")
+        S.note(f"retry after {retry_seen:.2f}s, decisions at {ms} ms, log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o21_fas_attempt_ended_not_judged(S):
+    # the attempt ends with a final reply (404) inside the wait: no decision at all
+    first = await _first_carrier(S, dst(31))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=1500, mx=2)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["404"], "*": ["404"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(32)), OUT_CLI)
+        await _fas_fetched(S, c.d.call_id, [TRIG])
+        r = await c.final(10)
+        await asyncio.sleep(2.5)
+        S.check(r is not None and r.code == 404, "404 to the PBX")
+        S.check(_fas_log(c.d.call_id) == [] and _fas_acc(c.d.call_id) == [], "no decision, no guard row")
+        S.note(f"final={r.code if r else None}")
+    finally:
+        _fas_clean(S)
+
 async def o10_no_route_503(S):
     # an LCR match pointing at a dr group with no rules (as at startup, before
     # drouting has its data): the PBX gets 503 so it can fail over, and the
@@ -654,6 +714,8 @@ SCENARIOS = [
     ("o17_fas_rule_for_another_carrier", o17_fas_rule_for_another_carrier, {"role": "lcr"}),
     ("o18_fas_rtp_from_label_while_ringing", o18_fas_rtp_from_label_while_ringing, {"role": "lcr"}),
     ("o19_fas_rtp_from_label_after_answer", o19_fas_rtp_from_label_after_answer, {"role": "lcr"}),
+    ("o20_fas_retry_timed_from_its_own_signing", o20_fas_retry_timed_from_its_own_signing, {"role": "lcr"}),
+    ("o21_fas_attempt_ended_not_judged", o21_fas_attempt_ended_not_judged, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
