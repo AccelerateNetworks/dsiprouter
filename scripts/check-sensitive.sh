@@ -5,10 +5,12 @@
 #
 # Usage:
 #   scripts/check-sensitive.sh                 # check staged changes (pre-commit)
-#   scripts/check-sensitive.sh <rev-range>     # check commits, e.g. 9fd2f01d..HEAD
+#   scripts/check-sensitive.sh <rev-range>     # check commits (and messages), e.g. 9fd2f01d..HEAD
+#   scripts/check-sensitive.sh --message FILE  # check a commit message (commit-msg hook)
 #
-# Install as a hook:
+# Install as hooks:
 #   ln -sf ../../scripts/check-sensitive.sh .git/hooks/pre-commit
+#   printf '#!/bin/sh\nexec bash scripts/check-sensitive.sh --message "$1"\n' > .git/hooks/commit-msg
 #
 # Exit 0 when clean, 1 when something needs a look.
 
@@ -16,9 +18,17 @@ set -u
 
 # This script holds the patterns themselves, so it is not scanned.
 SELF=':(exclude)scripts/check-sensitive.sh'
-if (( $# > 0 )); then
-    NAMES=$(git log --format= --name-only --diff-filter=AMCR "$1" -- . "$SELF" | sort -u)
-    ADDED=$(git log --format= -p -U0 "$1" -- . "$SELF" | grep -E '^\+[^+]')
+MESSAGES="" RANGE="" MODE=staged
+if [[ "${1:-}" == --message ]]; then
+    MODE=message
+    # commit-msg hook: only the message (the staged changes had the pre-commit check)
+    NAMES="" ADDED=""
+    MESSAGES=$(grep -v '^#' "${2:?--message needs the message file}")
+elif (( $# > 0 )); then
+    MODE=range RANGE=$1
+    MESSAGES=$(git log --format=%B "$RANGE")
+    NAMES=$(git log --format= --name-only --diff-filter=AMCR "$RANGE" -- . "$SELF" | sort -u)
+    ADDED=$(git log --format= -p -U0 "$RANGE" -- . "$SELF" | grep -E '^\+[^+]')
 else
     NAMES=$(git diff --cached --name-only --diff-filter=AMCR -- . "$SELF")
     ADDED=$(git diff --cached -U0 -- . "$SELF" | grep -E '^\+[^+]')
@@ -71,9 +81,9 @@ if compgen -G "$PATCHES/*.patch" >/dev/null; then
     for f in "$PATCHES"/*.patch; do
         [[ -r "$f" ]] || report "can not read the out-of-tree patch $f" "fix its permissions"
     done
-    if [[ -n "$patch_lines" ]]; then
-        if (( $# > 0 )); then
-            DIFF=$(git log --format= -p -U0 --src-prefix=a/ --dst-prefix=b/ "$1" -- . "$SELF")
+    if [[ -n "$patch_lines" && "$MODE" != message ]]; then
+        if [[ "$MODE" == range ]]; then
+            DIFF=$(git log --format= -p -U0 --src-prefix=a/ --dst-prefix=b/ "$RANGE" -- . "$SELF")
         else
             DIFF=$(git diff --cached -U0 --src-prefix=a/ --dst-prefix=b/ -- . "$SELF")
         fi
@@ -113,11 +123,18 @@ hits=$(printf '%s\n' "$ADDED" | grep -E '\b[0-9a-fA-F]{32,}\b' | grep -v 'gist.g
 [[ -n "$hits" ]] && report "long hex literal (key or hash?)" "$hits"
 
 # 7. Site-specific deny list kept outside the repo (one fixed string per line):
-#    hostnames, customer names, emails, public IPs of our own hosts.
+#    hostnames, customer names, emails, public IPs of our own hosts, vendor names
+#    that live only in the database. With a rev-range the commit messages are
+#    checked too; for a commit being made, the commit-msg hook does that:
+#    scripts/check-sensitive.sh --message <file>
 DENY=${CHECK_SENSITIVE_DENYLIST:-${HOME:-}/.config/dsiprouter/denylist.txt}
 if [[ -r "$DENY" ]]; then
     hits=$(printf '%s\n' "$ADDED" | grep -iFf "$DENY")
     [[ -n "$hits" ]] && report "deny-listed value ($DENY)" "$hits"
+    if [[ -n "$MESSAGES" ]]; then
+        hits=$(printf '%s\n' "$MESSAGES" | grep -iFf "$DENY")
+        [[ -n "$hits" ]] && report "deny-listed value in a commit message ($DENY)" "$hits"
+    fi
 fi
 
 if (( fail )); then

@@ -1,0 +1,120 @@
+-- FAS guard: abandon a carrier attempt before answer and send it again to the same
+-- gateway when the attempt shows a pattern that, on this site, ends in false answer
+-- supervision. Kamailio (route[FAS_GUARD_*]) applies two kinds of rule, each one row:
+--
+--   rule='verifier': trigger_label fetched the attempt's STIR/SHAKEN cert and
+--     require_label had not within wait_ms of signing ('' = no requirement: the
+--     trigger's fetch alone is enough, once wait_ms has passed). Both are
+--     dsip_asn_overrides labels (fetch IPs); scripts/fas_guard_feed.py pushes the
+--     fetches of every label a rule names to Kamailio as nginx logs them.
+--   rule='media': trigger_label is a dsip_media_ip_labels label (a trailing '?' on
+--     the label is ignored) of the carrier's 18x SDP media IP; require_label and
+--     wait_ms are not used.
+--
+-- Scope: gwgroupid (the carrier; 0 = every carrier) and, for verifier rules,
+-- network: the call's terminating network from its LNP OCN (TMO, VZW, ATT, see
+-- dsip_lcr_ring_guard_ocn; OTHER for the rest) or ANY. Rules overlap freely: an
+-- attempt is retried when any rule that applies to it fires.
+--
+-- A fired attempt is cancelled and sent again to the same gateway, at most
+-- max_retries times per call; after that, or once answered, it is only labelled.
+-- Each decision is a dsip_lcr_fas_guard_log row as it happens, each abandoned attempt
+-- an acc row (487, sip_reason 'FAS Guard: ...').
+--
+-- The rules are site data and are not seeded here. After a change:
+--     kamcmd htable.reload fasgv; kamcmd htable.reload fasgr; kamcmd htable.reload fasgl
+--     kamcmd htable.reload fasgm; kamcmd htable.reload fasgmip
+-- (all reload hourly; the feed re-reads labels every minute).
+-- Created by resources/schema/fork_schema.sql (apply.sh); this file is the reference copy.
+CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard` (
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `rule` enum('verifier','media') NOT NULL,
+  `gwgroupid` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'carrier gateway group (dr_gw_lists.id); 0 = every carrier',
+  `network` varchar(8) NOT NULL DEFAULT 'ANY' COMMENT 'verifier: TMO, VZW, ATT, OTHER or ANY',
+  `trigger_label` varchar(128) NOT NULL COMMENT 'verifier: dsip_asn_overrides label; media: dsip_media_ip_labels label without its trailing ?',
+  `require_label` varchar(128) NOT NULL DEFAULT '' COMMENT 'verifier: dsip_asn_overrides label that must also have fetched; empty = none',
+  `wait_ms` int(10) unsigned NOT NULL DEFAULT 4000 COMMENT 'verifier: how long after signing require_label has to fetch',
+  `max_retries` tinyint(3) unsigned NOT NULL DEFAULT 1 COMMENT 'same-gateway retries per call',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `description` varchar(255) NOT NULL DEFAULT '',
+  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_fas_guard` (`rule`,`gwgroupid`,`network`,`trigger_label`,`require_label`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='FAS guard rules: abandon and retry on the same gateway';
+
+CREATE TABLE IF NOT EXISTS `dsip_lcr_fas_guard_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `created_at` datetime(3) NOT NULL DEFAULT current_timestamp(3),
+  `call_id` varchar(255) NOT NULL,
+  `token` char(10) NOT NULL DEFAULT '' COMMENT 'cert-URL token of the attempt (dsip_stirshaken_verification.token)',
+  `carrier` varchar(64) NOT NULL DEFAULT '',
+  `gwid` int(10) unsigned NOT NULL DEFAULT 0,
+  `network` varchar(8) NOT NULL DEFAULT '',
+  `rule_id` int(10) unsigned NOT NULL DEFAULT 0 COMMENT 'dsip_lcr_fas_guard.id',
+  `rule` enum('verifier','media') NOT NULL,
+  `detail` varchar(255) NOT NULL DEFAULT '',
+  `action` enum('retried','answered','limit') NOT NULL COMMENT 'retried: cancelled and sent again; answered: matched after answer; limit: max_retries used',
+  `attempt` tinyint(3) unsigned NOT NULL DEFAULT 0 COMMENT '0 = the first attempt on this gateway',
+  PRIMARY KEY (`id`),
+  KEY `idx_fas_guard_log_call` (`call_id`),
+  KEY `idx_fas_guard_log_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='FAS guard decisions, written as they happen';
+
+-- htable fasgl: label code -> label, for every label an enabled verifier rule names.
+-- The code (CRC32 of the label) is how the feed and Kamailio name a label; trig = 1 when
+-- some rule triggers on it (the feed then also flags the token for a decision).
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_labels` AS
+SELECT CAST(CRC32(`x`.`label`) AS CHAR) AS `code`, `x`.`label` AS `label`, MAX(`x`.`trig`) AS `trig`
+FROM (SELECT `trigger_label` AS `label`, 1 AS `trig` FROM `dsip_lcr_fas_guard`
+      WHERE `rule` = 'verifier' AND `enabled` = 1
+      UNION ALL
+      SELECT `require_label`, 0 FROM `dsip_lcr_fas_guard`
+      WHERE `rule` = 'verifier' AND `enabled` = 1 AND `require_label` <> '') `x`
+GROUP BY `x`.`label`;
+
+-- htable fasgv: "<gwid>:<network>" -> enabled verifier rule ids ("3,7"); gwid 0 = every
+-- carrier. A gwgroup is expanded to its gateways (a gateway is also in LCR-generated
+-- lists, so Kamailio keys on the branch's gateway, never on a gwgroup).
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_v` AS
+SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`network`) AS `scope_key`,
+       GROUP_CONCAT(`r`.`id` ORDER BY `r`.`id`) AS `rule_ids`
+FROM `dsip_lcr_fas_guard` `r`
+LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid`
+LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0
+WHERE `r`.`rule` = 'verifier' AND `r`.`enabled` = 1 AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL)
+GROUP BY `scope_key`;
+
+-- htable fasgr: verifier rule id -> "trigger_code:require_code:wait_ms:max_retries"
+-- (require_code 0 = no requirement)
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_r` AS
+SELECT CAST(`id` AS CHAR) AS `rule_id`,
+       CONCAT(CRC32(`trigger_label`), ':', IF(`require_label` = '', 0, CRC32(`require_label`)), ':',
+              `wait_ms`, ':', `max_retries`) AS `rule_val`
+FROM `dsip_lcr_fas_guard` WHERE `rule` = 'verifier' AND `enabled` = 1;
+
+-- htable fasgm: "<gwid>:<media label>" -> "rule_id:max_retries"; gwid 0 = every carrier
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_m` AS
+SELECT CONCAT(IFNULL(`g`.`gwid`, 0), ':', `r`.`trigger_label`) AS `scope_key`,
+       CONCAT(MIN(`r`.`id`), ':', MIN(`r`.`max_retries`)) AS `rule_val`
+FROM `dsip_lcr_fas_guard` `r`
+LEFT JOIN `dr_gw_lists` `l` ON `l`.`id` = `r`.`gwgroupid`
+LEFT JOIN `dr_gateways` `g` ON FIND_IN_SET(`g`.`gwid`, `l`.`gwlist`) > 0
+WHERE `r`.`rule` = 'media' AND `r`.`enabled` = 1 AND (`r`.`gwgroupid` = 0 OR `g`.`gwid` IS NOT NULL)
+GROUP BY `scope_key`;
+
+-- htable fasgmip: media IP -> label, for labels an enabled media rule names. An exact IP
+-- is its own key; a /24 or /16 range is keyed "a.b.c." / "a.b." (other prefix lengths
+-- are not matched).
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lcr_fas_guard_mip` AS
+SELECT CASE
+         WHEN `l`.`ip_addr` NOT LIKE '%/%' THEN `l`.`ip_addr`
+         WHEN `l`.`ip_addr` LIKE '%/24' THEN CONCAT(SUBSTRING_INDEX(`l`.`ip_addr`, '.', 3), '.')
+         ELSE CONCAT(SUBSTRING_INDEX(`l`.`ip_addr`, '.', 2), '.')
+       END AS `ip_key`,
+       MAX(`r`.`trigger_label`) AS `label`
+FROM `dsip_media_ip_labels` `l`
+JOIN `dsip_lcr_fas_guard` `r` ON `r`.`rule` = 'media' AND `r`.`enabled` = 1
+  AND `r`.`trigger_label` = TRIM(TRAILING '?' FROM `l`.`label`)
+WHERE `l`.`ip_addr` NOT LIKE '%:%'
+  AND (`l`.`ip_addr` NOT LIKE '%/%' OR `l`.`ip_addr` LIKE '%/24' OR `l`.`ip_addr` LIKE '%/16')
+GROUP BY `ip_key`;
