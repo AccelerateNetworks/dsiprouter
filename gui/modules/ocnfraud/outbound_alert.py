@@ -20,7 +20,8 @@ site data):
                                                      # host may spend per month
   DID_REPUTATION_OUTBOUND_PER_RUN = 150              # credits per run at most
   DID_REPUTATION_OUTBOUND_BCC = 'noc@example.net'    # optional internal copy
-  DID_REPUTATION_OUTBOUND_REALERT_DAYS = 7           # quiet period per number
+  DID_REPUTATION_OUTBOUND_REALERT_DAYS = 7           # still-flagged reminder interval
+  DID_REPUTATION_OUTBOUND_REFRESH_DAYS = 7           # re-check reported numbers this often
 
 Mail goes out through the carrier mailbox (CARRIER_SMTP_*), the account the
 carrier_email module already sends with.
@@ -44,6 +45,7 @@ from . import did_reputation as rep
 
 LOOKBACK_MINUTES = 30
 REALERT_DAYS = 7
+REFRESH_DAYS = 7
 
 CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS dsip_did_reputation_outbound_alert (
@@ -120,39 +122,76 @@ def _fmt_number(orig_tn):
     return '+' + orig_tn if len(orig_tn) == 11 else orig_tn
 
 
-def _compose(gwg, flagged, calls_by_tn):
-    n = len(flagged)
-    subject = (f"Caller ID reputation: {n} outbound number{'s' if n != 1 else ''} "
-               f"flagged as spam")
+def _calls_lines(calls):
+    if not calls:
+        return []
+    out = ["    Recent calls (last 24 h, newest first):"]
+    for c in calls:
+        out.append(f"      {c['time']:%Y-%m-%d %H:%M}  to {c['dst_ouser']}  "
+                   f"{c['sip_code']} {c['sip_reason']}".rstrip())
+    return out
+
+
+def _plural(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def _compose(gwg, report, calls_by_tn):
+    """report: {'new': [row], 'improved': [(row, prev_risk)], 'changed': [(row, prev_risk)],
+    'reminder': [row]}"""
+    new, improved, changed, reminder = (report.get(k, []) for k in ('new', 'improved', 'changed', 'reminder'))
+    bits = []
+    if new:
+        bits.append(f"{len(new)} newly flagged")
+    if improved:
+        bits.append(f"{len(improved)} no longer flagged")
+    if changed:
+        bits.append(f"{len(changed)} changed")
+    if reminder:
+        bits.append(f"{len(reminder)} still flagged")
+    subject = "Caller ID reputation: " + ", ".join(bits)
     lines = [
         "Hello,",
         "",
-        ("The caller ID below was" if n == 1 else f"These {n} caller IDs were") +
-        " used on your outbound calls through us and" +
-        (" is" if n == 1 else " are") + " currently flagged by the reputation sources CallerAPI checks.",
-        "Terminating carriers and phone apps act on these labels: calls from a flagged",
-        "number can be shown as \"Spam Likely\", sent to voicemail, rejected or answered",
-        "with a busy signal (486) on some routes while the same call completes on others.",
+        "This is the daily reputation report for the caller IDs used on your outbound",
+        "calls through us, from the sources CallerAPI checks. Terminating carriers and",
+        "phone apps act on these labels: calls from a flagged number can be shown as",
+        "\"Spam Likely\", sent to voicemail, rejected or answered with a busy signal (486)",
+        "on some routes while the same call completes on others.",
         "",
     ]
-    for row in flagged:
-        tn = row['orig_tn']
-        lines.append(f"{_fmt_number(tn)}  ({row['risk']})")
+
+    def entry(row, head):
+        lines.append(f"{_fmt_number(row['orig_tn'])}  {head}")
         for f in _flags(row):
             lines.append(f"    - {f}")
-        calls = calls_by_tn.get(tn) or []
-        if calls:
-            lines.append("    Recent calls (last 24 h, newest first):")
-            for c in calls:
-                lines.append(f"      {c['time']:%Y-%m-%d %H:%M}  to {c['dst_ouser']}  "
-                             f"{c['sip_code']} {c['sip_reason']}".rstrip())
+        lines.extend(_calls_lines(calls_by_tn.get(row['orig_tn'])))
         lines.append("")
+
+    if new:
+        lines += [f"NEWLY FLAGGED ({len(new)})", ""]
+        for r in new:
+            entry(r, f"({r['risk']})")
+    if improved:
+        lines += [f"NO LONGER FLAGGED ({len(improved)})", ""]
+        for r, prev in improved:
+            lines.append(f"{_fmt_number(r['orig_tn'])}  was {prev}, now {r['risk']}")
+            lines.append("")
+    if changed:
+        lines += [f"CHANGED ({len(changed)})", ""]
+        for r, prev in changed:
+            entry(r, f"was {prev}, now {r['risk']}")
+    if reminder:
+        lines += [f"STILL FLAGGED, weekly reminder ({len(reminder)})", ""]
+        for r in reminder:
+            entry(r, f"({r['risk']})")
     lines += [
         "Labels like these usually clear after the number's owner registers it with the",
         "analytics providers (for example through the Free Caller Registry, freecallerregistry.com)",
         "or disputes the label with the listing party.",
         "",
-        f"Checked {datetime.now():%Y-%m-%d %H:%M %Z}".rstrip() + "; a number is reported again at most once a week.",
+        f"Checked {datetime.now():%Y-%m-%d %H:%M %Z}".rstrip() + ". Reported numbers in use are re-checked weekly;",
+        "a number that stays flagged is mentioned again at most once a week.",
     ]
     return subject, "\n".join(lines) + "\n"
 
@@ -199,16 +238,26 @@ def run(dry_run=False, lookback_minutes=LOOKBACK_MINUTES):
         if not tns:
             continue
 
+        with connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT orig_tn, risk, alerted_at FROM dsip_did_reputation_outbound_alert "
+                            "WHERE gwgroupid = %(gwg)s AND orig_tn IN %(tns)s", {'gwg': gwg, 'tns': tuple(tns)})
+                done = {r['orig_tn']: r for r in cur.fetchall()}
+
+        # Numbers we have reported are re-bought weekly so an improvement (or a
+        # change) is seen; everything else keeps the 90-day cache.
+        refresh = int(_setting('DID_REPUTATION_OUTBOUND_REFRESH_DAYS', REFRESH_DAYS))
         cached = rep.get_cached_many(tns)
         rows = {}
         for tn in tns:
+            max_age = refresh if tn in done else rep.CACHE_MAX_AGE_DAYS
             row = cached.get(tn)
             fresh = row is not None and not row.get('lookup_error') and row['looked_up_at'] is not None \
-                and (datetime.now() - row['looked_up_at']).days < rep.CACHE_MAX_AGE_DAYS
+                and datetime.now() - row['looked_up_at'] < timedelta(days=max_age)
             if not fresh:
                 if remaining <= 0 or not rep.configured():
                     continue
-                row = rep.lookup(tn)
+                row = rep.lookup(tn, max_age_days=max_age)
                 remaining -= 1
                 if row is None or row.get('global_error'):
                     # bad key or no credits: every further lookup would fail the same way
@@ -217,32 +266,39 @@ def run(dry_run=False, lookback_minutes=LOOKBACK_MINUTES):
             if row and not row.get('lookup_error'):
                 rows[tn] = row
 
-        flagged_all = [r for r in rows.values() if r['risk'] in risks]
-        if not flagged_all:
-            continue
-
-        with connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT orig_tn, risk, alerted_at FROM dsip_did_reputation_outbound_alert "
-                            "WHERE gwgroupid = %(gwg)s AND orig_tn IN %(tns)s",
-                            {'gwg': gwg, 'tns': tuple(r['orig_tn'] for r in flagged_all)})
-                done = {r['orig_tn']: r for r in cur.fetchall()}
-        # a number is reported at most once per quiet period, whatever its verdict does
+        # A still-flagged number is mentioned at most once per quiet period; a
+        # change of verdict is reported when seen (at most weekly, the refresh
+        # interval); a number that stays clean is never mentioned.
         quiet = int(_setting('DID_REPUTATION_OUTBOUND_REALERT_DAYS', REALERT_DAYS))
-        flagged = [r for r in flagged_all
-                   if r['orig_tn'] not in done
-                   or datetime.now() - done[r['orig_tn']]['alerted_at'] >= timedelta(days=quiet)]
-        if not flagged:
+        report = {'new': [], 'improved': [], 'changed': [], 'reminder': []}
+        for tn, r in rows.items():
+            prev = done.get(tn)
+            flagged = r['risk'] in risks
+            if prev is None:
+                if flagged:
+                    report['new'].append(r)
+            elif prev['risk'] != r['risk']:
+                was_flagged = prev['risk'] in risks
+                if was_flagged and not flagged:
+                    report['improved'].append((r, prev['risk']))
+                elif flagged:
+                    report['changed'].append((r, prev['risk']))
+            elif flagged and datetime.now() - prev['alerted_at'] >= timedelta(days=quiet):
+                report['reminder'].append(r)
+        reported = report['new'] + [r for r, _ in report['improved']] + \
+            [r for r, _ in report['changed']] + report['reminder']
+        if not reported:
             continue
 
         calls_by_tn = {}
         with connection() as conn:
             with conn.cursor() as cur:
-                for r in flagged:
-                    cur.execute(CALLS_SQL, {'gwg': gwg, 'users': _variants(r['orig_tn'])})
-                    calls_by_tn[r['orig_tn']] = cur.fetchall()
+                for r in reported:
+                    if r['risk'] in risks:
+                        cur.execute(CALLS_SQL, {'gwg': gwg, 'users': _variants(r['orig_tn'])})
+                        calls_by_tn[r['orig_tn']] = cur.fetchall()
 
-        subject, body = _compose(gwg, flagged, calls_by_tn)
+        subject, body = _compose(gwg, report, calls_by_tn)
         if dry_run:
             print(f'--- gwgroup {gwg} -> {", ".join(recipients)} (dry run, not sent)')
             print('Subject: ' + subject)
@@ -252,14 +308,14 @@ def run(dry_run=False, lookback_minutes=LOOKBACK_MINUTES):
         sent += 1
         with connection() as conn:
             with conn.cursor() as cur:
-                for r in flagged:
+                for r in reported:
                     cur.execute(
                         "INSERT INTO dsip_did_reputation_outbound_alert (orig_tn, gwgroupid, risk, detail, alerted_at) "
                         "VALUES (%(tn)s, %(gwg)s, %(risk)s, %(detail)s, NOW()) "
                         "ON DUPLICATE KEY UPDATE risk = VALUES(risk), detail = VALUES(detail), alerted_at = NOW()",
                         {'tn': r['orig_tn'], 'gwg': gwg, 'risk': r['risk'],
                          'detail': '; '.join(_flags(r))[:255]})
-        print(f'outbound_alert: gwgroup {gwg}: reported {len(flagged)} number(s)')
+        print(f'outbound_alert: gwgroup {gwg}: ' + ', '.join(f'{k} {len(v)}' for k, v in report.items()))
     return sent
 
 
