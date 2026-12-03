@@ -51,6 +51,7 @@ from modules.api.auth.routes import user
 from modules.enhanced_cdr.routes import enhanced_cdr
 from modules.lcr.routes import lcr
 from modules.complaint_portal.routes import complaint_portal
+from modules.redress.routes import redress
 from modules.api.auth.functions import getUserRoles, parseRoleString, lookupUserRoles
 from util.security import Credentials, urandomChars, AES_CTR
 from util.audit import RequestAuditor, engineInserter, clearActor
@@ -96,6 +97,7 @@ app.register_blueprint(license_manager)
 app.register_blueprint(enhanced_cdr)
 app.register_blueprint(lcr)
 app.register_blueprint(complaint_portal)
+app.register_blueprint(redress)
 app.register_blueprint(Blueprint('docs', 'docs', static_url_path='/docs', static_folder=settings.DSIP_DOCS_DIR))
 csrf = CSRFProtect(app)
 csrf.exempt(api)
