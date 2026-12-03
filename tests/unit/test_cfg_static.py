@@ -344,6 +344,17 @@ class DeclinePath(unittest.TestCase):
         self.assertEqual(raw, [])
 
 
+class StirShakenSignsDialogInitiatingOnly(unittest.TestCase):
+    """A mid-call re-INVITE was signed again (same cert-URL token as the call's
+    INVITE): only the initial INVITE of each branch gets an Identity."""
+
+    def test_reinvite_not_signed(self):
+        r = extract_route(STIR, 'STIRSHAKEN_OUTBOUND')
+        i = r.index('if (has_totag()) {')
+        self.assertLess(i, r.index('stirshaken_add_identity_with_key('))
+        self.assertIn('remove_hf("Identity");\n        return;', r[i:i + 80])
+
+
 class NoRealNumbers(unittest.TestCase):
     """Configs ship to a public fork: only 555-01xx fictional numbers (plus
     upstream's MS Teams example) may appear."""
