@@ -398,6 +398,15 @@ class CnamCacheDurability(unittest.TestCase):
         self.assertIn('if ($time(mday) < 15) {', CFG)
 
 
+class ProtectedNumberDowngradeDeclines(unittest.TestCase):
+    def test_rule_b_declines_and_rule_a_still_503(self):
+        b = extract_route(preprocess_roles(CFG, 'SBC'), 'ATTEST_DOWNGRADE_CHECK')
+        rule_b = b[b.index('routed to protected destination, downgraded'):]
+        self.assertIn('sl_reply("603", "Declined', rule_b)
+        rule_a = b[:b.index('# Rule B')]
+        self.assertIn('sl_reply("503"', rule_a)
+
+
 class SiptraceSendSocket(unittest.TestCase):
     def test_hep_send_socket_is_opt_in(self):
         with open(os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')) as f:
