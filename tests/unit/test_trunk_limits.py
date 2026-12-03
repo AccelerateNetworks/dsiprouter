@@ -56,8 +56,14 @@ class TrunkLimits(unittest.TestCase):
             self.assertEqual(role.count('route(TRUNK_PROFILE_BRANCH);'), 1)
             prof = extract_route(role, 'TRUNK_PROFILE_BRANCH')
             self.assertIn('unset_dlg_profile("trunk"', prof)
-            # only in branch_route (via TRUNK_PROFILE_BRANCH) and failure_route
-            self.assertEqual(len(re.findall(r'unset_dlg_profile\("trunk"', role)), 2)
+            # only in branch_route (via TRUNK_PROFILE_BRANCH) and failure_route (directly,
+            # and via FAS_GUARD_RETRY where WITH_LCR, called from MANAGE_FAILURE only)
+            fas = role.count('route(FAS_GUARD_RETRY);')
+            self.assertLessEqual(fas, 1)
+            if fas:
+                self.assertIn('route(FAS_GUARD_RETRY);', extract_route(role, 'MANAGE_FAILURE'))
+                self.assertIn('unset_dlg_profile("trunk"', extract_route(role, 'FAS_GUARD_RETRY'))
+            self.assertEqual(len(re.findall(r'unset_dlg_profile\("trunk"', role)), 2 + fas)
             self.assertIn('unset_dlg_profile("trunk"', extract_route(role, 'MANAGE_FAILURE'))
 
     def test_failover_releases_failed_trunk_first(self):

@@ -1,0 +1,15 @@
+[Unit]
+Description=FAS guard: push STIR/SHAKEN cert fetches by labelled verifiers to Kamailio as they happen
+After=network-online.target mariadb.service kamailio.service nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# root, like the once-a-minute ingest: reads the nginx log, and the DB over the socket
+Environment=STIRSHAKEN_NGINX_LOG=/var/log/nginx/certs.example.net/access.log
+ExecStart=/usr/bin/python3 /opt/dsiprouter/scripts/fas_guard_feed.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
