@@ -791,6 +791,36 @@ def _acc_callids(prefix):
     return rows
 
 
+def _b2bua_ctl(msg):
+    """a datagram to the B2BUA's control port; its reply"""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as so:
+        so.settimeout(2)
+        so.sendto(msg.encode(), ("127.0.0.1", 5091))
+        try:
+            return so.recvfrom(500)[0].decode()
+        except OSError:
+            return ""
+
+
+def _b2bua_stat(name):
+    m = re.search(rf"\b{name}=(\d+)", _b2bua_ctl("stats"))
+    return int(m.group(1)) if m else -1
+
+
+async def _reinvites(c, want, timeout=10):
+    """the re-INVITEs the PBX's dialog gets (up to `want`)"""
+    got, end = [], time.monotonic() + timeout
+    while time.monotonic() < end and len(got) < want:
+        try:
+            m = await asyncio.wait_for(c.d.events.get(), 0.5)
+            if getattr(m, "method", "") == "INVITE":
+                got.append(m)
+        except asyncio.TimeoutError:
+            pass
+    return got
+
+
 async def _redial_flow(S, first, n, trigger_redial):
     """a hairpinned call, answered by the first carrier; trigger_redial(cid) makes the
     guard redial it; checks the PBX's call survives on the next carrier"""
@@ -809,19 +839,17 @@ async def _redial_flow(S, first, n, trigger_redial):
     # only reaches the carriers here because the lab's carriers are local addresses)
     srcs = {inc.src[0] for inc in S.ua.incoming.values() if inc.invite.get("Call-ID", "").startswith(cid + "-fas")}
     S.check(srcs and "127.0.0.1" not in srcs, f"B-legs leave from Kamailio's address ({sorted(srcs)})")
+    rb0 = _b2bua_stat("ringbacks")
     await trigger_redial(cid + "-fas1")
-    reinvite = None
-    end = time.monotonic() + 10
-    while time.monotonic() < end and reinvite is None:
-        try:
-            m = await asyncio.wait_for(c.d.events.get(), 0.5)
-            if getattr(m, "method", "") == "INVITE":
-                reinvite = m
-        except asyncio.TimeoutError:
-            pass
+    # two re-INVITEs: onto the ringback tone while the new leg is set up, then onto that leg
+    re_inv = await _reinvites(c, 2)
     t2 = carriers_tried(S.ua, cid + "-fas2")
     old = _callee_dialog(S, cid + "-fas1")
-    S.check(reinvite is not None, "the PBX was re-INVITEd onto the new leg")
+    S.check(len(re_inv) == 2, f"the PBX was re-INVITEd onto ringback and then onto the new leg ({len(re_inv)})")
+    ports = [re.search(r"m=audio (\d+)", m.body or "") for m in re_inv]
+    S.check(len(ports) == 2 and all(ports) and ports[0].group(1) != ports[1].group(1),
+            "ringback and the new leg are different media sessions")
+    S.check(rb0 >= 0 and _b2bua_stat("ringbacks") == rb0 + 1, "rtpengine was told to play the ringback")
     S.check(len(t2) >= 1 and t2[-1][0] != first and t2[-1][2] == 200, "redialed to another carrier, which answered")
     S.check(old is not None and old.ended, "the first carrier's leg was ended")
     # ACKs and BYEs the B2BUA sends reach the carriers from Kamailio's address too
@@ -883,6 +911,44 @@ async def o30_fas_b2bua_redial_on_fake_ringback(S):
         await _redial_flow(S, first, 50, trig)
         log = sql("SELECT detail FROM dsip_lcr_fas_guard_log WHERE detail LIKE 'fake ringback%' ORDER BY id DESC LIMIT 1") or []
         S.check(log and log[0]["detail"].endswith("; redialed"), "fake ringback labelled and redialed")
+    finally:
+        _fas_clean(S)
+
+
+async def o34_fas_b2bua_second_redial_skips_both(S):
+    # a call redialed twice must not come back to the first carrier: the B2BUA tells
+    # Kamailio every carrier that already answered, not only the latest
+    first = await _first_carrier(S, dst(55))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=30000, mx=0, gwgroupid=_gwgroup_of(S, first), answered_wait=60000, redial=1)
+    _fas_reload(S)
+    try:
+        S.check(await _b2bua_alive(S), "B2BUA heartbeat")
+        S.uas("carrier", {"*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(56)), OUT_CLI)
+        cid = c.d.call_id
+        r = await c.final(15)
+        if r is not None and r.code == 200:
+            await c.ack()
+        t1 = carriers_tried(S.ua, cid + "-fas1")
+        S.check(r is not None and r.code == 200 and len(t1) == 1 and t1[0][0] == first, "answered by the first carrier")
+        S.check(_b2bua_ctl("redial " + cid) == "ok", "first redial accepted")
+        await _reinvites(c, 2)
+        t2 = carriers_tried(S.ua, cid + "-fas2")
+        S.check(len(t2) >= 1 and t2[-1][2] == 200 and t2[-1][0] != first, f"second leg on another carrier ({t2})")
+        await asyncio.sleep(0.5)
+        S.check(_b2bua_ctl("redial " + cid) == "ok", "second redial accepted")
+        await _reinvites(c, 2)
+        t3 = carriers_tried(S.ua, cid + "-fas3")
+        used = {first} | {t[0] for t in t2}
+        S.check(len(t3) >= 1 and t3[-1][2] == 200, f"third leg answered ({t3})")
+        S.check(t3 and not ({t[0] for t in t3} & used), f"third leg tried neither earlier carrier ({sorted(used)} -> {t3})")
+        S.check(not c.d.ended, "the PBX's call is still up")
+        await c.bye()
+        await asyncio.sleep(1.0)
+        S.check(_b2bua_ctl("redial " + cid) != "", "B2BUA still answering")
     finally:
         _fas_clean(S)
 
@@ -1309,6 +1375,7 @@ SCENARIOS = [
     ("o29_fas_b2bua_redial_answered", o29_fas_b2bua_redial_answered, {"role": "lcr"}),
     ("o30_fas_b2bua_redial_on_fake_ringback", o30_fas_b2bua_redial_on_fake_ringback, {"role": "lcr"}),
     ("o31_fas_b2bua_down_routes_direct", o31_fas_b2bua_down_routes_direct, {"role": "lcr"}),
+    ("o34_fas_b2bua_second_redial_skips_both", o34_fas_b2bua_second_redial_skips_both, {"role": "lcr"}),
     ("o32_fas_voice_without_verifier_is_fake_voicemail", o32_fas_voice_without_verifier_is_fake_voicemail, {"role": "lcr"}),
     ("o33_fas_voice_with_verifier_is_not_labelled", o33_fas_voice_with_verifier_is_not_labelled, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
