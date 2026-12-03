@@ -805,6 +805,10 @@ async def _redial_flow(S, first, n, trigger_redial):
     t1 = carriers_tried(S.ua, cid + "-fas1")
     S.check(r is not None and r.code == 200 and len(t1) == 1 and t1[0][0] == first,
             "hairpinned: the B2BUA's leg reached the first carrier and the PBX got its answer")
+    # the carrier must see the B-leg from Kamailio's own address, not 127.0.0.1 (which
+    # only reaches the carriers here because the lab's carriers are local addresses)
+    srcs = {inc.src[0] for inc in S.ua.incoming.values() if inc.invite.get("Call-ID", "").startswith(cid + "-fas")}
+    S.check(srcs and "127.0.0.1" not in srcs, f"B-legs leave from Kamailio's address ({sorted(srcs)})")
     await trigger_redial(cid + "-fas1")
     reinvite = None
     end = time.monotonic() + 10
@@ -820,6 +824,12 @@ async def _redial_flow(S, first, n, trigger_redial):
     S.check(reinvite is not None, "the PBX was re-INVITEd onto the new leg")
     S.check(len(t2) >= 1 and t2[-1][0] != first and t2[-1][2] == 200, "redialed to another carrier, which answered")
     S.check(old is not None and old.ended, "the first carrier's leg was ended")
+    # ACKs and BYEs the B2BUA sends reach the carriers from Kamailio's address too
+    acks = {getattr(inc.dialog, "ack_src", ("none",))[0] for inc in S.ua.incoming.values()
+            if inc.invite.get("Call-ID", "").startswith(cid + "-fas") and inc.dialog is not None}
+    S.check(acks and "127.0.0.1" not in acks and "none" not in acks, f"carriers got their ACKs from Kamailio ({sorted(acks)})")
+    S.check(old is not None and getattr(old, "bye_src", ("127.0.0.1",))[0] != "127.0.0.1",
+            f"the first carrier got its BYE from Kamailio ({getattr(old, 'bye_src', None)})")
     S.check(not c.d.ended, "the PBX's call is still up")
     acc = _acc_callids(cid)
     S.check(not any(a["callid"] == cid for a in acc), "no acc rows for the hairpinned leg itself")
