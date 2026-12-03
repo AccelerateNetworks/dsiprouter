@@ -398,6 +398,14 @@ class CnamCacheDurability(unittest.TestCase):
         self.assertIn('if ($time(mday) < 15) {', CFG)
 
 
+class SiptraceSendSocket(unittest.TestCase):
+    def test_hep_send_socket_is_opt_in(self):
+        with open(os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')) as f:
+            cfg = f.read()
+        i = cfg.index('modparam("siptrace", "send_sock_addr"')
+        self.assertIn('#!ifdef SIPTRACE_SEND_SOCK', cfg[i - 120:i])
+
+
 class NoRealNumbers(unittest.TestCase):
     """Configs ship to a public fork: only 555-01xx fictional numbers (plus
     upstream's MS Teams example) may appear."""
