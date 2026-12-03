@@ -200,7 +200,7 @@ class EarlyRejectAccounting(unittest.TestCase):
         self.assertNotIn("'500','No Inbound Route'", CFG)
         # inbound: the DID is not ours -> 404 (503 would mark the node down at the carrier)
         self.assertIn("'404','No Inbound Route'", CFG)
-        self.assertIn('sl_reply("404", "No rules defined for number");', CFG)
+        self.assertIn('send_reply("404", "No rules defined for number");', CFG)
         b = extract_route(preprocess_roles(CFG, 'LCR'), 'LCR_DO_ROUTING')
         tail = b[b.rindex('No rules defined for $fu going to $tu'):]
         self.assertIn("'503','No LCR Routes'", tail)
