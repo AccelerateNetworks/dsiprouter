@@ -1874,6 +1874,63 @@ def getIpIntel():
     return jsonify({'data': results})
 
 
+_FAS_LEG_RE = re.compile(r'-fas\d+$')
+
+
+def _ss_attempts(branch_rows, fetch_rows, outcome_rows):
+    """Group one call's signed STIR/SHAKEN branches into call attempts, each
+    with its carrier, how it ended and who fetched its cert (delay measured
+    from that attempt's own signing, not the first attempt's).
+
+    branch_rows:  (token, gw, dest_tn, signed_at, call_id, carrier_name)
+    fetch_rows:   (token, fetch_at, fetch_ip, fetch_ua)
+    outcome_rows: (callid, time, sip_code, sip_reason, lcr_carrier) from acc
+                  INVITE rows (answers) and missed_calls (failures)
+    """
+    by_token = {}
+    for f in fetch_rows:
+        by_token.setdefault(f[0], []).append(f)
+    ordered = sorted(branch_rows, key=lambda r: (r[3], r[4]))
+    # Each outcome row belongs to the latest attempt on the same leg (Call-ID)
+    # signed at or before it, for the same carrier when both name one.
+    leg_outcome = {}
+    for o in sorted(outcome_rows, key=lambda r: r[1]):
+        owner = None
+        for i, b in enumerate(ordered):
+            if b[4] == o[0] and b[3] <= o[1] and (not b[5] or not o[4] or b[5] == o[4]):
+                owner = i
+        if owner is not None and owner not in leg_outcome:
+            leg_outcome[owner] = o
+    attempts = []
+    for i, b in enumerate(ordered):
+        token, gw, dest_tn, signed_at, leg_cid, carrier = b[:6]
+        later = i + 1 < len(ordered)
+        outcome = leg_outcome.get(i)
+        if outcome is not None:
+            code = str(outcome[2] or '')
+            state = 'answered' if code.startswith('2') else 'failed'
+            reason = (code + ' ' + (outcome[3] or '')).strip()
+        else:
+            state = 'failed' if later else 'unknown'
+            reason = ''
+        # Answered, then hung up by the FAS guard and dialed again.
+        if state == 'answered' and later:
+            state = 'redialed'
+        lookups = []
+        for f in by_token.get(token, []):
+            lookups.append({
+                'fetch_ip': f[2], 'fetch_ua': f[3] or '',
+                'fetch_at': f[1].isoformat(),
+                'delay_sec': round((f[1] - signed_at).total_seconds(), 3),
+            })
+        attempts.append({
+            'n': i + 1, 'token': token, 'call_id': leg_cid, 'carrier': carrier or '',
+            'gw': gw, 'dest_tn': dest_tn, 'signed_at': signed_at.isoformat(),
+            'outcome': state, 'reason': reason, 'lookups': lookups,
+        })
+    return attempts
+
+
 @enhanced_cdr.route('/enhanced-cdrs/api/ss-detail/<path:call_id>', methods=['GET'])
 def getSSDetail(call_id):
     """Per-call STIR/SHAKEN detail for the hover waterfall: every signed branch
@@ -1890,13 +1947,24 @@ def getSSDetail(call_id):
         db = startSession()
         _ensure_table(db)
 
+        # A call the FAS guard B2BUA redialed signs one branch per B-leg, each
+        # under its own "<call_id>-fasN" Call-ID; gather the whole call from
+        # whichever leg's row was hovered.
+        base_cid = _FAS_LEG_RE.sub('', call_id)
+        like_base = base_cid.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        cid_params = {'cid': base_cid, 'cid_like': like_base + '-fas%'}
+        cid_where = "(v.call_id = :cid OR v.call_id LIKE :cid_like)"
+
         branch_rows = db.execute(text(
-            "SELECT token, gw, dest_tn, signed_at FROM dsip_stirshaken_verification "
-            "WHERE call_id = :cid ORDER BY signed_at"
-        ), {'cid': call_id}).all()
+            "SELECT v.token, v.gw, v.dest_tn, v.signed_at, v.call_id, "
+            "COALESCE(c.name, '') "
+            "FROM dsip_stirshaken_verification v "
+            "LEFT JOIN dsip_lcr_carriers c ON c.id = v.carrier_id "
+            f"WHERE {cid_where} ORDER BY v.signed_at, v.call_id"
+        ), cid_params).all()
 
         if not branch_rows:
-            return jsonify({'branches': [], 'fetches': []})
+            return jsonify({'branches': [], 'fetches': [], 'attempts': []})
 
         tokens = [r[0] for r in branch_rows]
         origin = min(r[3] for r in branch_rows)  # t=0 for the whole waterfall
@@ -1908,10 +1976,22 @@ def getSSDetail(call_id):
             f"WHERE token IN ({ph}) ORDER BY fetch_at"
         ), params).all()
 
+        # Final answers per leg (acc INVITE rows) and failures (missed_calls),
+        # used to say how each attempt ended.
+        acc_where = "(callid = :cid OR callid LIKE :cid_like)"
+        outcome_rows = db.execute(text(
+            f"SELECT callid, time, sip_code, sip_reason, lcr_carrier FROM acc "
+            f"WHERE {acc_where} AND method = 'INVITE' "
+            f"UNION ALL "
+            f"SELECT callid, time, sip_code, sip_reason, lcr_carrier FROM missed_calls "
+            f"WHERE {acc_where} AND method = 'INVITE'"
+        ), cid_params).all()
+
         branches = [{
             'token': r[0], 'gw': r[1], 'dest_tn': r[2],
             'signed_at': r[3].isoformat(),
             'elapsed_sec': (r[3] - origin).total_seconds(),
+            'call_id': r[4], 'carrier': r[5],
         } for r in branch_rows]
 
         fetches = [{
@@ -1919,7 +1999,9 @@ def getSSDetail(call_id):
             'elapsed_sec': (r[1] - origin).total_seconds(),
         } for r in fetch_rows]
 
-        return jsonify({'branches': branches, 'fetches': fetches})
+        attempts = _ss_attempts(branch_rows, fetch_rows, outcome_rows)
+
+        return jsonify({'branches': branches, 'fetches': fetches, 'attempts': attempts})
     except Exception as ex:
         debugException(ex)
         return jsonify({'error': str(ex)}), 500
