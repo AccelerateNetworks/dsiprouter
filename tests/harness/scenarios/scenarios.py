@@ -260,10 +260,10 @@ async def o13_ring_guard_all_silent_503(S):
 TRIG, REQ, MEDIA = "Harness Trigger", "Harness Verifier", "Harness Media"
 
 
-def _fas_rule(rule, trigger, require="", wait=1000, mx=1, gwgroupid=0, network="ANY"):
+def _fas_rule(rule, trigger, require="", wait=1000, mx=1, gwgroupid=0, network="ANY", action="retry_same"):
     sql("INSERT INTO dsip_lcr_fas_guard (rule, gwgroupid, network, trigger_label, require_label, wait_ms, "
-        f"max_retries, description) VALUES ('{rule}', {gwgroupid}, '{network}', '{trigger}', '{require}', "
-        f"{wait}, {mx}, 'harness')")
+        f"max_retries, action, description) VALUES ('{rule}', {gwgroupid}, '{network}', '{trigger}', '{require}', "
+        f"{wait}, {mx}, '{action}', 'harness')")
 
 
 def _fas_reload(S):
@@ -551,6 +551,61 @@ async def o21_fas_attempt_ended_not_judged(S):
     finally:
         _fas_clean(S)
 
+
+async def o22_fas_next_carrier(S):
+    # action next_carrier: the abandoned attempt is not sent again to its gateway; the
+    # call fails over to the next carrier, which answers
+    first = await _first_carrier(S, dst(33))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=1000, mx=1, gwgroupid=_gwgroup_of(S, first), action="next_carrier")
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["ring"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(34)), OUT_CLI)
+        await _fas_fetched(S, c.d.call_id, [TRIG])
+        r = await c.final(30)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        if r is not None and r.code == 200:
+            await c.ack()
+            await c.bye()
+        log, acc = _fas_log(c.d.call_id), _fas_acc(c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check(len(tried) == 2 and tried[0][0] == first and tried[0][2] == 487 and tried[1][0] != first,
+                "abandoned, then the next carrier")
+        S.check(len(log) == 1 and log[0]["action"] == "retried", "one decision")
+        S.check(len(acc) == 1 and acc[0]["sip_code"] == "487", "one acc row for the abandoned attempt")
+        S.note(f"tried={tried} log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o23_fas_next_carrier_none_left_503(S):
+    # every carrier rings and every attempt is abandoned (next_carrier): the PBX gets
+    # 503 once no carrier is left, not the last attempt's 487
+    _fas_rule("verifier", TRIG, REQ, wait=500, mx=9, action="next_carrier")
+    _fas_reload(S)
+    try:
+        S.uas("carrier", ["ring"])
+        c = await S.ua.invite(pbx(S), S.uri(dst(35)), OUT_CLI)
+        seen, r = set(), None
+        t0 = time.monotonic()
+        while r is None and time.monotonic() - t0 < 40:
+            m = re.search(r"value:\s*([0-9a-f]{10})", S.rpc("htable.get", "fascall", "s:" + c.d.call_id + "::cur"))
+            if m and m.group(1) not in seen:
+                seen.add(m.group(1))
+                S.rpc("htable.sets", "fasf", "s:" + m.group(1), "s:," + _fas_code(TRIG) + ",")
+                S.rpc("htable.sets", "fastrig", "s:" + m.group(1), "s:1")
+            r = await c.final(0.2)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        acc = _fas_acc(c.d.call_id)
+        S.check(r is not None and r.code == 503, "503 to the PBX")
+        S.check(len(tried) >= 2 and len(acc) == len(tried), "every carrier tried once, each abandoned attempt recorded")
+        S.note(f"final={r.code if r else None} tried={len(tried)} guard_rows={len(acc)} took={time.monotonic() - t0:.1f}s")
+    finally:
+        _fas_clean(S)
+
 async def o10_no_route_503(S):
     # an LCR match pointing at a dr group with no rules (as at startup, before
     # drouting has its data): the PBX gets 503 so it can fail over, and the
@@ -716,6 +771,8 @@ SCENARIOS = [
     ("o19_fas_rtp_from_label_after_answer", o19_fas_rtp_from_label_after_answer, {"role": "lcr"}),
     ("o20_fas_retry_timed_from_its_own_signing", o20_fas_retry_timed_from_its_own_signing, {"role": "lcr"}),
     ("o21_fas_attempt_ended_not_judged", o21_fas_attempt_ended_not_judged, {"role": "lcr"}),
+    ("o22_fas_next_carrier", o22_fas_next_carrier, {"role": "lcr"}),
+    ("o23_fas_next_carrier_none_left_503", o23_fas_next_carrier_none_left_503, {"role": "lcr", "timeout": 90}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
