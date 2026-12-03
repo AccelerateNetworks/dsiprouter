@@ -396,7 +396,13 @@ def listen_for_ringback(ng_addr, call_id, tag, window=None, ip=None):
     rx.settimeout(0.5)
     sub = None
     try:
-        r = ng.query_cmd({"command": "subscribe request", "call-id": call_id, "from-tag": tag})
+        # Kamailio opens the gate on the 200 before it hands the answer to rtpengine:
+        # the carrier's tag can be a moment away (2026-12-03: "no such tag exists")
+        for attempt in range(6):
+            r = ng.query_cmd({"command": "subscribe request", "call-id": call_id, "from-tag": tag})
+            if r.get("result") == "ok" or "tag" not in str(r.get("error-reason", "")):
+                break
+            time.sleep(0.25)
         if r.get("result") != "ok":
             return "error|subscribe request: " + str(r.get("error-reason", r.get("result")))[:60]
         sub = r.get("to-tag")

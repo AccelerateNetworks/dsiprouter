@@ -23,7 +23,7 @@ class Kamailio(unittest.TestCase):
         self.assertIn('if (!allow_address(FLT_PBX, "$avp(fas_src_ip)", 0)) {', blk)
         self.assertIn('sl_send_reply("403", "Forbidden");', blk)
         self.assertIn('setbflag(FLB_SRC_PBX);', blk)
-        for h in ('X-FAS-Src', 'X-FAS-A-Callid', 'X-FAS-Skip-Carrier', 'X-FAS-Redial'):
+        for h in ('X-FAS-Src', 'X-FAS-A-Callid', 'X-FAS-Skip-Carrier', 'X-FAS-Redial', 'X-FAS-Rcv'):
             self.assertIn(f'remove_hf("{h}");', blk)
         self.assertLess(i, r.index('if (allow_source_address(FLT_PBX)) {'))
         # the gateway (and gwgroup) of the PBX, not of 127.0.0.1
@@ -41,6 +41,21 @@ class Kamailio(unittest.TestCase):
                   '$dlg_var(fas_hairpin) = "1";', 'append_hf("X-FAS-Src: $si\\r\\n");', 'exit;'):
             self.assertIn(s, h)
         self.assertLess(h.index('dlg_manage();'), h.index('$dlg_var(fas_hairpin) = "1";'))
+
+    def test_bleg_leaves_from_the_pbx_calls_socket(self):
+        # the B-leg arrives on 127.0.0.1; with mhomed=0 Kamailio would send from it
+        h = extract_route(LCR, 'FAS_B2BUA_HAIRPIN')
+        self.assertIn('append_hf("X-FAS-Rcv: $var(hp_rcv)\\r\\n");', h)
+        self.assertIn('$var(hp_rcv) = $pr + ":[" + $Ri + "]:" + $Rp;', h)
+        r = extract_route(LCR, 'RELAY')
+        i = r.index('$fs = $avp(fas_rcv);')
+        self.assertLess(i, r.index('t_relay('))
+        raw = extract_route(CFG, 'RELAY')
+        self.assertLess(raw.index('$fs = $avp(fas_rcv);'), raw.index('route(FORCE_SOCKET_SELECT);'))
+        # its in-dialog requests (ACK, BYE, re-INVITE) on both legs too
+        self.assertIn('$dlg_var(fas_rcv) = $var(hp_rcv);', h)
+        self.assertIn('$dlg_var(fas_rcv) = $avp(fas_rcv);', r)
+        self.assertIn('else if ($si == "127.0.0.1" && $sp == FAS_B2BUA_PORT && has_totag() && $dlg_var(fas_rcv) != $null) {\n\t\t$fs = $dlg_var(fas_rcv);', r)
 
     def test_hairpinned_leg_does_no_carrier_work(self):
         for r in ('MANAGE_BRANCH', 'MANAGE_REPLY'):
