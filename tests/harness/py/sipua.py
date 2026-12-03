@@ -513,9 +513,11 @@ class UA:
         if m == "ACK":
             inc = self.incoming.get((cid, branch))
             if inc:
+                inc.ack_src = src
                 inc.acked.set()
             d = self.dialogs.get((cid, totag))
             if d:
+                d.ack_src = src
                 await d.events.put(msg)
             return
         if m == "CANCEL":
@@ -538,6 +540,7 @@ class UA:
                 await self.reply_to(ep, msg, src, transport, writer, 200, "", d)
             if m == "BYE":
                 d.ended = True
+                d.bye_src = src
             await d.events.put(msg)
             return
         if m == "INVITE":
