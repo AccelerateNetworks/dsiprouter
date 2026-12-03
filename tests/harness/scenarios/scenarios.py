@@ -260,10 +260,27 @@ async def o13_ring_guard_all_silent_503(S):
 TRIG, REQ, MEDIA = "Harness Trigger", "Harness Verifier", "Harness Media"
 
 
-def _fas_rule(rule, trigger, require="", wait=1000, mx=1, gwgroupid=0, network="ANY", action="retry_same"):
+def _fas_rule(rule, trigger, require="", wait=1000, mx=1, gwgroupid=0, network="ANY", action="retry_same",
+              answered_action="label", answered_wait=0, tone=0):
     sql("INSERT INTO dsip_lcr_fas_guard (rule, gwgroupid, network, trigger_label, require_label, wait_ms, "
-        f"max_retries, action, description) VALUES ('{rule}', {gwgroupid}, '{network}', '{trigger}', '{require}', "
-        f"{wait}, {mx}, '{action}', 'harness')")
+        "max_retries, action, answered_action, answered_wait_ms, tone_check, description) VALUES "
+        f"('{rule}', {gwgroupid}, '{network}', '{trigger}', '{require}', {wait}, {mx}, '{action}', "
+        f"'{answered_action}', {answered_wait}, {tone}, 'harness')")
+
+
+def _htable_value(S, table, key):
+    m = re.search(r"value:\s*(.+?)\s*$", S.rpc("htable.get", table, "s:" + key), re.M)
+    return m.group(1) if m else ""
+
+
+def _callee_dialog(S, call_id):
+    answered = [i for i in S.ua.incoming.values() if i.invite.get("Call-ID") == call_id and i.dialog is not None]
+    return answered[-1].dialog if answered else None
+
+
+def _fas_bye_rows(call_id):
+    return sql(f"SELECT sip_reason FROM acc WHERE callid = '{call_id}' AND method = 'BYE' "
+               "AND sip_reason = 'FAS Guard hangup'") or []
 
 
 def _fas_reload(S):
@@ -606,6 +623,160 @@ async def o23_fas_next_carrier_none_left_503(S):
     finally:
         _fas_clean(S)
 
+
+async def o24_fas_answered_hangup(S):
+    # answered at once; the trigger looked it up and the required fetcher never did:
+    # with answered_action hangup the call is ended after the answered wait (1.5 s),
+    # both legs get a BYE, and the BYE acc row is written for the CDR
+    first = await _first_carrier(S, dst(36))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=1000, mx=0, gwgroupid=_gwgroup_of(S, first),
+              answered_action="hangup", answered_wait=1500)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(37)), OUT_CLI)
+        await _fas_fetched(S, c.d.call_id, [TRIG])
+        r = await c.final(10)
+        if r is not None and r.code == 200:
+            await c.ack()
+        await asyncio.sleep(3.0)
+        cd = _callee_dialog(S, c.d.call_id)
+        log = _fas_log(c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check(c.d.ended and cd is not None and cd.ended, "both legs got a BYE")
+        S.check(len(log) == 1 and log[0]["action"] == "answered" and log[0]["detail"].endswith("; hung up"),
+                "one decision: answered, hung up")
+        S.check(len(_fas_bye_rows(c.d.call_id)) == 1, "the BYE acc row")
+        S.note(f"log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o25_fas_labelled_then_answered_hangup(S):
+    # still ringing at the wait (labelled 'limit', no retries left), answered 5 s in:
+    # the answered wait has passed, so it is hung up as soon as it is answered
+    first = await _first_carrier(S, dst(38))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=1000, mx=0, gwgroupid=_gwgroup_of(S, first),
+              answered_action="hangup", answered_wait=1500)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["slowanswer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(39)), OUT_CLI)
+        await _fas_fetched(S, c.d.call_id, [TRIG])
+        r = await c.final(15)
+        if r is not None and r.code == 200:
+            await c.ack()
+        await asyncio.sleep(2.0)
+        cd = _callee_dialog(S, c.d.call_id)
+        log = _fas_log(c.d.call_id)
+        S.check(r is not None and r.code == 200, "answered")
+        S.check([l["action"] for l in log] == ["limit", "answered"], "labelled while ringing, then decided at answer")
+        S.check(c.d.ended and cd is not None and cd.ended, "both legs got a BYE")
+        S.note(f"log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o26_fas_answered_verified_stays_up(S):
+    # the required fetcher looked it up too: the answered call is left alone
+    first = await _first_carrier(S, dst(40))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=1000, mx=0, gwgroupid=_gwgroup_of(S, first),
+              answered_action="hangup", answered_wait=1500)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(41)), OUT_CLI)
+        await _fas_fetched(S, c.d.call_id, [TRIG, REQ])
+        r = await c.final(10)
+        if r is not None and r.code == 200:
+            await c.ack()
+        await asyncio.sleep(3.0)
+        cd = _callee_dialog(S, c.d.call_id)
+        S.check(not c.d.ended and cd is not None and not cd.ended, "still up after the answered wait")
+        S.check(_fas_log(c.d.call_id) == [], "no decision")
+        if r is not None and r.code == 200:
+            b = await c.bye()
+            S.check(b is not None and b.code == 200, "caller's BYE 200")
+    finally:
+        _fas_clean(S)
+
+
+async def o27_fas_tone_gate_late_lookup_ringback_label(S):
+    # answered at once; the trigger (tone_check rule) looks it up only after the 200:
+    # the gate still opens (fastone: carrier tag), and a "ringback" verdict from the
+    # listener is labelled as fake ringback
+    first = await _first_carrier(S, dst(42))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    _fas_rule("verifier", TRIG, REQ, wait=30000, mx=0, gwgroupid=_gwgroup_of(S, first), tone=1)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(43)), OUT_CLI)
+        r = await c.final(10)
+        if r is not None and r.code == 200:
+            await c.ack()
+        S.check(_htable_value(S, "fastone", c.d.call_id) == "", "no gate before the trigger looked it up")
+        await _fas_fetched(S, c.d.call_id, [TRIG])
+        await asyncio.sleep(0.8)
+        gate = _htable_value(S, "fastone", c.d.call_id)
+        cd = _callee_dialog(S, c.d.call_id)
+        S.check(gate.startswith((cd.local_tag if cd and hasattr(cd, "local_tag") else "") + "|") and f"|{TRIG} looked up|" in gate,
+                "gate open with the carrier's tag")
+        S.rpc("htable.sets", "fastres", "s:" + c.d.call_id, "s:ringback|1500")
+        await asyncio.sleep(0.8)
+        log = _fas_log(c.d.call_id)
+        S.check(len(log) == 1 and log[0]["detail"].startswith(f"fake ringback after answer ({TRIG} looked up)"),
+                "labelled fake ringback")
+        if r is not None and r.code == 200:
+            await c.bye()
+        S.note(f"gate={gate} log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o28_fas_tone_gate_media_listen_only(S):
+    # a listen-only media rule (tone_check, max_retries 0): rtpengine reports the
+    # carrier's media from that label after answer -> the gate opens, no decision row;
+    # a "voice" verdict is not labelled
+    first = await _first_carrier(S, dst(44))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return
+    sql(f"INSERT IGNORE INTO dsip_media_ip_labels (ip_addr, label) VALUES ('203.0.113.77', '{MEDIA}?')")
+    _fas_rule("media", MEDIA, mx=0, tone=1)
+    _fas_reload(S)
+    try:
+        S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+        c = await S.ua.invite(pbx(S), S.uri(dst(45)), OUT_CLI)
+        r = await c.final(10)
+        if r is not None and r.code == 200:
+            await c.ack()
+        S.rpc("htable.sets", "fasrtp", "s:" + c.d.call_id, f"s:carrier-tag|203.0.113.77|{MEDIA}")
+        await asyncio.sleep(0.8)
+        gate = _htable_value(S, "fastone", c.d.call_id)
+        S.check(f"|media {MEDIA}|" in gate, "gate open on the media label")
+        S.rpc("htable.sets", "fastres", "s:" + c.d.call_id, "s:voice|1500")
+        await asyncio.sleep(0.8)
+        tried = carriers_tried(S.ua, c.d.call_id)
+        S.check(_fas_log(c.d.call_id) == [] and len(tried) == 1, "no decision, no retry")
+        if r is not None and r.code == 200:
+            b = await c.bye()
+            S.check(b is not None and b.code == 200, "call still up")
+        S.note(f"gate={gate}")
+    finally:
+        _fas_clean(S)
+
 async def o10_no_route_503(S):
     # an LCR match pointing at a dr group with no rules (as at startup, before
     # drouting has its data): the PBX gets 503 so it can fail over, and the
@@ -773,6 +944,11 @@ SCENARIOS = [
     ("o21_fas_attempt_ended_not_judged", o21_fas_attempt_ended_not_judged, {"role": "lcr"}),
     ("o22_fas_next_carrier", o22_fas_next_carrier, {"role": "lcr"}),
     ("o23_fas_next_carrier_none_left_503", o23_fas_next_carrier_none_left_503, {"role": "lcr", "timeout": 90}),
+    ("o24_fas_answered_hangup", o24_fas_answered_hangup, {"role": "lcr"}),
+    ("o25_fas_labelled_then_answered_hangup", o25_fas_labelled_then_answered_hangup, {"role": "lcr"}),
+    ("o26_fas_answered_verified_stays_up", o26_fas_answered_verified_stays_up, {"role": "lcr"}),
+    ("o27_fas_tone_gate_late_lookup_ringback_label", o27_fas_tone_gate_late_lookup_ringback_label, {"role": "lcr"}),
+    ("o28_fas_tone_gate_media_listen_only", o28_fas_tone_gate_media_listen_only, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
