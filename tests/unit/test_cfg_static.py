@@ -452,6 +452,13 @@ class SpamBlocksRealSubscribersOnly(unittest.TestCase):
         self.assertIn('did_reputation.spam_block_unassigned = 0', CFG)
 
 
+class HttpAsyncClientNoSharedTlsParams(unittest.TestCase):
+    def test_no_tls_file_params(self):
+        # freed once per SIP worker from one shared block: double free with >1 worker
+        for p in ('tls_client_cert', 'tls_client_key', 'tls_ca_path'):
+            self.assertNotIn('modparam("http_async_client", "%s"' % p, CFG)
+
+
 class SiptraceSendSocket(unittest.TestCase):
     def test_hep_send_socket_is_opt_in(self):
         with open(os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')) as f:
