@@ -898,6 +898,53 @@ async def o31_fas_b2bua_down_routes_direct(S):
         os.kill(pid, 18)                # SIGCONT
         _fas_clean(S)
 
+
+async def _voice_case(S, n, fetched):
+    first = await _first_carrier(S, dst(n))
+    if not first:
+        S.check(False, "probe call reached a carrier")
+        return None
+    _fas_rule("verifier", TRIG, REQ, wait=30000, mx=0, gwgroupid=_gwgroup_of(S, first), answered_wait=60000, tone=1)
+    _fas_reload(S)
+    S.uas("carrier", {first: ["answer"], "*": ["answer"]})
+    c = await S.ua.invite(pbx(S), S.uri(dst(n + 1)), OUT_CLI)
+    r = await c.final(10)
+    if r is not None and r.code == 200:
+        await c.ack()
+    await _fas_fetched(S, c.d.call_id, fetched)
+    for _ in range(20):
+        if _htable_value(S, "fastone", c.d.call_id):
+            break
+        await asyncio.sleep(0.2)
+    S.check(bool(_htable_value(S, "fastone", c.d.call_id)), "listening gate open")
+    S.rpc("htable.sets", "fastres", "s:" + c.d.call_id, "s:voice|1500")
+    await asyncio.sleep(0.8)
+    log = _fas_log(c.d.call_id)
+    if r is not None and r.code == 200:
+        await c.bye()
+    return log
+
+
+async def o32_fas_voice_without_verifier_is_fake_voicemail(S):
+    # voice heard at once after answer, the trigger looked it up and the required
+    # fetcher never did: labelled suspected fake voicemail
+    try:
+        log = await _voice_case(S, 54, [TRIG])
+        S.check(log is not None and len(log) == 1 and log[0]["detail"].startswith(
+            f"suspected fake voicemail after answer ({TRIG} looked up, {REQ} had not looked it up)"), "labelled")
+        S.note(f"log={log}")
+    finally:
+        _fas_clean(S)
+
+
+async def o33_fas_voice_with_verifier_is_not_labelled(S):
+    # the required fetcher looked it up too: voice is the callee, no label
+    try:
+        log = await _voice_case(S, 56, [TRIG, REQ])
+        S.check(log == [], "no label")
+    finally:
+        _fas_clean(S)
+
 async def o10_no_route_503(S):
     # an LCR match pointing at a dr group with no rules (as at startup, before
     # drouting has its data): the PBX gets 503 so it can fail over, and the
@@ -1073,6 +1120,8 @@ SCENARIOS = [
     ("o29_fas_b2bua_redial_answered", o29_fas_b2bua_redial_answered, {"role": "lcr"}),
     ("o30_fas_b2bua_redial_on_fake_ringback", o30_fas_b2bua_redial_on_fake_ringback, {"role": "lcr"}),
     ("o31_fas_b2bua_down_routes_direct", o31_fas_b2bua_down_routes_direct, {"role": "lcr"}),
+    ("o32_fas_voice_without_verifier_is_fake_voicemail", o32_fas_voice_without_verifier_is_fake_voicemail, {"role": "lcr"}),
+    ("o33_fas_voice_with_verifier_is_not_labelled", o33_fas_voice_with_verifier_is_not_labelled, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
