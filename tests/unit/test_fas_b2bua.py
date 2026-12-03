@@ -234,6 +234,23 @@ class Redial(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ng, [])
 
 
+class Cleanup(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_call_is_forgotten(self):
+        class T:
+            def sendto(self, data, dest):
+                pass
+        ua = b2b.B2BUA()
+        ua.transport, forgotten = T(), []
+        ua._forget = forgotten.append
+        src = ('127.0.0.1', 5060)
+        await ua.request(b2b.Msg.parse(B2BUA.INV.encode()), src)
+        cancel = b2b.Msg.parse(B2BUA.INV.replace('INVITE', 'CANCEL').encode())
+        await ua.request(cancel, src)
+        self.assertEqual(forgotten, [ua.by_a['a1']])
+        for leg, msg, dest, fut in ua.tx.values():
+            fut.set_result(None)                      # stop the retransmit timers
+
+
 class Media(unittest.TestCase):
     def test_bencode_round_trip(self):
         d = {'command': 'offer', 'replace': ['origin', 'session-connection'], 'repeat-times': 20, 'sdp': 'v=0\r\n'}

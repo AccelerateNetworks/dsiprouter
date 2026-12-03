@@ -559,6 +559,7 @@ class B2BUA(asyncio.DatagramProtocol):
             if not call.a_final:
                 await self.reply_a(call, 487, "Request Terminated")
             call.a.ended = True
+            self._forget(call)                       # or a cancelled call stays in by_a for good
             return
         if m == "BYE":
             self.send(self._resp(msg, 200, "OK"), src)
