@@ -107,7 +107,8 @@ sleep 3
 # the FAS guard B2BUA (scripts/fas_b2bua.py from the config's repo, copied to py/), if present
 if [[ -f $H/py/fas_b2bua.py ]]; then
     log "fas_b2bua"
-    setsid ip netns exec $NS env FAS_B2BUA_KAMCMD="$H/lib/kam.sh rpc" python3 -I "$H/py/fas_b2bua.py" \
+    setsid ip netns exec $NS env FAS_B2BUA_KAMCMD="$H/lib/kam.sh rpc" \
+        FAS_B2BUA_RTPENGINE=127.0.0.1:7722 FAS_B2BUA_RINGBACK="$OUT/fas_ringback.wav" python3 -I "$H/py/fas_b2bua.py" \
         </dev/null >"$OUT/fas_b2bua.log" 2>&1 &
     echo $! > $RUN/b2bua.pid
     sleep 1.5
