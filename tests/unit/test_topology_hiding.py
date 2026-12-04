@@ -132,7 +132,11 @@ class TopologyHiding(unittest.TestCase):
         # the only append_hf of the cookie in a request is the shared tag route
         tag = extract_route(self.lcr, 'TOPOH_TAG')
         self.assertIn('append_hf("TH: dch\\r\\n");', tag)
-        self.assertEqual(self.cfg.count('append_hf("TH: dch'), 2)
+        # ... and the in-dialog requests the FAS guard B2BUA sends to the PBX (no
+        # failover there), tagged in RELAY so its loopback Via is masked as well
+        self.assertEqual(self.cfg.count('append_hf("TH: dch'), 3)
+        relay = extract_route(self.lcr, 'RELAY')
+        self.assertIn('has_totag() && $dlg_var(fas_hairpin) == "1") {\n\t\tappend_hf("TH: dch', relay)
         # a request from the carrier is going to the other side: never tagged in-dialog
         self.assertIn('isbflagset(FLB_SRC_CARRIER)', tag)
 
