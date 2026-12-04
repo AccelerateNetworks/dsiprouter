@@ -336,7 +336,9 @@ class Call:
         leg.local_hdr = strip_tag(self.a.invite.get("From"))
         leg.remote_hdr = strip_tag(self.a.invite.get("To"))
         extra = [[k, v] for k, v in self.a.invite.headers if k.lower() not in LEG_HEADERS
-                 and k.lower() not in ("content-type", "c", "identity", "x-fas-src")]
+                 and k.lower() not in ("content-type", "c", "x-fas-src")]
+        # (the PBX's Identity and X-Div-Prov go along: on a forwarded call Kamailio adds
+        # a div PASSporT to the original Identity, and strips it on any other call)
         extra.append(["X-FAS-A-Callid", self.a.call_id])
         src = self.a.invite.get("X-FAS-Src")
         if src:

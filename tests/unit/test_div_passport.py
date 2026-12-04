@@ -2,10 +2,11 @@
 secsipid module (lcr), gated behind WITH_STIRSHAKEN_DIV (off by default) and a
 per-carrier gateway list, and only for an Identity we marked (X-Div-Prov) when
 we delivered the call to the PBX."""
+import os
 import re
 import unittest
 
-from _helpers import STIRCFG, KAMCFG, preprocess_roles, extract_route
+from _helpers import STIRCFG, KAMCFG, REPO, preprocess_roles, extract_route
 
 
 def read(path):
@@ -59,10 +60,10 @@ class DivPassport(unittest.TestCase):
         self.assertNotRegex(self.stir, r'(?m)^[^#\n]*\bexec_\w+\(')
 
     def test_params(self):
-        self.assertIn('stir_shaken.stir_shaken_div_gateways = "" ', self.kam)
+        self.assertIn('stir_shaken.stir_shaken_div_gateways = "STIR_DIV_GATEWAYS" ', self.kam)
         self.assertIn('stir_shaken.stir_shaken_div_require_hdr = 1 ', self.kam)
         self.assertIn('stir_shaken.stir_shaken_div_max_age = 60 ', self.kam)
-        self.assertIn('stir_shaken.stir_shaken_div_secret = "" ', self.kam)
+        self.assertIn('stir_shaken.stir_shaken_div_secret = "STIR_DIV_SECRET" ', self.kam)
 
     def test_every_node_gets_all_div_routes_once(self):
         """One config for every node (no host roles): the mark (inbound) and the
@@ -221,7 +222,7 @@ class DivPassport(unittest.TestCase):
         body = extract_route(self.lcr, 'STIRSHAKEN_DIV_PREP')
         tail = body[body.index('$hdrc(X-Div-Prov)'):]
         self.assertIn('$hdrc(X-Div-Prov) != 1', tail)
-        self.assertIn('$var(p_ip) != $si', tail)
+        self.assertIn('$var(p_ip) != $var(p_src)', tail)
         self.assertIn('$var(p_chk) != $var(p_mac)', tail)
         self.assertIn('$(var(d_tok){s.sha256})', tail)
         self.assertRegex(tail, r'\[0-9a-f\]\{64\}')
@@ -241,6 +242,61 @@ class DivPassport(unittest.TestCase):
         self.assertLess(body.index('remove_hf("Date")'), body.index('append_hf("Date:'))
         self.assertLess(body.index('secsipid(val)'), body.index('append_hf("Identity:'))
         self.assertEqual(body.count('$var(div_done) = 1;'), 1)
+
+
+
+class IdentityReject(unittest.TestCase):
+    """A carrier that refuses a call over its Identity header(s) is logged; a refused
+    forward (two Identity headers) is retried once at the same gateway with one."""
+
+    def setUp(self):
+        self.cfg = open(KAMCFG).read()
+        self.stir = open(STIRCFG).read()
+        self.r = extract_route(self.cfg, 'IDENTITY_REJECT')
+
+    def test_which_replies_count(self):
+        self.assertIn('if (!(t_check_status("428|436|437|438") || $var(ir_reason) =~ "[Ii]dentit|PASSpor|[Pp]assport")) {', self.r)
+        self.assertIn('if (!t_check_status("[456][0-9][0-9]")) {\n\t\treturn;', self.r)
+
+    def test_every_one_is_logged_as_json_with_escaped_text(self):
+        line = re.search(r'IDENTITYREJECT (\{.*?\})\\n"\);', self.r).group(1)
+        for key in ('callid', 'carrier', 'gw', 'code', 'reason', 'identity_headers', 'dest', 'action'):
+            self.assertIn('\\"%s\\":' % key, line)
+        self.assertIn('$(var(ir_reason){s.escape.common})', line)
+        self.assertLess(self.r.index('IDENTITYREJECT'), self.r.index('if ($var(ir_act) != "retry_single") {'))
+
+    def test_retry_only_for_two_headers_and_only_once(self):
+        self.assertIn('if ($avp(id_div) == 1) {', self.r)
+        self.assertIn('if ($avp(id_retried) != 1 && !strempty($avp(idr_ru))) {', self.r)
+        retry = self.r[self.r.index('$(avp(id_retried)[*]) = 1;'):]
+        self.assertIn('$(avp(id_div_off)[*]) = 1;', retry)
+        self.assertIn('$ru = $avp(idr_ru);', retry)
+        self.assertLess(retry.index('route(RTPENGINEDELETE);'), retry.index('route(RELAY);'))
+        # the retry has no div: PREP gives up first thing, so the Identity is stripped and re-signed
+        prep = extract_route(self.stir, 'STIRSHAKEN_DIV_PREP')
+        self.assertLess(prep.index('if ($avp(id_div_off) == 1) {'), prep.index('stir_shaken_div_gateways'))
+        self.assertIn('$(avp(id_div)[*]) = 1;', extract_route(self.stir, 'STIRSHAKEN_DIV_SIGN'))
+        self.assertIn('$(avp(id_div)[*]) = 0;', extract_route(self.stir, 'STIRSHAKEN_OUTBOUND'))
+
+    def test_wired_into_the_failure_route_after_cancel_and_hairpin(self):
+        f = self.cfg[self.cfg.index('failure_route[MANAGE_FAILURE] {'):]
+        self.assertLess(f.index('if (t_is_canceled()) {'), f.index('route(IDENTITY_REJECT);'))
+        self.assertLess(f.index('if (isbflagset(FLB_FAS_HAIRPIN)) {'), f.index('route(IDENTITY_REJECT);'))
+        relay = extract_route(self.cfg, 'RELAY')
+        self.assertLess(relay.index('$(avp(idr_ru)[*]) = $ru;'), relay.index('t_relay()'))
+
+    def test_settings_come_from_the_host_file_and_default_to_off(self):
+        self.assertIn('stir_shaken.stir_shaken_div_gateways = "STIR_DIV_GATEWAYS" desc', self.cfg)
+        self.assertIn('stir_shaken.stir_shaken_div_secret = "STIR_DIV_SECRET" desc', self.cfg)
+        for name in ('STIR_DIV_GATEWAYS', 'STIR_DIV_SECRET'):
+            self.assertIn('#!ifndef %s\n#!substdef "!%s!!g"\n#!endif' % (name, name), self.cfg)
+
+    def test_delivery_mark_through_the_b2bua(self):
+        prep = extract_route(self.stir, 'STIRSHAKEN_DIV_PREP')
+        self.assertIn('if ($avp(fas_bleg) == 1 && $avp(fas_src_ip) != $null) {\n        $var(p_src) = $avp(fas_src_ip);', prep)
+        self.assertIn('if ($var(p_ip) != $var(p_src) ||', prep)
+        b2b = open(os.path.join(REPO, 'scripts', 'fas_b2bua.py')).read()
+        self.assertIn('k.lower() not in ("content-type", "c", "x-fas-src")]', b2b)
 
 
 if __name__ == '__main__':
