@@ -852,9 +852,17 @@ async def _redial_flow(S, first, n, trigger_redial):
     S.check(rb0 >= 0 and _b2bua_stat("ringbacks") == rb0 + 1, "rtpengine was told to play the ringback")
     S.check(len(t2) >= 1 and t2[-1][0] != first and t2[-1][2] == 200, "redialed to another carrier, which answered")
     S.check(old is not None and old.ended, "the first carrier's leg was ended")
-    # ACKs and BYEs the B2BUA sends reach the carriers from Kamailio's address too
-    acks = {getattr(inc.dialog, "ack_src", ("none",))[0] for inc in S.ua.incoming.values()
-            if inc.invite.get("Call-ID", "").startswith(cid + "-fas") and inc.dialog is not None}
+    # ACKs and BYEs the B2BUA sends reach the carriers from Kamailio's address too. With
+    # several SIP workers the new leg's ACK can still be on its way when the PBX already
+    # has its re-INVITE, so give it a moment.
+    def _acks():
+        return {getattr(inc.dialog, "ack_src", ("none",))[0] for inc in S.ua.incoming.values()
+                if inc.invite.get("Call-ID", "").startswith(cid + "-fas") and inc.dialog is not None}
+    for _ in range(20):
+        if "none" not in _acks():
+            break
+        await asyncio.sleep(0.1)
+    acks = _acks()
     S.check(acks and "127.0.0.1" not in acks and "none" not in acks, f"carriers got their ACKs from Kamailio ({sorted(acks)})")
     S.check(old is not None and getattr(old, "bye_src", ("127.0.0.1",))[0] != "127.0.0.1",
             f"the first carrier got its BYE from Kamailio ({getattr(old, 'bye_src', None)})")
@@ -951,6 +959,48 @@ async def o34_fas_b2bua_second_redial_skips_both(S):
         S.check(_b2bua_ctl("redial " + cid) != "", "B2BUA still answering")
     finally:
         _fas_clean(S)
+
+
+async def o35_burst_of_concurrent_calls(S):
+    # load: waves of simultaneous calls, half of them failing over from a first 503.
+    # With several SIP workers this is where shared state would cross between calls:
+    # every call must be answered, reach carriers only with its own destination, fail
+    # over the way its own first reply says, and leave exactly one answered acc row.
+    WAVES, PER_WAVE = 3, 40
+    bad, total, t0 = [], 0, time.monotonic()
+    for w in range(WAVES):
+        S.uas("carrier", ["503", "answer"] if w % 2 else ["answer"])
+
+        async def one(i):
+            n = dst(1000 + w * 100 + i)
+            c, r = await S.call(pbx(S), n, OUT_CLI, answer_hold=1.0 + (i % 5) * 0.2, final_timeout=45)
+            return n, c, r
+        res = await asyncio.gather(*[one(i) for i in range(PER_WAVE)], return_exceptions=True)
+        for x in res:
+            total += 1
+            if isinstance(x, Exception):
+                bad.append(f"exception {x!r}")
+                continue
+            n, c, r = x
+            cid = c.d.call_id
+            legs = [inc for inc in S.ua.incoming.values() if inc.invite.get("Call-ID") == cid]
+            tried = carriers_tried(S.ua, cid)
+            if r is None or r.code != 200:
+                bad.append(f"{n}: final {r.code if r else 'timeout'}")
+            elif any(n.lstrip("+") not in inc.invite.first for inc in legs):
+                bad.append(f"{n}: a carrier got another call's destination")
+            elif w % 2 and not (len(tried) >= 2 and tried[0][2] == 503 and tried[-1][2] == 200):
+                bad.append(f"{n}: expected 503 then answer, got {tried}")
+            elif not w % 2 and not (len(tried) == 1 and tried[0][2] == 200):
+                bad.append(f"{n}: expected one answered carrier, got {tried}")
+        await asyncio.sleep(1.0)
+    S.check(not bad, f"{total} calls in {WAVES} waves of {PER_WAVE}: {len(bad)} wrong {bad[:5]}")
+    await asyncio.sleep(2.0)
+    rows = sql("SELECT callid, COUNT(*) AS n FROM acc WHERE method='INVITE' AND sip_code='200' AND dst_user LIKE "
+               "'%2065551%' GROUP BY callid") or []
+    S.check(len(rows) == total and all(int(r["n"]) == 1 for r in rows),
+            f"one answered acc row per call ({len(rows)} calls with rows, {sum(int(r['n']) for r in rows)} rows)")
+    S.note(f"{total} calls, {time.monotonic() - t0:.1f}s")
 
 
 async def o31_fas_b2bua_down_routes_direct(S):
@@ -1376,6 +1426,7 @@ SCENARIOS = [
     ("o30_fas_b2bua_redial_on_fake_ringback", o30_fas_b2bua_redial_on_fake_ringback, {"role": "lcr"}),
     ("o31_fas_b2bua_down_routes_direct", o31_fas_b2bua_down_routes_direct, {"role": "lcr"}),
     ("o34_fas_b2bua_second_redial_skips_both", o34_fas_b2bua_second_redial_skips_both, {"role": "lcr"}),
+    ("o35_burst_of_concurrent_calls", o35_burst_of_concurrent_calls, {"role": "lcr"}),
     ("o32_fas_voice_without_verifier_is_fake_voicemail", o32_fas_voice_without_verifier_is_fake_voicemail, {"role": "lcr"}),
     ("o33_fas_voice_with_verifier_is_not_labelled", o33_fas_voice_with_verifier_is_not_labelled, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
