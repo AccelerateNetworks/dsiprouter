@@ -68,8 +68,15 @@ CALLQ_COLS = ("ALTER TABLE carrier_call_media ADD COLUMN IF NOT EXISTS mos TINYI
 async def o01_answer_bye(S):
     sql(CALLQ_COLS)                     # per-call quality columns (the GUI adds them on a real host)
     S.uas("carrier", ["answer"])
-    c, r = await S.call(pbx(S), dst(1), OUT_CLI, answer_hold=21.5)  # past the 20 s short_call mark
+    rpid = f'"Lab" <sip:{OUT_CLI}@{pbx(S)}>;party=calling;screen=yes;privacy=off'
+    c, r = await S.call(pbx(S), dst(1), OUT_CLI, answer_hold=21.5,   # past the 20 s short_call mark
+                        headers=[("Remote-Party-ID", rpid)])
     S.check(r and r.code == 200, "answered 200")
+    if S.cfg_has("WITH_TOPOLOGY_HIDING") and 'subst_hf("Remote-Party-ID", "/(<' in S.cfg_text:
+        got = [i.invite.get("Remote-Party-ID") or "" for i in S.ua.incoming.values()
+               if i.invite.get("Call-ID") == c.d.call_id]
+        S.check(got and all(OUT_CLI in g and pbx(S) not in g and "party=calling" in g for g in got),
+                f"Remote-Party-ID reaches the carrier without the PBX host ({got[:1]})")
     # a signed request carries exactly one Date header, close to now (RFC 8224 sec 4.1)
     leg = [i for i in S.ua.incoming.values() if i.invite.get("Call-ID") == c.d.call_id]
     if leg and leg[0].invite.get("Identity"):
