@@ -1,0 +1,43 @@
+# Wraps Kamailio's and RTPEngine's HEP (UDP, loopback) in mutual TLS to the Homer
+# collector's TLS endpoint (nginx stream -> heplify-server TCP).  Neither
+# siptrace nor rtpengine speaks TLS HEP, and the collector's plain UDP port is
+# not reachable off its private network.
+#
+# Install: /etc/systemd/system/hep-tls-forward.service
+# Config:  /etc/default/hep-tls-forward
+#     HEP_COLLECTOR=homer.example.net:9061
+#     HEP_CN=homer.example.net            # name in the collector's certificate
+#     HEP_CERT=/etc/step/certs/host.crt   # client cert; its CN must be allowed by the collector
+#     HEP_KEY=/etc/step/certs/host.key
+#     HEP_CA=/etc/step/ca.crt
+# Then point senders at it:
+#     kamailio.cfg   HOMER_HOST 127.0.0.1, HEP_PORT 9062, HEP_TRANSPORT udp
+#     rtpengine.conf homer = 127.0.0.1:9062 ; homer-protocol = udp
+#
+# HEP3 packets carry their own length, so concatenating datagrams on the TLS
+# stream is valid for heplify-server's TCP listener.  The collector closes idle
+# streams after an hour; socat reads the TLS side too (no -u), sees the close at once,
+# exits and systemd reconnects within RestartSec. Datagrams sent during that gap are
+# lost (the UDP socket closes with the process); a few seconds of HEP per hour.
+# TCP keepalive detects silent drops.
+
+[Unit]
+Description=HEP UDP to mutual-TLS forwarder (Homer)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/hep-tls-forward
+ExecStart=/usr/bin/socat UDP4-RECV:9062,bind=127.0.0.1,rcvbuf=4194304 OPENSSL:${HEP_COLLECTOR},keepalive,keepidle=30,keepintvl=10,keepcnt=3,cert=${HEP_CERT},key=${HEP_KEY},cafile=${HEP_CA},commonname=${HEP_CN},verify=1
+Restart=always
+RestartSec=2
+DynamicUser=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

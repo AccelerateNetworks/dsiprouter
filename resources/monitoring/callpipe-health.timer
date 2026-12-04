@@ -1,0 +1,13 @@
+# /etc/systemd/system/callpipe-health.timer
+[Unit]
+Description=Run the SIP host health checks every minute
+
+[Timer]
+# OnCalendar, not OnUnitActiveSec: the service exits 1 when a check fails, and a
+# oneshot that fails never becomes "active", which would stop an active-based timer for good
+OnCalendar=minutely
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
