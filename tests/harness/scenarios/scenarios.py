@@ -57,10 +57,26 @@ def cli(n):
 
 
 # ------------------------------------------------------------------ outbound (LCR role)
+CALLQ_COLS = ("ALTER TABLE carrier_call_media ADD COLUMN IF NOT EXISTS mos TINYINT UNSIGNED DEFAULT NULL, "
+              "ADD COLUMN IF NOT EXISTS mos_min TINYINT UNSIGNED DEFAULT NULL, "
+              "ADD COLUMN IF NOT EXISTS jitter_ms SMALLINT UNSIGNED DEFAULT NULL, "
+              "ADD COLUMN IF NOT EXISTS loss_pct TINYINT UNSIGNED DEFAULT NULL, "
+              "ADD COLUMN IF NOT EXISTS rtt_us INT UNSIGNED DEFAULT NULL, "
+              "ADD COLUMN IF NOT EXISTS mos_samples INT UNSIGNED DEFAULT NULL")
+
+
 async def o01_answer_bye(S):
+    sql(CALLQ_COLS)                     # per-call quality columns (the GUI adds them on a real host)
     S.uas("carrier", ["answer"])
     c, r = await S.call(pbx(S), dst(1), OUT_CLI, answer_hold=21.5)  # past the 20 s short_call mark
     S.check(r and r.code == 200, "answered 200")
+    await asyncio.sleep(1.0)
+    q = sql(f"SELECT mos, mos_min, jitter_ms, loss_pct, rtt_us, mos_samples, media_ip FROM carrier_call_media "
+            f"WHERE call_uuid='{c.d.call_id}'") or []
+    if S.cfg_has("WITH_CALL_QUALITY"):
+        # the stand-in rtpengine reports two streams (MOS 4.3 and 4.1, lowest 3.9)
+        S.check(len(q) == 1 and (q[0]["mos"], q[0]["mos_min"], q[0]["jitter_ms"], q[0]["loss_pct"], q[0]["rtt_us"])
+                == ("42", "39", "3", "1", "45400"), f"call quality stored with the call's media row ({q})")
     S.note(f"tried={carriers_tried(S.ua, c.d.call_id)}")
 
 
