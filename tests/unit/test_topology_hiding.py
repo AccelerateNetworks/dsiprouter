@@ -106,7 +106,10 @@ class TopologyHiding(unittest.TestCase):
         self.assertNotIn('remove_hf', extract_route(self.lcr, 'TOPOH_REPLY'))
         self.assertRegex(extract_route(self.lcr, 'TOPOH_TAG_REQ'), r'if \(is_method\("REFER\|PRACK\|NOTIFY"\)\) \{\n\t\tt_on_reply\("TOPOH_REPLY"\);')
         rtag = extract_route(self.lcr, 'TOPOH_REPLY_TAG')
-        self.assertNotIn('remove_hf', rtag)
+        self.assertNotIn('remove_hf("TH")', rtag)
+        # the PBX's product headers do not go to the carrier in a masked reply
+        self.assertLess(rtag.index('!isbflagset(FLB_SRC_CARRIER)'), rtag.index('remove_hf("User-Agent");'))
+        self.assertIn('remove_hf("Server");', rtag)
         self.assertIn('$dlg_var(th_rep) != "1"', rtag)
         self.assertIn('append_hf', rtag)
         for role in (self.lcr, self.sbc):
@@ -144,7 +147,13 @@ class TopologyHiding(unittest.TestCase):
         # sbc FORCE_SOCKET_SELECT can force tcp/tls after the URI said udp
         for name in ('TOPOH_DECIDE', 'TOPOH_TAG'):
             body = extract_route(self.lcr, name)
-            self.assertIn('$fs != $null && !($fs =~ "^udp:")', body)
+            self.assertIn('$fs != $null && !($fs =~ "^(udp|tcp):")', body)
+        # in DECIDE the forced socket only counts when the carrier is the
+        # destination: toward the PBX (call from a carrier) it says nothing
+        # about the carrier leg, which is checked by $proto
+        decide = extract_route(self.lcr, 'TOPOH_DECIDE')
+        self.assertLess(decide.index('if ($dlg_var(dst_gwtype) == "8") {\n\t\t#'), decide.index('$fs != $null'))
+        self.assertLess(decide.index('$fs != $null'), decide.index('else if ($proto != "udp")'))
         relay = extract_route(self.sbc, 'RELAY')
         self.assertLess(relay.index('route(FORCE_SOCKET_SELECT);'), relay.index('route(TOPOH_TAG_REQ);'))
 
