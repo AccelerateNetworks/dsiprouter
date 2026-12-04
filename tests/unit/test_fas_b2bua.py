@@ -277,5 +277,26 @@ class Media(unittest.TestCase):
         self.assertIn('a=rtpmap:8 PCMA/8000', b2b.ringback_sdp('m=audio 5 RTP/AVP 8\r\n'))
 
 
+
+class NoLoopbackOnTheWire(unittest.TestCase):
+    """The B2BUA listens on 127.0.0.1; neither a PBX nor a carrier may see that."""
+
+    def test_contact_is_the_configured_public_address(self):
+        src = open(os.path.join(REPO, 'scripts', 'fas_b2bua.py')).read()
+        self.assertIn('CONTACT = os.environ.get("FAS_B2BUA_CONTACT", "") or LISTEN', src)
+        self.assertEqual(src.count('f"<sip:fasb2b@{CONTACT}>"'), 2)
+        self.assertNotIn('fasb2b@{b.lhost}', src)
+        self.assertNotIn('fasb2b@{self.lhost}', src)
+
+    def test_requests_for_that_contact_go_back_to_the_b2bua(self):
+        w = extract_route(LCR, 'WITHINDLG')
+        self.assertIn('if ($rU == "fasb2b" && uri == myself) {\n\t\t\t$du = FAS_B2BUA_SIP;', w)
+
+    def test_its_requests_to_the_pbx_are_masked(self):
+        r = extract_route(LCR, 'RELAY')
+        self.assertIn('if ($si == "127.0.0.1" && $sp == FAS_B2BUA_PORT && has_totag() && $dlg_var(fas_hairpin) == "1") {'
+                      '\n\t\tappend_hf("TH: dch\\r\\n");', r)
+
+
 if __name__ == '__main__':
     unittest.main()

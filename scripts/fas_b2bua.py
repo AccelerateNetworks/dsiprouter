@@ -28,7 +28,11 @@ FAS_B2BUA_KAMCMD; while that is missing Kamailio routes those calls directly.
 
 Environment: FAS_B2BUA_LISTEN (127.0.0.1:5090), FAS_B2BUA_PEER (Kamailio,
 127.0.0.1:5060), FAS_B2BUA_CONTROL (127.0.0.1:5091), FAS_B2BUA_MAX_REDIALS (2),
-FAS_B2BUA_KAMCMD (kamcmd; "" = no heartbeat), FAS_B2BUA_RTPENGINE (rtpengine's
+FAS_B2BUA_KAMCMD (kamcmd; "" = no heartbeat), FAS_B2BUA_CONTACT (host:port put in
+our Contact: Kamailio's public address, so the loopback address this process
+listens on is never shown to a PBX or a carrier; Kamailio sends requests for
+"fasb2b" at that address back here. Default: the listen address),
+FAS_B2BUA_RTPENGINE (rtpengine's
 ng address, e.g. 127.0.0.1:7722; "" = no ringback), FAS_B2BUA_RINGBACK (the tone
 file, written at start if missing; rtpengine must be able to read it).
 """
@@ -47,6 +51,7 @@ PEER = os.environ.get("FAS_B2BUA_PEER", "127.0.0.1:5060")
 CONTROL = os.environ.get("FAS_B2BUA_CONTROL", "127.0.0.1:5091")
 MAX_REDIALS = int(os.environ.get("FAS_B2BUA_MAX_REDIALS", "2"))
 KAMCMD = os.environ.get("FAS_B2BUA_KAMCMD", "kamcmd")
+CONTACT = os.environ.get("FAS_B2BUA_CONTACT", "") or LISTEN
 RTPENGINE = os.environ.get("FAS_B2BUA_RTPENGINE", "")
 RINGBACK = os.environ.get("FAS_B2BUA_RINGBACK", "/var/lib/dsiprouter/fas_ringback.wav")
 RINGBACK_REPEATS = 20            # x 6 s: longer than any ring we wait for
@@ -292,7 +297,7 @@ class Leg:
         hdrs += [["From", f"{frm};tag={self.local_tag}"],
                  ["To", to + (f";tag={self.remote_tag}" if self.remote_tag else "")],
                  ["Call-ID", self.call_id], ["CSeq", f"{self.local_cseq} {method}"],
-                 ["Contact", f"<sip:fasb2b@{b.lhost}:{b.lport}>"]]
+                 ["Contact", f"<sip:fasb2b@{CONTACT}>"]]
         hdrs += [list(h) for h in extra]
         if body:
             hdrs.append(["Content-Type", "application/sdp"])
@@ -496,7 +501,7 @@ class B2BUA(asyncio.DatagramProtocol):
             to += f";tag={call.a.local_tag}"
         hdrs += [["From", req.get("From")], ["To", to], ["Call-ID", req.call_id], ["CSeq", req.get("CSeq")]]
         if code >= 180 or code == 101:
-            hdrs.append(["Contact", f"<sip:fasb2b@{self.lhost}:{self.lport}>"])
+            hdrs.append(["Contact", f"<sip:fasb2b@{CONTACT}>"])
         if body:
             hdrs.append(["Content-Type", "application/sdp"])
         r = Msg(f"SIP/2.0 {code} {reason}", hdrs, body)
