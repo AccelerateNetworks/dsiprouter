@@ -1,0 +1,18 @@
+# Install as /etc/logrotate.d/sip-topology-audit.
+# Daily rotation, gzip, 190 days kept (about the longest a carrier dispute stays
+# open). A line is ~0.5 KB and compresses at least 6:1, so 190 days is about 40 MB at
+# today's volume and about 2 GB at 50x, per host. Lower `rotate` to shorten retention.
+/var/log/sip-topology-audit.log {
+    daily
+    rotate 190
+    dateext
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 640 root root
+    sharedscripts
+    postrotate
+        systemctl kill -s HUP --kill-who=main rsyslog 2>/dev/null || true
+    endscript
+}
