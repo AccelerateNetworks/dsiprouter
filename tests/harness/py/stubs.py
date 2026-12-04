@@ -432,10 +432,18 @@ class RTPE(asyncio.DatagramProtocol):
         elif cmd == "delete":
             if ftag and ttag == "" and "to-tag" not in req and callid in self.calls:
                 pass
-            self.calls.pop(callid, None)
+            had = self.calls.pop(callid, None)
             resp = {"result": "ok", "created": 0, "last signal": 0, "tags": {},
                     "totals": {"RTP": {"packets": 0, "bytes": 0, "errors": 0},
                                "RTCP": {"packets": 0, "bytes": 0, "errors": 0}}}
+            # a call that had both sides gets RTCP-based quality figures, as rtpengine
+            # reports them (MOS x10, jitter ms, loss %, round trip in microseconds)
+            if had and len(had) >= 2:
+                def mos(v):
+                    return {"MOS": v, "round-trip time": 45400, "round-trip time leg": 20000, "jitter": 3,
+                            "packet loss": 1, "samples": 12, "reported at": 0}
+                resp["SSRC"] = {"1111": {"average MOS": mos(43), "lowest MOS": mos(41), "highest MOS": mos(44)},
+                                "2222": {"average MOS": mos(41), "lowest MOS": mos(39), "highest MOS": mos(44)}}
         rec["result"] = resp["result"]
         self.t.sendto(cookie + b" " + bencode(resp), addr)   # reply first, log second
         try:

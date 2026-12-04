@@ -128,6 +128,12 @@ class Ctx:
         self.passport = passport
         self.checks, self.notes = [], []
 
+    cfg_text = ""
+
+    def cfg_has(self, define):
+        """is this #!define active (not commented out) in the config under test?"""
+        return re.search(r"^#!define\s+%s\b" % re.escape(define), self.cfg_text, re.M) is not None
+
     # control of stubs ------------------------------------------------
     def lnp(self, default=None, **per_did):
         spec = {"default": default or {}}
@@ -270,6 +276,7 @@ async def main():
     for f in os.listdir(os.path.dirname(os.path.abspath(a.cfg))):
         if f.endswith(".cfg") and f != os.path.basename(a.cfg):
             cfg_text += open(os.path.join(os.path.dirname(os.path.abspath(a.cfg)), f), errors="replace").read()
+    Ctx.cfg_text = cfg_text
     tables = watched_tables(cfg_text)
     snap = DBSnap(tables)
     passport = Passport()
