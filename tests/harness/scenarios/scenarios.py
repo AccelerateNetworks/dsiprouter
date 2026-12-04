@@ -70,6 +70,13 @@ async def o01_answer_bye(S):
     S.uas("carrier", ["answer"])
     c, r = await S.call(pbx(S), dst(1), OUT_CLI, answer_hold=21.5)  # past the 20 s short_call mark
     S.check(r and r.code == 200, "answered 200")
+    # a signed request carries exactly one Date header, close to now (RFC 8224 sec 4.1)
+    leg = [i for i in S.ua.incoming.values() if i.invite.get("Call-ID") == c.d.call_id]
+    if leg and leg[0].invite.get("Identity"):
+        import email.utils
+        dates = [v for k, v in leg[0].invite.headers if k.lower() == "date"]
+        age = abs(time.time() - email.utils.parsedate_to_datetime(dates[0]).timestamp()) if len(dates) == 1 else 1e9
+        S.check(len(dates) == 1 and age < 90, f"signed INVITE has one fresh Date header ({dates[:2]})")
     await asyncio.sleep(1.0)
     q = sql(f"SELECT mos, mos_min, jitter_ms, loss_pct, rtt_us, mos_samples, media_ip FROM carrier_call_media "
             f"WHERE call_uuid='{c.d.call_id}'") or []
