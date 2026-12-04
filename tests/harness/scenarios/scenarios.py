@@ -1549,6 +1549,67 @@ async def i15_didrep_cancel_during_lookup(S):
     S.check(not any(i.invite.get("Call-ID") == c.d.call_id for i in S.ua.incoming.values()), "the PBX never saw it")
 
 
+async def i19_tunnel_peer_did_hidden_from_carrier(S):
+    # A number routed to a WireGuard tunnel peer (192.168.249.3): the double
+    # r2=on Record-Route and the peer's Contact must not show the tunnel
+    # addresses to the carrier, and the carrier's ACK, re-INVITE and the peer's
+    # BYE must still route.
+    x5u, = S.need("X5U_OTHER")
+    gw = sql("SELECT l.id AS gwid FROM dr_gw_lists l JOIN dr_gateways g ON FIND_IN_SET(g.gwid, l.gwlist) "
+             "WHERE g.address LIKE '192.168.249.3%' LIMIT 1")
+    if not gw:
+        S.note("no tunnel peer gateway in this DB: nothing to test")
+        return
+    # an existing rule for that peer (a number block); the test number is the
+    # block padded with zeros, taken from the DB so no real number is written here
+    rule = sql("SELECT prefix FROM dr_rules WHERE groupid='9000' AND gwlist='#%s' "
+               "AND prefix LIKE '+1%%' ORDER BY ruleid LIMIT 1" % gw[0]["gwid"])
+    if not rule:
+        S.note("no inbound rule for the tunnel peer in this DB: nothing to test")
+        return
+    did = rule[0]["prefix"] + "0" * (12 - len(rule[0]["prefix"]))
+    S.uas("pbx", ["answer"])
+    c, r = await S.call(SINCH_SEA, did, cli(19), headers=[S.identity("A", cli(19), did, x5u)],
+                        reinvite=True, bye_from="callee")
+    S.check(r and r.code == 200, "answered")
+    tried = [t[0] for t in carriers_tried(S.ua, c.d.call_id)]
+    S.note("delivered to: " + ",".join(tried))
+    S.check(any("192.168.249.3" in t for t in tried), "delivered to the tunnel peer")
+    if r and r.code == 200:
+        seen = " ".join(r.getall("Record-Route") + r.getall("Contact"))
+        S.note("200 to carrier: " + seen)
+        S.check("192.168.249." not in seen, "no tunnel address in the 200 sent to the carrier")
+        S.check("tph=" in (r.get("Contact") or ""), "Contact is masked")
+    S.check(any(n.startswith("re-INVITE -> 200") for n in S.notes), "carrier re-INVITE 200")
+    S.check(any(n.startswith("BYE(callee) -> 200") for n in S.notes), "peer BYE 200")
+
+
+async def i20_tunnel_peer_calls_out_hidden_from_carrier(S):
+    # The other direction: a tunnel peer calls the PSTN through this router. The
+    # INVITE to the carrier carries the r2=on pair with the tunnel half second;
+    # nothing of 192.168.249.x may reach the carrier and the carrier's BYE must
+    # find its way back.
+    gw = sql("SELECT l.id AS gwid FROM dr_gw_lists l JOIN dr_gateways g ON FIND_IN_SET(g.gwid, l.gwlist) "
+             "WHERE g.address LIKE '192.168.249.3%' LIMIT 1")
+    rule = gw and sql("SELECT prefix FROM dr_rules WHERE groupid='9000' AND gwlist='#%s' "
+                      "AND prefix LIKE '+1%%' ORDER BY ruleid LIMIT 1" % gw[0]["gwid"])
+    if not rule:
+        S.note("no tunnel peer with an inbound rule in this DB: nothing to test")
+        return
+    caller = rule[0]["prefix"] + "0" * (12 - len(rule[0]["prefix"]))
+    S.uas("carrier", ["answer"])
+    c, r = await S.call("192.168.249.3", dst(20), caller, reinvite=True, bye_from="callee")
+    S.check(r and r.code == 200, "answered by a carrier")
+    legs = [i for i in S.ua.incoming.values() if i.invite.get("Call-ID") == c.d.call_id]
+    S.check(bool(legs), "INVITE reached a carrier")
+    for leg in legs:
+        seen = " ".join(v for k, v in leg.invite.headers if k.lower() in ("via", "record-route", "contact", "route"))
+        S.check("192.168.249." not in seen and "127.0.0." not in seen,
+                "no tunnel or loopback address in the INVITE sent to the carrier")
+    S.check(any(n.startswith("re-INVITE -> 200") for n in S.notes), "peer re-INVITE 200")
+    S.check(any(n.startswith("BYE(callee) -> 200") for n in S.notes), "carrier BYE 200")
+
+
 async def k01_options_keepalives(S):
     out = []
     for ip in (SINCH_SEA, SINCH_LAX, BULKVS, CARRIERX, S.env.get("PBX_IP"), UNKNOWN):
@@ -1618,5 +1679,7 @@ SCENARIOS = [
     ("i16_didrep_spam_blocks_real_subscribers_only", i16_didrep_spam_blocks_real_subscribers_only, {"role": "sbc"}),
     ("i17_caller_id_that_cannot_exist", i17_caller_id_that_cannot_exist, {"role": "sbc"}),
     ("i18_bad_signing_certificate", i18_bad_signing_certificate, {"role": "sbc"}),
+    ("i19_tunnel_peer_did_hidden_from_carrier", i19_tunnel_peer_did_hidden_from_carrier, {"role": "sbc"}),
+    ("i20_tunnel_peer_calls_out_hidden_from_carrier", i20_tunnel_peer_calls_out_hidden_from_carrier, {"role": "sbc"}),
     ("k01_options_keepalives", k01_options_keepalives, {"role": "both"}),
 ]
