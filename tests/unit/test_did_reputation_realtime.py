@@ -11,7 +11,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
-from _helpers import REPO, GUI, preprocess_roles, extract_route
+from _helpers import REPO, GUI, KAMCFG, STIRCFG, preprocess_roles, extract_route
 
 CFG = os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')
 SS = os.path.join(REPO, 'kamailio', 'configs', 'stir-shaken.cfg')
@@ -1018,6 +1018,29 @@ class CronReload(Base):
     def test_spent_budget_skips_spam_page_warm(self):
         self.dr.run_allowance = lambda n: (0, 0)
         self.assertEqual(self.fns.warmDidReputation(), (0, 0, 0))
+
+
+
+class Dec2026Policy(unittest.TestCase):
+    """2026-12-03: verified A no longer exempts a spam-labelled caller, and calls to
+    unassigned numbers (the canary) are not worth a paid real-time lookup."""
+
+    def test_verified_a_exemption_is_a_setting_and_off(self):
+        stir = open(STIRCFG).read()
+        self.assertIn('did_reputation.exempt_verified_a = 0 desc', open(KAMCFG).read())
+        self.assertIn('if ((int)$ccp(did_reputation.exempt_verified_a) && $var(ss_verified) == 1 '
+                      '&& $var(attest_value) == "A") {\n\t\t$var(rep_exempt) = 1;', stir)
+        self.assertEqual(stir.count('$var(rep_exempt) = 1;'), 1)
+
+    def test_no_lookup_for_calls_to_unassigned_numbers(self):
+        r = extract_route(open(STIRCFG).read(), 'DID_REPUTATION_LOOKUP')
+        self.assertIn('did_reputation.lookup_unassigned = 0 desc', open(KAMCFG).read())
+        skip = r.index('if (!(int)$ccp(did_reputation.lookup_unassigned)) {')
+        self.assertIn('$sht(unassigned_numbers=>$var(lk_dial)) != $null) {\n\t\t\treturn(1);', r[skip:])
+        # before the call is suspended or anything is sent to the lookup service
+        for later in ('route(ENRICH_CARRIER_INBOUND);', 't_suspend', 'http_async_query'):
+            if later in r:
+                self.assertLess(skip, r.index(later), later)
 
 
 if __name__ == '__main__':
