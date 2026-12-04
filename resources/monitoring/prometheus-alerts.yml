@@ -1,0 +1,80 @@
+# Alert rules for the SIP hosts. Drop into the rule_files directory.
+groups:
+  - name: sip-hosts
+    rules:
+      - alert: SipHealthCheckFailing
+        expr: callpipe_health_check_ok == 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.sip_host }}: health check {{ $labels.check }} failing"
+      - alert: SipHealthStale
+        expr: time() - callpipe_health_last_run_timestamp_seconds > 300
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.sip_host }}: health timer has not run for 5 minutes"
+      - alert: KamailioMetricsDown
+        expr: up{job="kamailio"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.sip_host }}: Kamailio /metrics not scrapable"
+      - alert: KamailioRestarted
+        expr: callpipe_kamailio_uptime_seconds < 300
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.sip_host }}: Kamailio restarted in the last 5 minutes"
+      - alert: KamailioShmLow
+        expr: callpipe_kamailio_shm_free_ratio < 0.10
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.sip_host }}: less than 10% shared memory free"
+      - alert: DispatcherSetWithoutActiveDestination
+        expr: |
+          sum by (sip_host, set) (callpipe_dispatcher_destinations{state="active"}) == 0
+          and
+          sum by (sip_host, set) (callpipe_dispatcher_destinations{state!="disabled"}) > 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.sip_host }}: dispatcher set {{ $labels.set }} has no active destination"
+      - alert: DispatcherDestinationsDown
+        expr: sum by (sip_host) (callpipe_dispatcher_destinations{state=~"inactive|probing"}) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.sip_host }}: dispatcher destinations inactive or probing"
+      - alert: ReplicationBroken
+        expr: callpipe_mariadb_replication_io_running == 0 or callpipe_mariadb_replication_sql_running == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.sip_host }}: replication {{ $labels.connection }} thread stopped"
+      - alert: ReplicationLag
+        expr: callpipe_mariadb_replication_lag_seconds > 60
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.sip_host }}: replication lag over 60s"
+      # Kamailio-originated and relayed 5xx: tm transactions plus stateless replies.
+      # kamailio_invite_final_reply_total{code} is per upstream branch (see dashboard).
+      - alert: InviteServerErrors
+        expr: sum by (sip_host) (rate(kamailio_tmx_5xx_transactions[5m]) + rate(kamailio_sl_5xx_replies[5m])) > 0.2
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.sip_host }}: 5xx reply rate above 0.2/s"
+      - alert: HepNotArriving
+        expr: (sum(rate(heplify_packets_total[10m])) or vector(0)) == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Homer receives no HEP packets"
+      - alert: HeplifyMetricsDown
+        expr: up{job="heplify"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "heplify-server metrics not scrapable"
