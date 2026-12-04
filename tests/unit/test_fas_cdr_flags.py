@@ -16,9 +16,11 @@ def _load():
     tree = ast.parse(open(ROUTES).read())
     ns = {'re': re, 'text': lambda s: s}
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in ('_fas_flags', '_fas_next_leg', '_fas_flag_map'):
+        if isinstance(node, ast.FunctionDef) and node.name in ('_fas_flags', '_fas_next_leg', '_fas_flag_map',
+                                                                '_fas_flags_for_row'):
             exec(compile(ast.Module([node], []), ROUTES, 'exec'), ns)
-        if isinstance(node, ast.Assign) and any(getattr(t, 'id', '') == 'FAS_FLAGS' for t in node.targets):
+        if isinstance(node, ast.Assign) and any(getattr(t, 'id', '') in ('FAS_FLAGS', 'NUMBER_INVALID_CODES')
+                                                 for t in node.targets):
             exec(compile(ast.Module([node], []), ROUTES, 'exec'), ns)
     return ns
 
@@ -85,8 +87,34 @@ class Flags(unittest.TestCase):
 
     def test_wired_into_the_grid_and_the_filter(self):
         src = open(ROUTES).read()
-        self.assertIn("quality_flags |= fas_map.get(call_id, set())", src)
+        self.assertIn("quality_flags |= _fas_flags_for_row(fas_map.get(call_id, set()), row[15])", src)
         self.assertIn("matched_call_ids.update(c for c, flags in fas_all.items() if flags & wanted_fas)", src)
+
+
+
+class InvalidNumber(unittest.TestCase):
+    """A call to a number that does not exist falls through carrier after carrier and is
+    never looked up by a terminating verifier: that is not a sign of a bad route."""
+
+    def test_guard_flags_become_number_invalid_when_the_number_does_not_exist(self):
+        f = NS['_fas_flags_for_row']
+        for code in ('404', '410', '484', '604', 404):
+            self.assertEqual(f({'fas_retried', 'fas_unverified'}, code), {'number_invalid'}, code)
+
+    def test_other_outcomes_keep_their_flags(self):
+        f = NS['_fas_flags_for_row']
+        for code in ('200', '487', '408', '503', '', None):
+            self.assertEqual(f({'fas_retried', 'fas_unverified'}, code), {'fas_retried', 'fas_unverified'}, code)
+        self.assertEqual(f({'fas_redialed', 'fas_fake_voicemail'}, '200'), {'fas_redialed', 'fas_fake_voicemail'})
+
+    def test_a_call_without_guard_decisions_gets_nothing(self):
+        self.assertEqual(NS['_fas_flags_for_row'](set(), '404'), set())
+
+    def test_wired_and_known_to_the_page(self):
+        self.assertIn("_fas_flags_for_row(fas_map.get(call_id, set()), row[15])", open(ROUTES).read())
+        js = open(JS).read()
+        self.assertEqual(js.count("'number_invalid'"), 1)
+        self.assertIn("number_invalid:     'secondary'", js)
 
 
 if __name__ == '__main__':

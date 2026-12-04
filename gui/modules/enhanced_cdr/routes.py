@@ -771,6 +771,20 @@ def _fas_flags(rule, action, detail):
     return flags
 
 
+# Final replies that say the dialed number does not exist. Such a call never reaches
+# a terminating carrier, so that carrier's verifier never looks it up and the guard's
+# "not verified" decisions on the way are about the number, not about the route.
+NUMBER_INVALID_CODES = ('404', '410', '484', '604')
+
+
+def _fas_flags_for_row(flags, sip_code):
+    """the FAS flags to show on a call row, given how the call ended"""
+    if flags and str(sip_code or '') in NUMBER_INVALID_CODES:
+        # nothing after an answer can be among them: the call was never answered
+        return {'number_invalid'}
+    return set(flags)
+
+
 def _fas_next_leg(call_id):
     """the B2BUA leg that follows call_id ("<A>-fas1" -> "<A>-fas2"), or None"""
     m = re.match(r'^(.*-fas)(\d+)$', call_id or '')
@@ -1597,7 +1611,7 @@ def getEnhancedCDRS(gwgroupid):
                 # stirshaken_route_monitor.py.
                 if ss.get('dest_missing'):
                     quality_flags.add('dest_not_verified')
-                quality_flags |= fas_map.get(call_id, set())
+                quality_flags |= _fas_flags_for_row(fas_map.get(call_id, set()), row[15])
                 cq = cq_map.get(call_id) or {}
                 if cq.get('low'):
                     quality_flags.add('low_mos')
