@@ -7,7 +7,7 @@ import os
 import re
 import unittest
 
-from _helpers import REPO, preprocess_roles, extract_route
+from _helpers import REPO, KAMCFG, preprocess_roles, extract_route
 
 CFG = os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')
 RSYSLOG = os.path.join(REPO, 'resources', 'syslog', '10-sip-topology-audit.conf')
@@ -263,6 +263,37 @@ class TopologyHiding(unittest.TestCase):
         # kamailio's own rule globs /var/log/kamailio*.log: a duplicate entry makes logrotate fail
         self.assertFalse(re.fullmatch(r'/var/log/kamailio.*\.log', '/var/log/sip-topology-audit.log'))
         self.assertIn('kamailio*.log', read(os.path.join(REPO, 'resources', 'logrotate', 'kamailio')))
+
+
+
+class CarrierFromTo(unittest.TestCase):
+    """The carrier is given its own address as the From/To domain in the INVITE; the
+    ACK, BYE and re-INVITEs we send it later must not fall back to the PBX's
+    originals (the PBX's address in From)."""
+
+    def setUp(self):
+        self.cfg = open(KAMCFG).read()
+
+    def test_kept_from_the_carriers_answer_to_the_initial_invite(self):
+        r = self.cfg[self.cfg.index('onreply_route[MANAGE_REPLY] {'):][:3000]
+        self.assertIn('if ($rm == "INVITE" && $rs >= 200 && $rs < 300 && $dlg_var(dst_gwtype) == "8"\n'
+                      '\t\t\t&& $T_req($tt) == $null) {\n\t\t$dlg_var(car_fu) = $fu;\n\t\t$dlg_var(car_tu) = $tu;', r)
+
+    def test_applied_to_our_sides_requests_only(self):
+        w = extract_route(self.cfg, 'WITHINDLG')
+        cond = ('if ($dlg_var(car_fu) != $null && $dlg_var(dst_gwtype) == "8" && $dlg_var(fas_hairpin) != "1"\n'
+                '\t\t\t\t&& !isbflagset(FLB_SRC_CARRIER) && is_direction("downstream")) {')
+        self.assertIn(cond, w)
+        blk = w[w.index(cond):][:700]
+        self.assertIn('uac_replace_from("$fn", "$dlg_var(car_fu)");', blk)
+        self.assertIn('uac_replace_to("$tn", "$dlg_var(car_tu)");', blk)
+
+    def test_no_display_name_never_becomes_the_text_null(self):
+        # uac_replace_from("$fn", ...) with $fn null wrote: <null> <sip:...>
+        for m in re.finditer(r'uac_replace_(?:from|to)\("\$(fn|tn)", ', self.cfg):
+            before = self.cfg[:m.start()].rstrip().split('\n')[-1]
+            self.assertRegex(before, r'if \(\$%s != \$null && !strempty\(\$%s\)\) \{' % (m.group(1), m.group(1)))
+        self.assertEqual(len(re.findall(r'uac_replace_from\("\$fn", ', self.cfg)), 2)
 
 
 if __name__ == '__main__':
