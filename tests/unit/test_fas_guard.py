@@ -300,5 +300,17 @@ class Config(unittest.TestCase):
         self.assertNotIn('INSERT', open(os.path.join(REPO, 'kamailio', 'defaults', 'dsip_lcr_fas_guard.sql')).read())
 
 
+
+class TimerLoop(unittest.TestCase):
+    def test_a_malformed_trigger_key_cannot_spin_the_timer(self):
+        # seen on the lab host: a key that was not 10 characters was never consumed by
+        # the 11-character strip, so the loop ran to Kamailio's 10000-iteration limit
+        # on every 250 ms tick
+        r = extract_route(open(KAMCFG).read(), 'FAS_GUARD_TIMER')
+        self.assertIn('$sht(fasdone=>$shtitkey(fgit)) == $null && $(shtitkey(fgit){s.len}) == 10', r)
+        self.assertIn('while ($(var(fg_todo){s.len}) >= 11) {', r)
+        self.assertNotIn('while (!strempty($var(fg_todo)))', r)
+
+
 if __name__ == '__main__':
     unittest.main()
