@@ -1058,6 +1058,33 @@ async def o36_trunk_watch_logs_and_never_blocks(S):
         S.rpc("cfg.seti", "trunk_watch", "calls_per_minute", "60")
 
 
+async def o37_trunk_outbound_switched_off(S):
+    # scripts/trunk_outbound.py off <trunk>: new outbound calls from that trunk get 403
+    # (with a call record) and reach no carrier; switched on again they complete
+    if not S.cfg_has("WITH_TRUNK_WATCH") or "TRUNK_OUTBOUND_GATE" not in S.cfg_text:
+        S.note("config has no trunk outbound switch")
+        return
+    S.uas("carrier", ["answer"])
+    c0, r0 = await S.call(pbx(S), dst(1300), OUT_CLI, answer_hold=0.3)
+    S.check(r0 is not None and r0.code == 200, "before: the trunk can call out")
+    trunk = (sql(f"SELECT src_gwgroupid AS g FROM acc WHERE callid='{c0.d.call_id}' AND method='INVITE'") or [{}])[0].get("g")
+    S.check(bool(trunk), f"source trunk of the PBX ({trunk})")
+    S.rpc("htable.sets", "trkoff", "s:" + str(trunk), "s:harness test")
+    try:
+        c = await S.ua.invite(pbx(S), S.uri(dst(1301)), OUT_CLI)
+        r = await c.final(10)
+        S.check(r is not None and r.code == 403, f"switched off: 403 ({r.code if r else 'timeout'})")
+        S.check(carriers_tried(S.ua, c.d.call_id) == [], "no carrier saw the call")
+        await asyncio.sleep(0.5)
+        acc = sql(f"SELECT sip_code, sip_reason FROM acc WHERE callid='{c.d.call_id}'") or []
+        S.check(len(acc) == 1 and acc[0]["sip_code"] == "403" and acc[0]["sip_reason"] == "Outbound Calling Disabled",
+                f"one call record for the refusal ({acc})")
+    finally:
+        S.rpc("htable.delete", "trkoff", "s:" + str(trunk))
+    c2, r2 = await S.call(pbx(S), dst(1302), OUT_CLI, answer_hold=0.3)
+    S.check(r2 is not None and r2.code == 200, "switched on again: calls complete")
+
+
 async def o31_fas_b2bua_down_routes_direct(S):
     # no heartbeat (B2BUA paused, its 'alive' entry gone): the call is routed directly
     first = await _first_carrier(S, dst(52))
@@ -1483,6 +1510,7 @@ SCENARIOS = [
     ("o34_fas_b2bua_second_redial_skips_both", o34_fas_b2bua_second_redial_skips_both, {"role": "lcr"}),
     ("o35_burst_of_concurrent_calls", o35_burst_of_concurrent_calls, {"role": "lcr"}),
     ("o36_trunk_watch_logs_and_never_blocks", o36_trunk_watch_logs_and_never_blocks, {"role": "lcr"}),
+    ("o37_trunk_outbound_switched_off", o37_trunk_outbound_switched_off, {"role": "lcr"}),
     ("o32_fas_voice_without_verifier_is_fake_voicemail", o32_fas_voice_without_verifier_is_fake_voicemail, {"role": "lcr"}),
     ("o33_fas_voice_with_verifier_is_not_labelled", o33_fas_voice_with_verifier_is_not_labelled, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
