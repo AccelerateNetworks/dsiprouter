@@ -271,7 +271,13 @@ class IdentityReject(unittest.TestCase):
         retry = self.r[self.r.index('$(avp(id_retried)[*]) = 1;'):]
         self.assertIn('$(avp(id_div_off)[*]) = 1;', retry)
         self.assertIn('$ru = $avp(idr_ru);', retry)
-        self.assertLess(retry.index('route(RTPENGINEDELETE);'), retry.index('route(RELAY);'))
+        self.assertIn('$var(ir_retry) = 1;', retry)
+        # sent from the failure route itself (t_drop_replies() is only allowed there)
+        f = self.cfg[self.cfg.index('failure_route[MANAGE_FAILURE] {'):]
+        send = f[f.index('if ($var(ir_retry) == 1) {'):][:400]
+        self.assertLess(send.index('t_drop_replies();'), send.index('route(RELAY);'))
+        self.assertLess(send.index('route(RTPENGINEDELETE);'), send.index('route(RELAY);'))
+        self.assertNotIn('t_drop_replies', self.r)
         # the retry has no div: PREP gives up first thing, so the Identity is stripped and re-signed
         prep = extract_route(self.stir, 'STIRSHAKEN_DIV_PREP')
         self.assertLess(prep.index('if ($avp(id_div_off) == 1) {'), prep.index('stir_shaken_div_gateways'))
