@@ -127,6 +127,15 @@ class TopologyHiding(unittest.TestCase):
         out = re.sub(pat, r'\g<1>192.0.2.9', 'Remote-Party-ID: "Lab" <sip:+12065550150@198.51.100.7:5060>;party=calling;screen=yes')
         self.assertEqual(out, 'Remote-Party-ID: "Lab" <sip:+12065550150@192.0.2.9>;party=calling;screen=yes')
 
+    def test_audit_reads_the_branch_without_the_param_parser(self):
+        body = extract_route(self.lcr, 'TOPOH_AUDIT_REPLY')
+        code = '\n'.join(l for l in body.split('\n') if not l.strip().startswith('#'))
+        self.assertNotIn('{param.value,branch}', code)
+        m = re.search(r'\{re\.subst,/([^/]+)/', body)
+        self.assertIsNotNone(m)
+        via = 'SIP/2.0/UDP 192.0.2.9;branch=z9hG4bKabc.1;rport'
+        self.assertEqual(re.sub(m.group(1), r'\1', via), 'z9hG4bKabc.1')
+
     def test_request_tag_is_branch_local_for_failover_methods(self):
         # lumps added in a request route belong to the transaction: a serial
         # failover would carry the first attempt's TH to the next carrier
