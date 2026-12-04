@@ -227,5 +227,51 @@ class Rtpengine13(unittest.TestCase):
         self.assertIn('ExecStart=/usr/bin/rtpengine ', unit)
 
 
+
+class DialogByeAllPatch(unittest.TestCase):
+    """Kamailio < 6.0.5: dlg_bye("all") can skip the second leg; the installer
+    rebuilds the dialog module with kamailio/dialog-bye-all.patch."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = read(KAM13)
+        cls.install = cls.src.split('function uninstall()')[0]
+        cls.uninstall = cls.src.split('function uninstall()')[1]
+
+    def test_patch_file_is_shipped(self):
+        patch = read(os.path.join(REPO, 'kamailio', 'dialog-bye-all.patch'))
+        self.assertIn('src/modules/dialog/dlg_req_within.c', patch)
+        self.assertIn('send_bye(dlg, DLG_CALLEE_LEG, &all_hdrs, 1)', patch)
+
+    def test_only_below_the_upstream_fix(self):
+        self.assertIn('dpkg --compare-versions "${KAM_SRC_VER}" lt 6.0.5', self.install)
+
+    def test_guard_semantics(self):
+        for ver, want in (('6.0.1', 0), ('6.0.4', 0), ('6.0.5', 1), ('6.0.10', 1), ('6.1.0', 1)):
+            p = subprocess.run(['dpkg', '--compare-versions', ver, 'lt', '6.0.5'])
+            self.assertEqual(p.returncode, want, ver)
+
+    def test_built_from_the_installed_versions_source_after_it_is_cloned(self):
+        clone = self.install.index('-b ${KAM_SRC_VER} https://github.com/kamailio/kamailio.git')
+        patch = self.install.index('kamailio/dialog-bye-all.patch')
+        self.assertLess(clone, patch)
+        self.assertIn('cd src/modules/dialog &&', self.install)
+
+    def test_reapplying_is_harmless(self):
+        self.assertIn('patch -p1 -R -s -f --dry-run <${DSIP_PROJECT_DIR}/kamailio/dialog-bye-all.patch', self.install)
+
+    def test_packaged_file_is_diverted_before_ours_is_installed(self):
+        divert = self.install.index('dpkg-divert --package dsiprouter --rename --divert ${KAM_DIALOG_SO}.debian --add ${KAM_DIALOG_SO}')
+        copy = self.install.index('install -m 644 ${SRC_DIR}/kamailio/src/modules/dialog/dialog.so ${KAM_DIALOG_SO}')
+        self.assertLess(divert, copy)
+
+    def test_failure_stops_the_install(self):
+        self.assertIn("printerr 'Failed to compile and install the patched dialog module'", self.install)
+
+    def test_diversion_removed_once_packaged_version_has_the_fix_and_on_uninstall(self):
+        self.assertIn('dpkg-divert --package dsiprouter --rename --remove ${KAM_DIALOG_SO}', self.install)
+        self.assertIn('dpkg-divert --package dsiprouter --rename --remove ${KAM_DIALOG_SO}', self.uninstall)
+        self.assertLess(self.uninstall.index('dpkg-divert'), self.uninstall.index('apt-get -y remove --purge'))
+
 if __name__ == '__main__':
     unittest.main()

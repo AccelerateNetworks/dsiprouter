@@ -233,6 +233,34 @@ EOF
         return 1
     }
 
+    ## dialog module: dlg_bye("all") can leave one leg of the call up
+    ## the first leg's 200 may move the dialog to deleted before the BYE for the second leg is built,
+    ## which is then never sent. Fixed upstream in 6.0.5; older packaged versions get the module rebuilt
+    ## from the same source with dialog-bye-all.patch. The packaged file is diverted, so a package
+    ## upgrade below 6.0.5 keeps the patched module and one to >= 6.0.5 needs the diversion removed
+    ## (a re-run of this installer does that)
+    local KAM_DIALOG_SO="${KAM_MODULES_DIR}/dialog.so"
+    if dpkg --compare-versions "${KAM_SRC_VER}" lt 6.0.5; then
+        (
+            cd ${SRC_DIR}/kamailio &&
+            # already applied (re-run on the same tree) is fine, anything else is not
+            if ! patch -p1 -R -s -f --dry-run <${DSIP_PROJECT_DIR}/kamailio/dialog-bye-all.patch &>/dev/null; then
+                patch -p1 <${DSIP_PROJECT_DIR}/kamailio/dialog-bye-all.patch
+            fi &&
+            cd src/modules/dialog &&
+            make -j $NPROC
+        ) &&
+        dpkg-divert --package dsiprouter --rename --divert ${KAM_DIALOG_SO}.debian --add ${KAM_DIALOG_SO} &&
+        install -m 644 ${SRC_DIR}/kamailio/src/modules/dialog/dialog.so ${KAM_DIALOG_SO} || {
+            printerr 'Failed to compile and install the patched dialog module'
+            return 1
+        }
+    elif dpkg-divert --list ${KAM_DIALOG_SO} 2>/dev/null | grep -q .; then
+        # the packaged module has the fix now, put it back in place of our build
+        rm -f ${KAM_DIALOG_SO}
+        dpkg-divert --package dsiprouter --rename --remove ${KAM_DIALOG_SO}
+    fi
+
     # NOTE: the uac.patch the older releases apply is not needed, uac in kamailio >= 6.0 has reload_delta
 
     return 0
@@ -252,6 +280,13 @@ function uninstall() {
     ( cd ${SRC_DIR}/libks; make uninstall; exit $?; ) && rm -rf ${SRC_DIR}/libks
     ( cd ${SRC_DIR}/libstirshaken; make uninstall;exit $?; ) && rm -rf ${SRC_DIR}/libstirshaken
     rm -rf ${SRC_DIR}/kamailio
+
+    # Remove our patched dialog module so the package owns its file again
+    local KAM_DIALOG_SO=$(dpkg-divert --list '*/kamailio/modules/dialog.so' 2>/dev/null | sed -n 's/^diversion of \(.*\) to .*/\1/p' | head -1)
+    if [[ -n "$KAM_DIALOG_SO" ]]; then
+        rm -f ${KAM_DIALOG_SO}
+        dpkg-divert --package dsiprouter --rename --remove ${KAM_DIALOG_SO}
+    fi
 
     # Uninstall Kamailio modules
     apt-get -y remove --purge kamailio\*
