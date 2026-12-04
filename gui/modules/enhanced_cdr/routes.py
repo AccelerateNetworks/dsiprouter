@@ -709,6 +709,60 @@ def _ip_list(data, exclude):
     return [ip for ip in (p.strip() for p in str(data).split(',')) if ip and ip not in exclude]
 
 
+FAS_FLAGS = ('fas_retried', 'fas_unverified', 'fas_redialed', 'fas_redial_leg',
+             'fas_fake_ringback', 'fas_fake_voicemail', 'fas_media_source')
+
+
+def _fas_flags(rule, action, detail):
+    """Quality flags for one FAS guard decision (a dsip_lcr_fas_guard_log row).
+
+    fas_retried        not looked up by the expected verifier (or media from a
+                       listed source) before answer: dropped and tried again
+    fas_unverified     went through, or was answered, without that lookup
+    fas_redialed       an answered leg was ended and the call redialed
+    fas_fake_ringback  the answered leg played ringback
+    fas_fake_voicemail the answered leg sounded like a generic voicemail
+    fas_media_source   early media came from a source a media rule lists
+    """
+    detail = (detail or '').lower()
+    flags = set()
+    if rule == 'media':
+        flags.add('fas_media_source')
+    if detail.startswith('fake ringback'):
+        flags.add('fas_fake_ringback')
+    elif 'fake voicemail' in detail:
+        flags.add('fas_fake_voicemail')
+    elif rule == 'verifier' and action in ('answered', 'limit'):
+        flags.add('fas_unverified')
+    if action == 'retried':
+        flags.add('fas_retried')
+    if detail.endswith('; redialed'):
+        flags.add('fas_redialed')
+    return flags
+
+
+def _fas_next_leg(call_id):
+    """the B2BUA leg that follows call_id ("<A>-fas1" -> "<A>-fas2"), or None"""
+    m = re.match(r'^(.*-fas)(\d+)$', call_id or '')
+    return f'{m.group(1)}{int(m.group(2)) + 1}' if m else None
+
+
+def _fas_flag_map(db, where, params):
+    """{call_id: set(flags)} from the FAS guard log; {} where the log does not exist"""
+    out = {}
+    try:
+        rows = db.execute(text(
+            f"SELECT call_id, rule, action, detail FROM dsip_lcr_fas_guard_log WHERE {where}"), params).all()
+    except Exception:
+        return out
+    for call_id, rule, action, detail in rows:
+        flags = _fas_flags(rule, action, detail)
+        out.setdefault(call_id, set()).update(flags)
+        if 'fas_redialed' in flags and _fas_next_leg(call_id):
+            out.setdefault(_fas_next_leg(call_id), set()).add('fas_redial_leg')
+    return out
+
+
 def _has_ip_mismatch(media_ip, actual_ip, src_address, dst_address):
     """Python port of enhanced_cdrs.js's hasIpMismatch(): true if the RTP
     source dsiprouter actually observed isn't among the carrier's
@@ -1229,6 +1283,15 @@ def getEnhancedCDRS(gwgroupid):
                     r[0] for r in ccm_all_rows if _has_ip_mismatch(r[1], r[2], r[3], r[4])
                 )
 
+            # FAS guard flags come from its decision log, one row per decision.
+            wanted_fas = ({f for f in filter_qflag_in if f in FAS_FLAGS} if filter_qflag_in
+                          else {f for f in FAS_FLAGS if filter_qflag.lower() in f})
+            if wanted_fas:
+                fas_all = _fas_flag_map(
+                    db, 'created_at >= :dtfilter - INTERVAL 1 HOUR AND created_at < :dtfilter_end',
+                    {'dtfilter': dtfilter, 'dtfilter_end': dtfilter_end})
+                matched_call_ids.update(c for c, flags in fas_all.items() if flags & wanted_fas)
+
             cond = _mk_call_id_cond(matched_call_ids)
             if cond:
                 _pre_restrict_conditions.append(cond)
@@ -1394,7 +1457,7 @@ def getEnhancedCDRS(gwgroupid):
             # 13 lrn 14 lcr_carrier 15 sip_code 16 sip_reason 17 lcr_ocn
             call_ids = [r[12] for r in base_rows if r[12] is not None]
 
-            ccm_map, npanxx_map, qf_map, ss_map = {}, {}, {}, {}
+            ccm_map, npanxx_map, qf_map, ss_map, fas_map = {}, {}, {}, {}, {}
             rec_set = set()
             if call_ids:
                 ph = ', '.join(f':cid_{i}' for i in range(len(call_ids)))
@@ -1447,6 +1510,16 @@ def getEnhancedCDRS(gwgroupid):
                 ), cid_params).all()
                 rec_set = {r[0] for r in rec_rows}
 
+                # FAS guard decisions for these legs. A redial is logged on the
+                # leg that was abandoned; the leg that replaced it is one of
+                # these rows too, so look the previous leg up as well.
+                fas_ids = set(call_ids) | {m.group(1) + str(int(m.group(2)) - 1) for m in
+                                           (re.match(r'^(.*-fas)(\d+)$', c or '') for c in call_ids)
+                                           if m and int(m.group(2)) > 1}
+                fph = ', '.join(f':fas_{i}' for i in range(len(fas_ids)))
+                fas_map = _fas_flag_map(db, f'call_id IN ({fph})',
+                                        {f'fas_{i}': c for i, c in enumerate(fas_ids)}) if fas_ids else {}
+
             cdrs = []
             for row in base_rows:
                 call_id = row[12]
@@ -1485,6 +1558,7 @@ def getEnhancedCDRS(gwgroupid):
                 # stirshaken_route_monitor.py.
                 if ss.get('dest_missing'):
                     quality_flags.add('dest_not_verified')
+                quality_flags |= fas_map.get(call_id, set())
 
                 cdrs.append({
                     'cdr_id':          int(row[0]) if row[0] is not None else None,

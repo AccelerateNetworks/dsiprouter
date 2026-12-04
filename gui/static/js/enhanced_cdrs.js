@@ -50,7 +50,10 @@
     'high_pdd', 'slow_183', 'slow_answer',
     'media_ip_mismatch', 'ringback_ip_mismatch', 'excessive_reinvite',
     'multiple_183', 'no_early_media', 'manual', 'bad_identity_info', 'sip_reason_warning',
-    'no_cert_lookup', 'dest_not_verified'
+    'no_cert_lookup', 'dest_not_verified',
+    // FAS guard decisions (dsip_lcr_fas_guard_log)
+    'fas_retried', 'fas_unverified', 'fas_redialed', 'fas_redial_leg',
+    'fas_fake_ringback', 'fas_fake_voicemail', 'fas_media_source'
   ];
 
   // IP → label lookup dict, populated on load and after every save/delete
@@ -1091,7 +1094,18 @@
                 no_cert_lookup:    'warning',
                 // route whose destination carrier verifies >= 97% of calls; it
                 // did not look this one up within 60s (anyone else may have)
-                dest_not_verified: 'warning'
+                dest_not_verified: 'warning',
+                // FAS guard: dropped and tried again before answer / went through
+                // without the expected verifier / answered leg ended and redialed /
+                // this leg replaced one / what the answered leg sounded like /
+                // early media from a listed source
+                fas_retried:        'warning',
+                fas_unverified:     'warning',
+                fas_redialed:       'danger',
+                fas_redial_leg:     'info',
+                fas_fake_ringback:  'danger',
+                fas_fake_voicemail: 'danger',
+                fas_media_source:   'warning'
               };
               return data.split(',').map(function (f) {
                 f = f.trim();
