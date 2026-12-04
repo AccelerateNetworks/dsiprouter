@@ -38,7 +38,11 @@ class Config(unittest.TestCase):
     def test_stored_only_after_the_normal_teardown_and_only_when_measured(self):
         r = extract_route(CFG, 'RTPENGINEDELETE')
         normal = r[r.index('\t\trtpengine_delete();'):]
-        self.assertIn('if ($avp(rtp_mos) != $null && $avp(rtp_mos) > 0) {', normal)
+        # the module's MOS is text with one decimal ("4.2"): stored as 42, and only if above 0
+        self.assertIn('$var(cq_mos) = $(avp(rtp_mos){s.select,0,.}{s.int}) * 10 + $(avp(rtp_mos){s.select,1,.}{s.int});', normal)
+        self.assertIn('if ($var(cq_mos) > 0) {', normal)
+        self.assertLess(normal.index('if ($var(cq_mos) > 0) {'), normal.index('INSERT INTO carrier_call_media'))
+        self.assertNotRegex(normal, r'\$avp\(rtp_[a-z_]+\) [<>]')      # never compared as numbers while still text
         self.assertIn("INSERT INTO carrier_call_media (call_uuid, mos, mos_min, jitter_ms, loss_pct, rtt_us, mos_samples) "
                       "VALUES ('$(ci{s.escape.common})', ", normal)
         self.assertIn('ON DUPLICATE KEY UPDATE mos=VALUES(mos)', normal)
