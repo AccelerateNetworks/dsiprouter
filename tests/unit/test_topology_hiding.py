@@ -116,6 +116,17 @@ class TopologyHiding(unittest.TestCase):
             reply = extract_route(role, 'MANAGE_REPLY')
             self.assertTrue(reply.index('route(TOPOH_REPLY_TAG);') < reply.index('route(TOPOH_AUDIT_REPLY);'))
 
+    def test_requests_to_a_carrier_lose_pbx_identity(self):
+        tag = extract_route(self.lcr, 'TOPOH_TAG')
+        for line in ('remove_hf("User-Agent");', 'remove_hf("X-FS-Support");'):
+            self.assertLess(tag.index(line), tag.index('append_hf("TH: dch'))
+        # Remote-Party-ID host is replaced by this router's public address
+        m = re.search(r'subst_hf\("Remote-Party-ID", "/([^/]+)/([^/]+)/", "f"\);', tag)
+        self.assertIsNotNone(m)
+        pat = m.group(1)
+        out = re.sub(pat, r'\g<1>192.0.2.9', 'Remote-Party-ID: "Lab" <sip:+12065550150@198.51.100.7:5060>;party=calling;screen=yes')
+        self.assertEqual(out, 'Remote-Party-ID: "Lab" <sip:+12065550150@192.0.2.9>;party=calling;screen=yes')
+
     def test_request_tag_is_branch_local_for_failover_methods(self):
         # lumps added in a request route belong to the transaction: a serial
         # failover would carry the first attempt's TH to the next carrier
