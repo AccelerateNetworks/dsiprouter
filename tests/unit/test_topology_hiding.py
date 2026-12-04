@@ -172,12 +172,16 @@ class TopologyHiding(unittest.TestCase):
         self.assertIn('if (!strempty($var(th_t)) && $var(th_t) != "udp" && $var(th_t) != "tcp") {', body)
         self.assertIn('$proto != "udp"', body)
         # replies only with a single Record-Route
-        self.assertRegex(body, r'if \(\$dlg_var\(th_rr\) == "1"\) \{\s*\$dlg_var\(th_rep\) = "1";')
+        # replies are masked for every dialog that is masked (shapes 1 and 2)
+        self.assertRegex(body, r'\$dlg_var\(th_on\) = "1";\n(?:\t#.*\n)*\t\$dlg_var\(th_rep\) = "1";')
+        # the tunnel pair is shape 2 in both directions
+        rr = extract_route(self.sbc, 'SET_RECORD_ROUTE')
+        self.assertEqual(len(re.findall(r'192\.168\.249\.1:\$Rp;r2=on"[^\n]*\n\t\t\$dlg_var\(sbc_translate\) = "0";\n#!ifdef WITH_TOPOLOGY_HIDING\n(?:\t\t#.*\n)?\t\t\$dlg_var\(th_rr\) = "2";', rr)), 2)
 
     def test_record_route_shapes(self):
         rr = extract_route(self.sbc, 'SET_RECORD_ROUTE')
-        self.assertEqual(re.findall(r'\$dlg_var\(th_rr\) = "(\d)";', rr), ['0', '2', '2', '1'])
-        # the NLB, Teams, tunnel and TLS branches are the ones left at 0
+        self.assertEqual(re.findall(r'\$dlg_var\(th_rr\) = "(\d)";', rr), ['0', '2', '2', '2', '2', '1'])
+        # the NLB, Teams and TLS branches are the ones left at 0
         for marker in ('OUTBOUND_NLB_FQDN', 'isbflagset(FLB_DST_MSTEAMS)', 'isbflagset(FLB_SRC_MSTEAMS)',
                        '$proto == "tls"'):
             seg = rr[rr.index(marker):]
