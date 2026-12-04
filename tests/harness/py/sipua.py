@@ -347,7 +347,8 @@ class IncomingCall:
             hdrs.append(["Content-Type", "application/sdp"])
         if code == 100:
             hdrs = [h for h in hdrs if h[0].lower() != "record-route"]
-        return Msg(f"SIP/2.0 {code} {REASONS.get(code, 'Response')}", hdrs, body)
+        reason = getattr(self, "reason", None) if code >= 300 else None
+        return Msg(f"SIP/2.0 {code} {reason or REASONS.get(code, 'Response')}", hdrs, body)
 
     async def reply(self, code, body=""):
         r = self.response(code, body)
@@ -395,6 +396,9 @@ class IncomingCall:
                  "slowanswer": [(100, 0, False), (180, 0.06, False), (200, 5.0, True)],
                  "noanswer": []}.get(b)
         if steps is None:
+            # "438" or "400:Multiple Identity headers" (a final reply with that reason phrase)
+            if ":" in b:
+                b, self.reason = b.split(":", 1)
             steps = [(100, 0, False), (int(b), 0.06, False)]
         for code, delay, with_sdp in steps:
             if delay:

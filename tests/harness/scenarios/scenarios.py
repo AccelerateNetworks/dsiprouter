@@ -1040,9 +1040,9 @@ async def o36_trunk_watch_logs_and_never_blocks(S):
     S.rpc("cfg.seti", "trunk_watch", "calls_per_minute", "3")
     try:
         await asyncio.sleep(1.0)
-        # stay inside one clock minute so the five calls share a counter
-        while int(time.time()) % 60 > 45:
-            await asyncio.sleep(1.0)
+        # a fresh clock minute: the five calls share one counter that nothing else touched
+        while int(time.time()) % 60 > 2:
+            await asyncio.sleep(0.5)
         res = []
         for i in range(5):
             res.append(await S.call(pbx(S), dst(1200 + i), OUT_CLI, answer_hold=0.3))
@@ -1083,6 +1083,84 @@ async def o37_trunk_outbound_switched_off(S):
         S.rpc("htable.delete", "trkoff", "s:" + str(trunk))
     c2, r2 = await S.call(pbx(S), dst(1302), OUT_CLI, answer_hold=0.3)
     S.check(r2 is not None and r2.code == 200, "switched on again: calls complete")
+
+
+async def o38_identity_reject_is_logged(S):
+    # a carrier that refuses the call over its Identity header: one IDENTITYREJECT line,
+    # and the call fails over to the next carrier as any refusal does
+    if "route[IDENTITY_REJECT]" not in S.cfg_text:
+        S.note("config has no IDENTITY_REJECT")
+        return
+    S.uas("carrier", ["438:Invalid Identity Header", "answer"])
+    c, r = await S.call(pbx(S), dst(1400), OUT_CLI, answer_hold=0.3)
+    tried = carriers_tried(S.ua, c.d.call_id)
+    S.check(r is not None and r.code == 200 and len(tried) == 2 and tried[0][2] == 438 and tried[0][0] != tried[1][0],
+            f"refused by the first carrier, answered by the next ({tried})")
+    await asyncio.sleep(0.5)
+    lines = [l for l in S.kamlog("IDENTITYREJECT {") if c.d.call_id in l]
+    S.check(len(lines) == 1 and '"code":438' in lines[0] and '"reason":"Invalid Identity Header"' in lines[0]
+            and '"identity_headers":1' in lines[0] and '"action":"log"' in lines[0], f"logged once ({lines[:1]})")
+    # an ordinary refusal is not one
+    S.uas("carrier", ["503", "answer"])
+    c2, r2 = await S.call(pbx(S), dst(1401), OUT_CLI, answer_hold=0.3)
+    await asyncio.sleep(0.3)
+    S.check(not [l for l in S.kamlog("IDENTITYREJECT {") if c2.d.call_id in l], "a 503 is not logged as an Identity refusal")
+
+
+def _div_mark(secret, jwt, pbx_ip, ts):
+    import hashlib
+    h = lambda x: hashlib.sha256(x.encode()).hexdigest()
+    return f"1;{ts};{pbx_ip};" + h(f"{secret}|1|{h(jwt)}|{pbx_ip}|{ts}|{secret}")
+
+
+async def o39_forwarded_call_div_and_single_identity_retry(S):
+    # a call we delivered to the PBX comes back as a forward with the caller's Identity and
+    # our delivery mark: the carrier gets the original PASSporT plus a div. If the carrier
+    # refuses two Identity headers, the same gateway is tried again with one fresh signature.
+    m = re.search(r'^#!substdef "!STIR_DIV_SECRET!([^!]+)!g"', S.cfg_text, re.M)
+    if not (S.cfg_has("WITH_STIRSHAKEN_DIV") and m):
+        S.note("forwarded-call signing is not enabled in this config")
+        return
+    secret, caller, called = m.group(1), "12065550160", "12065550161"
+    src_ip = pbx(S)
+
+    def forward_headers():
+        ident = S.passport.identity("A", caller, called, "https://certs.example.net/orig.pem")
+        jwt = ident.split(";", 1)[0].strip()
+        return [["Identity", ident], ["X-Div-Prov", _div_mark(secret, jwt, src_ip, int(time.time()))],
+                ["Diversion", f"<sip:+{called}@{src_ip}>;reason=unconditional"]]
+
+    def idents(inc):
+        return [v for k, v in inc.invite.headers if k.lower() == "identity"]
+
+    S.uas("carrier", ["answer"])
+    c = await S.ua.invite(pbx(S), S.uri(dst(1410)), "+" + caller, headers=forward_headers())
+    r = await c.final(20)
+    if r is not None and r.code == 200:
+        await c.ack()
+        await c.bye()
+    legs = [i for i in S.ua.incoming.values() if i.invite.get("Call-ID") == c.d.call_id]
+    ids = idents(legs[0]) if legs else []
+    S.check(r is not None and r.code == 200 and len(ids) == 2 and sum('ppt="div"' in v or "ppt=div" in v for v in ids) == 1,
+            f"forward: the carrier got the original PASSporT and a div ({len(ids)} Identity headers)")
+    S.check(legs and not legs[0].invite.get("X-Div-Prov"), "the delivery mark is not sent to the carrier")
+
+    S.uas("carrier", ["400:Multiple Identity headers", "answer"])
+    c = await S.ua.invite(pbx(S), S.uri(dst(1411)), "+" + caller, headers=forward_headers())
+    r = await c.final(25)
+    if r is not None and r.code == 200:
+        await c.ack()
+        await c.bye()
+    legs = [i for i in S.ua.incoming.values() if i.invite.get("Call-ID") == c.d.call_id]
+    n = [len(idents(i)) for i in legs]
+    S.check(r is not None and r.code == 200 and n == [2, 1], f"refused with two Identity headers, answered with one ({n})")
+    S.check(len(legs) == 2 and legs[0].ep.label == legs[1].ep.label, "the retry went to the same gateway")
+    S.check(len(legs) == 2 and "ppt" not in idents(legs[1])[0].replace('ppt="shaken"', "").replace("ppt=shaken", ""),
+            "the retry carries a plain shaken signature, no div")
+    await asyncio.sleep(0.5)
+    lines = [l for l in S.kamlog("IDENTITYREJECT {") if c.d.call_id in l]
+    S.check(len(lines) == 1 and '"code":400' in lines[0] and '"identity_headers":2' in lines[0]
+            and '"action":"retry_single"' in lines[0], f"logged with the retry ({lines[:1]})")
 
 
 async def o31_fas_b2bua_down_routes_direct(S):
@@ -1511,6 +1589,8 @@ SCENARIOS = [
     ("o35_burst_of_concurrent_calls", o35_burst_of_concurrent_calls, {"role": "lcr"}),
     ("o36_trunk_watch_logs_and_never_blocks", o36_trunk_watch_logs_and_never_blocks, {"role": "lcr"}),
     ("o37_trunk_outbound_switched_off", o37_trunk_outbound_switched_off, {"role": "lcr"}),
+    ("o38_identity_reject_is_logged", o38_identity_reject_is_logged, {"role": "lcr"}),
+    ("o39_forwarded_call_div_and_single_identity_retry", o39_forwarded_call_div_and_single_identity_retry, {"role": "lcr"}),
     ("o32_fas_voice_without_verifier_is_fake_voicemail", o32_fas_voice_without_verifier_is_fake_voicemail, {"role": "lcr"}),
     ("o33_fas_voice_with_verifier_is_not_labelled", o33_fas_voice_with_verifier_is_not_labelled, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
