@@ -1,0 +1,23 @@
+diff --git a/src/modules/http_async_client/http_multi.c b/src/modules/http_async_client/http_multi.c
+index 7edc0dd..2e13446 100644
+--- a/src/modules/http_async_client/http_multi.c
++++ b/src/modules/http_async_client/http_multi.c
+@@ -674,6 +674,18 @@ void check_multi_info(struct http_m_global *g)
+ 
+ 			if(cell != 0) {
+ 				LM_DBG("cleaning up cell %p\n", cell);
++				/* the socket event must go with the cell: libcurl keeps the
++				 * connection and reports CURL_POLL_REMOVE only from
++				 * curl_multi_remove_handle() below, when the cell is gone and
++				 * sock_cb() cannot find the event any more. Left behind, the
++				 * persistent event fires for whatever later reuses that fd
++				 * number, without end */
++				if(cell->evset && cell->ev) {
++					event_del(cell->ev);
++					event_free(cell->ev);
++					cell->ev = NULL;
++					cell->evset = 0;
++				}
+ 				unlink_http_m_cell(cell);
+ 				free_http_m_cell(cell);
+ 			}
