@@ -16,6 +16,7 @@ import argparse
 import collections
 import json
 import re
+import os
 import smtplib
 import subprocess
 import sys
@@ -72,8 +73,14 @@ def current_limits():
 
 
 def send(recipients, subject, body):
-    sys.path.insert(0, '/opt/dsiprouter/gui')
+    # the live settings (with the SMTP account) are in /etc; the copy under
+    # /opt/dsiprouter/gui is the shipped template with empty mail settings
+    for d in ('/opt/dsiprouter/gui', '/etc/dsiprouter/gui'):
+        if os.path.isdir(d):
+            sys.path.insert(0, d)
     import settings
+    if not getattr(settings, 'CARRIER_SMTP_SERVER', ''):
+        raise SystemExit('trunk_watch_report: CARRIER_SMTP_SERVER is not set in %s' % settings.__file__)
     msg = MIMEText(body, 'plain', 'utf-8')
     msg['From'] = settings.CARRIER_SMTP_USER
     msg['To'] = ', '.join(recipients)
