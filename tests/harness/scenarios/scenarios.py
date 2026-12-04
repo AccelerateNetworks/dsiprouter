@@ -1019,6 +1019,45 @@ async def o35_burst_of_concurrent_calls(S):
     S.note(f"{total} calls, {time.monotonic() - t0:.1f}s")
 
 
+async def o36_trunk_watch_logs_and_never_blocks(S):
+    # per-trunk outbound limits are log only: an international destination and a burst
+    # over calls_per_minute each leave one TRUNKWATCH line, and every call goes on as before
+    if not S.cfg_has("WITH_TRUNK_WATCH"):
+        S.note("config has no WITH_TRUNK_WATCH")
+        return
+    S.uas("carrier", ["answer"])
+    intl = "011" + "4420" + "79460000"           # built here: not a real number
+    c = await S.ua.invite(pbx(S), S.uri(intl), OUT_CLI)
+    r = await c.final(20)
+    if r is not None and r.code == 200:
+        await c.ack()
+        await c.bye()
+    await asyncio.sleep(0.5)
+    hits = [l for l in S.kamlog("TRUNKWATCH") if c.d.call_id in l]
+    S.check(len(hits) == 1 and '"kind":"international"' in hits[0] and '"action":"log"' in hits[0],
+            f"international destination logged once ({len(hits)}; final {r.code if r else 'timeout'})")
+    before = len([l for l in S.kamlog("TRUNKWATCH") if '"kind":"calls_per_minute"' in l])
+    S.rpc("cfg.seti", "trunk_watch", "calls_per_minute", "3")
+    try:
+        await asyncio.sleep(1.0)
+        # stay inside one clock minute so the five calls share a counter
+        while int(time.time()) % 60 > 45:
+            await asyncio.sleep(1.0)
+        res = []
+        for i in range(5):
+            res.append(await S.call(pbx(S), dst(1200 + i), OUT_CLI, answer_hold=0.3))
+        await asyncio.sleep(0.5)
+        S.check(all(r is not None and r.code == 200 for _, r in res), "all five calls answered: nothing is refused")
+        rate = [l for l in S.kamlog("TRUNKWATCH") if '"kind":"calls_per_minute"' in l]
+        S.check(len(rate) - before == 1 and '"limit":3' in rate[-1],
+                f"one calls_per_minute line, on the call that crossed the limit ({len(rate) - before})")
+        dom = [l for l in S.kamlog("TRUNKWATCH") if any(cc.d.call_id in l for cc, _ in res)
+               and '"kind":"calls_per_minute"' not in l]
+        S.check(not dom, "domestic destinations are not classed")
+    finally:
+        S.rpc("cfg.seti", "trunk_watch", "calls_per_minute", "60")
+
+
 async def o31_fas_b2bua_down_routes_direct(S):
     # no heartbeat (B2BUA paused, its 'alive' entry gone): the call is routed directly
     first = await _first_carrier(S, dst(52))
@@ -1443,6 +1482,7 @@ SCENARIOS = [
     ("o31_fas_b2bua_down_routes_direct", o31_fas_b2bua_down_routes_direct, {"role": "lcr"}),
     ("o34_fas_b2bua_second_redial_skips_both", o34_fas_b2bua_second_redial_skips_both, {"role": "lcr"}),
     ("o35_burst_of_concurrent_calls", o35_burst_of_concurrent_calls, {"role": "lcr"}),
+    ("o36_trunk_watch_logs_and_never_blocks", o36_trunk_watch_logs_and_never_blocks, {"role": "lcr"}),
     ("o32_fas_voice_without_verifier_is_fake_voicemail", o32_fas_voice_without_verifier_is_fake_voicemail, {"role": "lcr"}),
     ("o33_fas_voice_with_verifier_is_not_labelled", o33_fas_voice_with_verifier_is_not_labelled, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
