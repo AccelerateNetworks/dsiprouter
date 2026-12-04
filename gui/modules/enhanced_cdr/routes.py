@@ -447,6 +447,17 @@ def _ensure_table(db):
             KEY idx_created (created)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """))
+    # Per-call media quality from rtpengine's RTCP statistics, written by
+    # Kamailio at media teardown (WITH_CALL_QUALITY).
+    db.execute(text("""
+        ALTER TABLE carrier_call_media
+          ADD COLUMN IF NOT EXISTS mos         TINYINT UNSIGNED  DEFAULT NULL COMMENT 'average MOS x10 (43 = 4.3)',
+          ADD COLUMN IF NOT EXISTS mos_min     TINYINT UNSIGNED  DEFAULT NULL COMMENT 'lowest MOS x10 during the call',
+          ADD COLUMN IF NOT EXISTS jitter_ms   SMALLINT UNSIGNED DEFAULT NULL COMMENT 'average jitter, ms',
+          ADD COLUMN IF NOT EXISTS loss_pct    TINYINT UNSIGNED  DEFAULT NULL COMMENT 'average packet loss, percent',
+          ADD COLUMN IF NOT EXISTS rtt_us      INT UNSIGNED      DEFAULT NULL COMMENT 'average round-trip time, microseconds',
+          ADD COLUMN IF NOT EXISTS mos_samples INT UNSIGNED      DEFAULT NULL COMMENT 'RTCP samples behind the averages'
+    """))
     db.execute(text("""
         CREATE TABLE IF NOT EXISTS dsip_npanxx_carrier (
             npanxx      CHAR(6)      NOT NULL COMMENT 'NPA-NXX (first 6 digits of ported-to number)',
@@ -707,6 +718,25 @@ def _ip_list(data, exclude):
     if not data:
         return []
     return [ip for ip in (p.strip() for p in str(data).split(',')) if ip and ip not in exclude]
+
+
+# A call whose average MOS is below this is flagged low_mos. 3.6 is the usual
+# line between "some users dissatisfied" and "many users dissatisfied" (G.107).
+LOW_MOS_X10 = 36
+
+
+def _call_quality(mos, mos_min, jitter_ms, loss_pct, rtt_us):
+    """carrier_call_media's quality columns as the grid shows them"""
+    if not mos:
+        return {}
+    return {
+        'mos': round(int(mos) / 10.0, 1),
+        'mos_min': round(int(mos_min) / 10.0, 1) if mos_min else None,
+        'jitter_ms': int(jitter_ms) if jitter_ms is not None else None,
+        'loss_pct': int(loss_pct) if loss_pct is not None else None,
+        'rtt_ms': round(int(rtt_us) / 1000.0) if rtt_us is not None else None,
+        'low': int(mos) < LOW_MOS_X10,
+    }
 
 
 FAS_FLAGS = ('fas_retried', 'fas_unverified', 'fas_redialed', 'fas_redial_leg',
@@ -1283,6 +1313,14 @@ def getEnhancedCDRS(gwgroupid):
                     r[0] for r in ccm_all_rows if _has_ip_mismatch(r[1], r[2], r[3], r[4])
                 )
 
+            # low_mos: straight from the per-call quality columns.
+            if ('low_mos' in filter_qflag_in) if filter_qflag_in else (filter_qflag.lower() in 'low_mos'):
+                lm_rows = db.execute(text(
+                    "SELECT call_uuid FROM carrier_call_media WHERE mos IS NOT NULL AND mos < :low "
+                    "AND created >= :dtfilter - INTERVAL 6 HOUR AND created < :dtfilter_end"
+                ), {'low': LOW_MOS_X10, 'dtfilter': dtfilter, 'dtfilter_end': dtfilter_end}).all()
+                matched_call_ids.update(r[0] for r in lm_rows)
+
             # FAS guard flags come from its decision log, one row per decision.
             wanted_fas = ({f for f in filter_qflag_in if f in FAS_FLAGS} if filter_qflag_in
                           else {f for f in FAS_FLAGS if filter_qflag.lower() in f})
@@ -1457,17 +1495,18 @@ def getEnhancedCDRS(gwgroupid):
             # 13 lrn 14 lcr_carrier 15 sip_code 16 sip_reason 17 lcr_ocn
             call_ids = [r[12] for r in base_rows if r[12] is not None]
 
-            ccm_map, npanxx_map, qf_map, ss_map, fas_map = {}, {}, {}, {}, {}
+            ccm_map, npanxx_map, qf_map, ss_map, fas_map, cq_map = {}, {}, {}, {}, {}, {}
             rec_set = set()
             if call_ids:
                 ph = ', '.join(f':cid_{i}' for i in range(len(call_ids)))
                 cid_params = {f'cid_{i}': v for i, v in enumerate(call_ids)}
 
                 ccm_rows = db.execute(text(
-                    f"SELECT call_uuid, media_ip, actual_rtp_ip FROM carrier_call_media "
-                    f"WHERE call_uuid IN ({ph})"
+                    f"SELECT call_uuid, media_ip, actual_rtp_ip, mos, mos_min, jitter_ms, loss_pct, rtt_us "
+                    f"FROM carrier_call_media WHERE call_uuid IN ({ph})"
                 ), cid_params).all()
                 ccm_map = {r[0]: (r[1], r[2]) for r in ccm_rows}
+                cq_map = {r[0]: _call_quality(*r[3:8]) for r in ccm_rows if r[3]}
 
                 npanxx_set = {v for v in (_npanxx_from_lrn(r[13]) for r in base_rows) if v}
                 if npanxx_set:
@@ -1559,6 +1598,9 @@ def getEnhancedCDRS(gwgroupid):
                 if ss.get('dest_missing'):
                     quality_flags.add('dest_not_verified')
                 quality_flags |= fas_map.get(call_id, set())
+                cq = cq_map.get(call_id) or {}
+                if cq.get('low'):
+                    quality_flags.add('low_mos')
 
                 cdrs.append({
                     'cdr_id':          int(row[0]) if row[0] is not None else None,
@@ -1587,6 +1629,11 @@ def getEnhancedCDRS(gwgroupid):
                     'lrn_companytype': companytype or '',
                     'lrn_looked_up':   bool(lrn_looked_up),
                     'quality_flags':   ','.join(sorted(quality_flags)),
+                    'mos':             cq.get('mos'),
+                    'mos_min':         cq.get('mos_min'),
+                    'jitter_ms':       cq.get('jitter_ms'),
+                    'loss_pct':        cq.get('loss_pct'),
+                    'rtt_ms':          cq.get('rtt_ms'),
                     'ss_signed':       call_id in ss_map,
                     'ss_fetched':      ss.get('fetched', False),
                     'ss_fetch_delay_ms': ss.get('delay_ms'),
