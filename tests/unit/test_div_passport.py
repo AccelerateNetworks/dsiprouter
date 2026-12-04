@@ -305,5 +305,17 @@ class IdentityReject(unittest.TestCase):
         self.assertIn('k.lower() not in ("content-type", "c", "x-fas-src")]', b2b)
 
 
+
+class DateHeader(unittest.TestCase):
+    def test_every_signed_request_gets_a_date_header(self):
+        # RFC 8224 sec 4.1: an authentication service adds Date when the request has none
+        out = extract_route(open(STIRCFG).read(), 'STIRSHAKEN_OUTBOUND')
+        ok = out[out.index('stirshaken_add_identity_with_key('):]
+        block = ok[:ok.index('[STIRSHAKEN_SIGN] callid')]
+        self.assertIn('remove_hf("Date");\n        append_hf("Date: $utimef(%a, %d %b %Y %H:%M:%S GMT)\\r\\n");', block)
+        # (the div path sets its own, once)
+        self.assertEqual(open(STIRCFG).read().count('append_hf("Date: $utimef('), 2)
+
+
 if __name__ == '__main__':
     unittest.main()
