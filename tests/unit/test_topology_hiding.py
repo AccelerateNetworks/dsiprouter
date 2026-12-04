@@ -104,7 +104,7 @@ class TopologyHiding(unittest.TestCase):
         # no per-reply strip left to double up on the core one
         # REFER/PRACK/NOTIFY replies only re-tag; the strip is the core one
         self.assertNotIn('remove_hf', extract_route(self.lcr, 'TOPOH_REPLY'))
-        self.assertRegex(extract_route(self.lcr, 'TOPOH_TAG_REQ'), r'if \(is_method\("REFER\|PRACK\|NOTIFY"\)\) \{\n\t\tt_on_reply\("TOPOH_REPLY"\);')
+        self.assertRegex(extract_route(self.lcr, 'TOPOH_TAG_REQ'), r'if \(is_method\("REFER\|PRACK\|NOTIFY\|BYE\|INFO\|MESSAGE\|OPTIONS"\)\) \{\n\t\tt_on_reply\("TOPOH_REPLY"\);')
         rtag = extract_route(self.lcr, 'TOPOH_REPLY_TAG')
         self.assertNotIn('remove_hf("TH")', rtag)
         # the PBX's product headers do not go to the carrier in a masked reply
