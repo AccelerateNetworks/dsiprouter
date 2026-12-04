@@ -54,6 +54,9 @@
     // FAS guard decisions (dsip_lcr_fas_guard_log)
     'fas_retried', 'fas_unverified', 'fas_redialed', 'fas_redial_leg',
     'fas_fake_ringback', 'fas_fake_voicemail', 'fas_media_source',
+    // the guard had decisions on this call, but it ended 404/410/484/604: the number
+    // does not exist, so no carrier verifier could have looked it up
+    'number_invalid',
     // average MOS below 3.6 (rtpengine RTCP statistics)
     'low_mos'
   ];
@@ -1121,7 +1124,8 @@
                 fas_redial_leg:     'info',
                 fas_fake_ringback:  'danger',
                 fas_fake_voicemail: 'danger',
-                fas_media_source:   'warning'
+                fas_media_source:   'warning',
+                number_invalid:     'secondary'
               };
               return mosHtml + data.split(',').map(function (f) {
                 f = f.trim();
