@@ -159,7 +159,8 @@ class TopologyHiding(unittest.TestCase):
             self.assertIn(word, body)
         # plain UDP carrier leg: masked Contact has no port/transport/scheme
         self.assertIn('=~ "^sips:"', body)
-        self.assertIn('$var(th_t) != "udp"', body)
+        # udp or tcp toward a carrier, nothing else (tls/ws/sctp stay unmasked)
+        self.assertIn('if (!strempty($var(th_t)) && $var(th_t) != "udp" && $var(th_t) != "tcp") {', body)
         self.assertIn('$proto != "udp"', body)
         # replies only with a single Record-Route
         self.assertRegex(body, r'if \(\$dlg_var\(th_rr\) == "1"\) \{\s*\$dlg_var\(th_rep\) = "1";')
