@@ -8,6 +8,72 @@ if [[ "$DSIP_LIB_IMPORTED" != "1" ]]; then
     . ${DSIP_PROJECT_DIR}/dsiprouter/dsip_lib.sh
 fi
 
+# Replace a packaged Kamailio module with one built from the same source plus a patch of ours.
+# usage: kamPatchedModule <module> <patch file> <require|if-applies|remove>
+#   require     the patch must apply (or already be applied) to ${SRC_DIR}/kamailio, else fail
+#   if-applies  build ours while the patch still applies; once the source has changed there
+#               (upstream fixed it its own way) put the packaged module back
+#   remove      put the packaged module back
+# The packaged file is set aside with a local diversion to <module>.so.distrib, the form the
+# routers run (made there by hand: dpkg-divert --local --rename --divert X.so.distrib --add X.so),
+# so this is safe on a host that already has it. With the diversion in place a package upgrade or
+# reinstall writes its file to .distrib and leaves ours alone; a new upstream version brings a new
+# source tree, and the next run of the installer builds and installs the module again.
+function kamPatchedModule() {
+    local MOD="$1" PATCH="$2" MODE="$3"
+    local SO="${KAM_MODULES_DIR}/${MOD}.so"
+    local SRC="${SRC_DIR}/kamailio"
+    local WANT=0 OWNER TRUENAME
+
+    if [[ "$MODE" != "remove" ]]; then
+        if ( cd ${SRC} && patch -p1 -R -s -f --dry-run <${PATCH} ) &>/dev/null; then
+            # our patch is already in this tree (installer run again on the same source)
+            WANT=1
+        elif ( cd ${SRC} && patch -p1 -s -f --dry-run <${PATCH} ) &>/dev/null; then
+            ( cd ${SRC} && patch -p1 -s <${PATCH} ) || return 1
+            WANT=1
+        elif [[ "$MODE" == "require" ]]; then
+            printerr "$(basename ${PATCH}) does not apply to the kamailio source in ${SRC}"
+            return 1
+        else
+            printwarn "$(basename ${PATCH}) no longer applies to this kamailio source, using the packaged ${MOD} module"
+        fi
+    fi
+
+    # who diverted the packaged file, if anyone: LOCAL, a package name, or nothing
+    OWNER=$(dpkg-divert --listpackage ${SO} 2>/dev/null)
+    TRUENAME=$(dpkg-divert --truename ${SO} 2>/dev/null)
+
+    if (( WANT == 1 )); then
+        ( cd ${SRC}/src/modules/${MOD} && make -j $(nproc) ) || return 1
+        if [[ -z "$OWNER" ]]; then
+            if [[ ! -e ${SO} ]]; then
+                printerr "${SO} is not installed, nothing to replace"
+                return 1
+            fi
+            dpkg-divert --local --rename --divert ${SO}.distrib --add ${SO} || return 1
+            TRUENAME="${SO}.distrib"
+        fi
+        # never overwrite the only copy of the packaged module
+        if [[ ! -e ${TRUENAME} ]]; then
+            printerr "${SO} is diverted to ${TRUENAME}, which is missing: reinstall the package that owns it"
+            return 1
+        fi
+        install -m 644 ${SRC}/src/modules/${MOD}/${MOD}.so ${SO} || return 1
+    elif [[ -n "$OWNER" ]]; then
+        # ours goes only when the packaged file is there to take its place
+        if [[ -e ${TRUENAME} ]]; then
+            rm -f ${SO}
+        fi
+        if [[ "$OWNER" == "LOCAL" ]]; then
+            dpkg-divert --local --rename --remove ${SO} || return 1
+        else
+            dpkg-divert --package ${OWNER} --rename --remove ${SO} || return 1
+        fi
+    fi
+    return 0
+}
+
 function install() {
     local KAM_SOURCES_LIST="/etc/apt/sources.list.d/kamailio.list"
     local KAM_PREFS_CONF="/etc/apt/preferences.d/kamailio.pref"
@@ -17,7 +83,7 @@ function install() {
     { dpkg -l ufw &>/dev/null && apt-get remove -y ufw || :; } &&
     apt-get install -y curl wget sed gawk vim perl uuid-dev libssl-dev logrotate rsyslog \
         libcurl4-openssl-dev libjansson-dev cmake firewalld build-essential certbot \
-        pkg-config dh-autoreconf git libjwt-dev
+        pkg-config dh-autoreconf git libjwt-dev libevent-dev patch
 
     if (( $? != 0 )); then
         printerr 'Failed installing required packages'
@@ -235,31 +301,26 @@ EOF
 
     ## dialog module: dlg_bye("all") can leave one leg of the call up
     ## the first leg's 200 may move the dialog to deleted before the BYE for the second leg is built,
-    ## which is then never sent. Fixed upstream in 6.0.5; older packaged versions get the module rebuilt
-    ## from the same source with dialog-bye-all.patch. The packaged file is diverted, so a package
-    ## upgrade below 6.0.5 keeps the patched module and one to >= 6.0.5 needs the diversion removed
-    ## (a re-run of this installer does that)
-    local KAM_DIALOG_SO="${KAM_MODULES_DIR}/dialog.so"
+    ## which is then never sent. Fixed upstream in 6.0.5; older packaged versions get the module
+    ## rebuilt from the same source with dialog-bye-all.patch
     if dpkg --compare-versions "${KAM_SRC_VER}" lt 6.0.5; then
-        (
-            cd ${SRC_DIR}/kamailio &&
-            # already applied (re-run on the same tree) is fine, anything else is not
-            if ! patch -p1 -R -s -f --dry-run <${DSIP_PROJECT_DIR}/kamailio/dialog-bye-all.patch &>/dev/null; then
-                patch -p1 <${DSIP_PROJECT_DIR}/kamailio/dialog-bye-all.patch
-            fi &&
-            cd src/modules/dialog &&
-            make -j $NPROC
-        ) &&
-        dpkg-divert --package dsiprouter --rename --divert ${KAM_DIALOG_SO}.debian --add ${KAM_DIALOG_SO} &&
-        install -m 644 ${SRC_DIR}/kamailio/src/modules/dialog/dialog.so ${KAM_DIALOG_SO} || {
-            printerr 'Failed to compile and install the patched dialog module'
-            return 1
-        }
-    elif dpkg-divert --list ${KAM_DIALOG_SO} 2>/dev/null | grep -q .; then
-        # the packaged module has the fix now, put it back in place of our build
-        rm -f ${KAM_DIALOG_SO}
-        dpkg-divert --package dsiprouter --rename --remove ${KAM_DIALOG_SO}
-    fi
+        kamPatchedModule dialog ${DSIP_PROJECT_DIR}/kamailio/dialog-bye-all.patch require
+    else
+        kamPatchedModule dialog ${DSIP_PROJECT_DIR}/kamailio/dialog-bye-all.patch remove
+    fi || {
+        printerr 'Failed to compile and install the patched dialog module'
+        return 1
+    }
+
+    ## http_async_client module: a finished request leaves its socket event behind
+    ## with the libcurl of Debian 13 the event then fires for whatever reuses that fd number and
+    ## the worker logs "Cell for handler ... not found in table" without end (it filled a disk).
+    ## Upstream has the fix on its branches but in no release up to 6.0.6 / 6.1.0, so there is no
+    ## version to test for: ours is built for as long as the patch applies to the source
+    kamPatchedModule http_async_client ${DSIP_PROJECT_DIR}/kamailio/http-async-stale-event.patch if-applies || {
+        printerr 'Failed to compile and install the patched http_async_client module'
+        return 1
+    }
 
     # NOTE: the uac.patch the older releases apply is not needed, uac in kamailio >= 6.0 has reload_delta
 
@@ -281,12 +342,9 @@ function uninstall() {
     ( cd ${SRC_DIR}/libstirshaken; make uninstall;exit $?; ) && rm -rf ${SRC_DIR}/libstirshaken
     rm -rf ${SRC_DIR}/kamailio
 
-    # Remove our patched dialog module so the package owns its file again
-    local KAM_DIALOG_SO=$(dpkg-divert --list '*/kamailio/modules/dialog.so' 2>/dev/null | sed -n 's/^diversion of \(.*\) to .*/\1/p' | head -1)
-    if [[ -n "$KAM_DIALOG_SO" ]]; then
-        rm -f ${KAM_DIALOG_SO}
-        dpkg-divert --package dsiprouter --rename --remove ${KAM_DIALOG_SO}
-    fi
+    # Remove our patched modules so the packages own their files again
+    kamPatchedModule dialog "" remove
+    kamPatchedModule http_async_client "" remove
 
     # Uninstall Kamailio modules
     apt-get -y remove --purge kamailio\*
