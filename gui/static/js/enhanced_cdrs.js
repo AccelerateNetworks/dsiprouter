@@ -53,7 +53,9 @@
     'no_cert_lookup', 'dest_not_verified',
     // FAS guard decisions (dsip_lcr_fas_guard_log)
     'fas_retried', 'fas_unverified', 'fas_redialed', 'fas_redial_leg',
-    'fas_fake_ringback', 'fas_fake_voicemail', 'fas_media_source'
+    'fas_fake_ringback', 'fas_fake_voicemail', 'fas_media_source',
+    // average MOS below 3.6 (rtpengine RTCP statistics)
+    'low_mos'
   ];
 
   // IP → label lookup dict, populated on load and after every save/delete
@@ -1071,9 +1073,23 @@
           {
             data: 'quality_flags',
             orderable: false,
-            render: function (data, type) {
-              if (!data || type !== 'display') return data || '';
+            render: function (data, type, row) {
+              if (type !== 'display') return data || '';
+              // media quality measured by rtpengine for this call, when it had RTCP
+              var mosHtml = '';
+              if (row && row.mos) {
+                var mcls = row.mos >= 4.0 ? 'success' : (row.mos >= 3.6 ? 'warning' : 'danger');
+                var tip = 'Average MOS ' + row.mos
+                  + (row.mos_min ? ', lowest ' + row.mos_min : '')
+                  + (row.jitter_ms != null ? ', jitter ' + row.jitter_ms + ' ms' : '')
+                  + (row.loss_pct != null ? ', loss ' + row.loss_pct + '%' : '')
+                  + (row.rtt_ms != null ? ', round trip ' + row.rtt_ms + ' ms' : '');
+                mosHtml = '<span class="badge text-bg-' + mcls + '" style="margin:1px;display:inline-block;" title="'
+                  + tip + '">MOS ' + Number(row.mos).toFixed(1) + '</span> ';
+              }
+              if (!data) return mosHtml;
               var severity = {
+                low_mos:           'danger',
                 early_disconnect:  'danger',
                 short_call:        'danger',
                 ring_then_503:     'danger',
@@ -1107,7 +1123,7 @@
                 fas_fake_voicemail: 'danger',
                 fas_media_source:   'warning'
               };
-              return data.split(',').map(function (f) {
+              return mosHtml + data.split(',').map(function (f) {
                 f = f.trim();
                 var cls = severity[f] || 'default';
                 var label = f.replace(/_/g, ' ');
