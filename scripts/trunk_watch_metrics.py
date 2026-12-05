@@ -8,8 +8,18 @@ state file, and writes a text-format metrics file for Prometheus to scrape
 (served by nginx as a static file, or picked up by node_exporter's textfile
 collector):
 
-  trunk_watch_breaches_total{kind="international",trunk="13"} 3
+  trunk_watch_breaches_total{kind="calls_per_minute",trunk="13"} 3
+  trunk_watch_breaches_total{carrier="X",kind="high_rate",trunk="13"} 1
+  trunk_watch_last_rate_usd_per_minute{carrier="X",kind="high_rate",trunk="13"} 0.25
   trunk_watch_last_run_timestamp_seconds 1796371000
+
+Kinds: high_rate (the carrier's per-minute rate from the LCR rate deck is above
+trunk_watch.max_rate), unrated / unrated_failover (the carrier has no rate for
+the destination, on the first carrier / on a failover carrier), calls_per_minute,
+calls_per_day. international, premium and caribbean are no longer logged (the
+destination is judged by its rate); their old totals are still reported.
+The rate kinds carry the carrier as a label, and the rate of the latest breach
+is a gauge, so an alert can say which carrier and what rate.
 
 Run every minute as root (journal access):
   /usr/bin/python3 /opt/dsiprouter/scripts/trunk_watch_metrics.py
@@ -25,8 +35,20 @@ import sys
 import time
 
 LINE = re.compile(r'TRUNKWATCH (\{.*\})')
-KINDS = ('international', 'premium', 'caribbean', 'calls_per_minute', 'calls_per_day')
+KINDS = ('high_rate', 'unrated', 'unrated_failover', 'calls_per_minute', 'calls_per_day',
+         'international', 'premium', 'caribbean')
+RATE_KINDS = ('high_rate', 'unrated', 'unrated_failover')
 LABEL_OK = re.compile(r'^[A-Za-z0-9_.:-]{1,40}$')
+LABEL_BAD = re.compile(r'[^A-Za-z0-9_.:-]')
+
+
+def carrier_label(d):
+    """the carrier of a rate breach as a label value: its name, or gw:<address> when the
+    gateway belongs to no LCR carrier"""
+    c = str(d.get('carrier') or '')
+    if not c and d.get('gw'):
+        c = 'gw:%s' % d.get('gw')
+    return LABEL_BAD.sub('_', c)[:40]
 
 
 def new_lines(cursor_file):
@@ -38,8 +60,10 @@ def new_lines(cursor_file):
     return res.stdout.splitlines()
 
 
-def count(lines, totals):
-    """add each TRUNKWATCH line to totals {(kind, trunk): n}; returns how many were added"""
+def count(lines, totals, rates=None):
+    """add each TRUNKWATCH line to totals {(kind, trunk, carrier): n} (carrier '' for the
+    kinds without one) and the rate of each rate breach to rates {(kind, trunk, carrier):
+    USD a minute}; returns how many were added"""
     added = 0
     for line in lines:
         m = LINE.search(line)
@@ -52,28 +76,54 @@ def count(lines, totals):
         kind, trunk = str(d.get('kind', '')), str(d.get('trunk', ''))
         if kind not in KINDS or not LABEL_OK.match(trunk):
             continue
-        totals[(kind, trunk)] = totals.get((kind, trunk), 0) + 1
+        carrier = carrier_label(d) if kind in RATE_KINDS else ''
+        key = (kind, trunk, carrier)
+        totals[key] = totals.get(key, 0) + 1
+        if rates is not None and isinstance(d.get('rate'), (int, float)) and not isinstance(d.get('rate'), bool):
+            rates[key] = float(d['rate'])
         added += 1
     return added
 
 
-def render(totals, now):
+def labels(kind, trunk, carrier):
+    if carrier:
+        return 'carrier="%s",kind="%s",trunk="%s"' % (carrier, kind, trunk)
+    return 'kind="%s",trunk="%s"' % (kind, trunk)
+
+
+def render(totals, now, rates=None):
     out = ['# HELP trunk_watch_breaches_total Per-trunk outbound limit breaches logged by Kamailio (log only).',
            '# TYPE trunk_watch_breaches_total counter']
-    for (kind, trunk), n in sorted(totals.items()):
-        out.append('trunk_watch_breaches_total{kind="%s",trunk="%s"} %d' % (kind, trunk, n))
+    for (kind, trunk, carrier), n in sorted(totals.items()):
+        out.append('trunk_watch_breaches_total{%s} %d' % (labels(kind, trunk, carrier), n))
+    if rates:
+        out += ['# HELP trunk_watch_last_rate_usd_per_minute Carrier rate a minute (LCR rate deck) of the latest '
+                'rate breach.',
+                '# TYPE trunk_watch_last_rate_usd_per_minute gauge']
+        for (kind, trunk, carrier), r in sorted(rates.items()):
+            out.append('trunk_watch_last_rate_usd_per_minute{%s} %s' % (labels(kind, trunk, carrier), repr(r)))
     out += ['# HELP trunk_watch_last_run_timestamp_seconds When this file was last written.',
             '# TYPE trunk_watch_last_run_timestamp_seconds gauge',
             'trunk_watch_last_run_timestamp_seconds %d' % now]
     return '\n'.join(out) + '\n'
 
 
-def load(path):
+def load(path, cast=int):
+    """state file {"kind|trunk[|carrier]": value} -> {(kind, trunk, carrier): value}; files
+    written before the carrier label have two-part keys"""
     try:
         with open(path) as f:
-            return {tuple(k.split('|', 1)): int(v) for k, v in json.load(f).items()}
-    except (OSError, ValueError):
+            out = {}
+            for k, v in json.load(f).items():
+                parts = k.split('|', 2)
+                out[tuple((parts + ['', ''])[:3])] = cast(v)
+            return out
+    except (OSError, ValueError, TypeError):
         return {}
+
+
+def dump(d):
+    return json.dumps({'|'.join(k if k[2] else k[:2]): v for k, v in d.items()})
 
 
 def write_atomic(path, text, mode=0o644):
@@ -92,10 +142,13 @@ def main():
     os.makedirs(args.state, exist_ok=True)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     totals_file = os.path.join(args.state, 'totals.json')
+    rates_file = os.path.join(args.state, 'rates.json')
     totals = load(totals_file)
-    count(new_lines(os.path.join(args.state, 'cursor')), totals)
-    write_atomic(totals_file, json.dumps({'|'.join(k): v for k, v in totals.items()}), 0o600)
-    write_atomic(args.out, render(totals, int(time.time())))
+    rates = load(rates_file, float)
+    count(new_lines(os.path.join(args.state, 'cursor')), totals, rates)
+    write_atomic(totals_file, dump(totals), 0o600)
+    write_atomic(rates_file, dump(rates), 0o600)
+    write_atomic(args.out, render(totals, int(time.time()), rates))
     return 0
 
 

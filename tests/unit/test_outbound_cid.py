@@ -2,6 +2,7 @@
 route[OUTBOUND_CID_CHECK] wiring in kamailio.cfg. Numbers are placeholders."""
 import importlib.util
 import os
+import re
 import tempfile
 import unittest
 
@@ -59,6 +60,10 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(self.j('0000000000')[0], 'invalid')
         self.assertEqual(self.j(tn('206', '911'))[:2], ('invalid', 'N11'))
         self.assertEqual(self.j(tn('900', '200'))[:2], ('invalid', 'premium'))
+        self.assertEqual(self.j(tn('206', '976'))[:2], ('invalid', 'premium'))
+        # a 976 exchange in a toll-free area code is an ordinary toll-free number
+        for npa in ('800', '822', '833', '844', '855', '866', '877', '880', '888', '889'):
+            self.assertEqual(O.format_reason('1' + tn(npa, '976'), 'nanp', {}), '', npa)
         self.assertEqual(self.j('2065550123')[:2], ('invalid', '555 fictional or directory'))
         self.assertEqual(self.j(tn('206', '555', '1212'))[:2], ('invalid', '555 fictional or directory'))
         self.assertEqual(self.j(tn('253', '200'))[:2], ('invalid', 'area code not in service'))
@@ -124,6 +129,13 @@ class Wiring(unittest.TestCase):
                        '"area code not in service"', '"exchange not assigned"', 'ocidblk=>', 'ocidallow=>',
                        '$si == "127.0.0.1"', '(911|933)', 'OUTBOUNDCID', 'Reason: SIP;cause=603'):
             self.assertIn(needle, r)
+
+    def test_toll_free_976_is_not_premium_in_either(self):
+        r = extract_route(CFG, 'OUTBOUND_CID_CHECK')
+        pat = re.search(r'\$var\(oc_nxx\) == "976" && !\(\$var\(oc_npa\) =~ "([^"]+)"\)', r)
+        self.assertIsNotNone(pat)
+        npas = ['%03d' % n for n in range(200, 1000)]
+        self.assertEqual(sorted(n for n in npas if re.search(pat.group(1), n)), sorted(O.TOLLFREE_NPAS))
 
     def test_opt_in_and_log_only_default(self):
         self.assertIn('#!trydef OUTBOUND_CID_ACTION 1', CFG)

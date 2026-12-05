@@ -44,29 +44,46 @@ def summarize(hits, days, limits):
     lines = [f'Per-trunk outbound limits (log only): last {days} days', '']
     lines.append('Limits in force: %s calls a minute, %s calls a day per trunk; mode %s (1 = log only).'
                  % (limits.get('calls_per_minute', '?'), limits.get('calls_per_day', '?'), limits.get('mode', '?')))
+    lines.append('Carrier rate above %s USD a minute is high_rate; a carrier with no rate for the destination is'
+                 % _usd(limits.get('max_rate')))
+    lines.append('unrated (unrated_failover on a failover carrier). Rates are the LCR rate deck\'s.')
     lines.append('')
     if not hits:
-        lines.append('No breaches were logged: no international, premium or Caribbean destinations, and no trunk')
-        lines.append('went over either rate limit.')
+        lines.append('No breaches were logged: no call above the rate limit or to a destination our carriers do not')
+        lines.append('price, and no trunk went over either calls limit.')
     else:
         by = collections.Counter((h.get('trunk', '?'), h.get('kind', '?')) for h in hits)
         lines.append('%-8s %-18s %s' % ('trunk', 'kind', 'count'))
         for (trunk, kind), n in sorted(by.items(), key=lambda kv: (-kv[1], kv[0])):
             lines.append('%-8s %-18s %d' % (trunk, kind, n))
+        car = collections.Counter((h.get('kind'), h.get('carrier') or h.get('gw') or '?', h.get('rate'))
+                                  for h in hits if h.get('kind') in ('high_rate', 'unrated', 'unrated_failover'))
+        if car:
+            lines += ['', 'Rate breaches by carrier and rate (USD a minute):']
+            for (kind, carrier, rate), n in car.most_common(10):
+                lines.append('  %-17s %-20s %-10s %d' % (kind, carrier, 'none' if rate is None else rate, n))
         dests = collections.Counter((h.get('kind'), h.get('dst', '')[:7]) for h in hits if h.get('dst'))
         if dests:
             lines += ['', 'Most-called flagged destinations (first digits only):']
             for (kind, prefix), n in dests.most_common(10):
                 lines.append('  %-14s %s...  %d' % (kind, prefix, n))
-    lines += ['', 'To decide: are the limits right, which destination classes to refuse, and whether to add',
-              'enforcement (nothing is refused today). Change a limit at runtime with:',
-              '  kamcmd cfg.seti trunk_watch calls_per_minute <n>']
+    lines += ['', 'To decide: are the limits right, and whether to add enforcement (nothing is refused today).',
+              'Change a limit at runtime with:',
+              '  kamcmd cfg.seti trunk_watch calls_per_minute <n>',
+              '  kamcmd cfg.seti trunk_watch max_rate <millionths of a USD a minute, 60000 = 0.06>']
     return '\n'.join(lines) + '\n'
+
+
+def _usd(micro):
+    try:
+        return '%g' % (int(micro) / 1e6)
+    except (TypeError, ValueError):
+        return '?'
 
 
 def current_limits():
     limits = {}
-    for name in ('mode', 'calls_per_minute', 'calls_per_day'):
+    for name in ('mode', 'calls_per_minute', 'calls_per_day', 'max_rate'):
         res = subprocess.run(['kamcmd', 'cfg.get', 'trunk_watch', name], capture_output=True, text=True)
         limits[name] = res.stdout.strip() or '?'
     return limits

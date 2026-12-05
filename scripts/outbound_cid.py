@@ -96,6 +96,11 @@ def normalize(raw):
     return digits, 'short'
 
 
+# toll-free area codes in service and reserved for it (8YY): a 976 exchange in them is
+# an ordinary toll-free number, not a premium one
+TOLLFREE_NPAS = frozenset(['800', '822', '833', '844', '855', '866', '877'] + ['88%d' % d for d in range(10)])
+
+
 def format_reason(key, kind, nanp):
     """Reason the number cannot exist from its digits and NANPA data, or ''.
     Mirrors route[OUTBOUND_CID_CHECK] exactly (Kamailio applies this inline)."""
@@ -108,7 +113,7 @@ def format_reason(key, kind, nanp):
         return 'area code or exchange starts with 0 or 1'
     if npa[1:] == '11' or nxx[1:] == '11':
         return 'N11'
-    if npa == '900' or nxx == '976':
+    if npa == '900' or (nxx == '976' and npa not in TOLLFREE_NPAS):
         return 'premium'
     if nxx == '555' and (line.startswith('01') or line == '1212'):
         return '555 fictional or directory'

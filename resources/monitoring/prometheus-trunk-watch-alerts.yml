@@ -1,0 +1,45 @@
+groups:
+  # Per-trunk outbound limits on the outbound router (Kamailio routes TRUNK_WATCH and
+  # TRUNK_WATCH_RATE, log only), scraped from https://lcr.example.net/metrics/trunk_watch (job
+  # trunk_watch, scripts/trunk_watch_metrics.py). What a call costs is judged by the
+  # per-minute rate of the carrier it is sent to, from the LCR rate deck (the rates our
+  # carriers charge), not by number patterns:
+  #   high_rate         carrier rate above trunk_watch.max_rate (kamcmd cfg.get trunk_watch max_rate,
+  #                     millionths of a USD a minute)
+  #   unrated           the carrier chosen first has no rate for the destination (e.g. international)
+  #   unrated_failover  the same on a failover carrier: a gap in that carrier's deck; counted, no alert
+  # "offset ... or * 0" so the first breach of a new series fires too (increase() sees no
+  # rise on a series that has just appeared).
+  - name: trunk_watch
+    rules:
+      - alert: Outbound call above carrier rate limit
+        expr: >-
+          trunk_watch_last_rate_usd_per_minute{kind="high_rate"}
+          and on (kind, trunk, carrier)
+          ((trunk_watch_breaches_total{kind="high_rate"}
+            - (trunk_watch_breaches_total{kind="high_rate"} offset 10m or trunk_watch_breaches_total{kind="high_rate"} * 0)) > 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Trunk {{ $labels.trunk }}: outbound call(s) sent to carrier {{ $labels.carrier }} at {{ printf "%.4f" $value }} USD/min (latest), above the rate limit, in the last 10 minutes'
+          description: 'The rate is the carrier''s own per-minute rate for the destination (LCR rate deck). Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off {{ $labels.trunk }}'
+      - alert: Outbound call to an unrated destination
+        expr: '(trunk_watch_breaches_total{kind="unrated"} - (trunk_watch_breaches_total{kind="unrated"} offset 10m or trunk_watch_breaches_total{kind="unrated"} * 0)) > 0'
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Trunk {{ $labels.trunk }}: {{ $value }} outbound call(s) in the last 10 minutes to a destination carrier {{ $labels.carrier }} has no rate for (cost unknown)'
+          description: 'No rate in the LCR rate deck for the destination with the carrier the call was sent to (international destinations are not priced). Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off {{ $labels.trunk }}'
+      - alert: Outbound trunk limit breach
+        expr: '(trunk_watch_breaches_total{kind=~"calls_per_minute|calls_per_day"} - (trunk_watch_breaches_total{kind=~"calls_per_minute|calls_per_day"} offset 10m or trunk_watch_breaches_total{kind=~"calls_per_minute|calls_per_day"} * 0)) > 0'
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Trunk {{ $labels.trunk }}: {{ $value }} {{ $labels.kind }} breach(es) in the last 10 minutes'
+          description: 'Possible toll fraud. Nothing is blocked automatically. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off {{ $labels.trunk }}'
+      - alert: Trunk watch metrics stale
+        expr: 'time() - trunk_watch_last_run_timestamp_seconds > 900'
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Outbound trunk limit metrics on {{ $labels.instance }} have not been updated for 15 minutes'

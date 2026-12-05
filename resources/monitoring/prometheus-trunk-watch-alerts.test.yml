@@ -1,0 +1,53 @@
+# promtool test rules prometheus-trunk-watch-alerts.test.yml (run from this directory)
+rule_files: [prometheus-trunk-watch-alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      # a toll-free call does not appear at all; the old pattern kind's total stays flat
+      - series: 'trunk_watch_breaches_total{instance="lcr.example.net:443",job="trunk_watch",kind="premium",trunk="28"}'
+        values: '1 1 1 1 1'
+      - series: 'trunk_watch_breaches_total{carrier="CarrierA",instance="lcr.example.net:443",job="trunk_watch",kind="high_rate",trunk="28"}'
+        values: '_ _ 1 1 1'
+      - series: 'trunk_watch_last_rate_usd_per_minute{carrier="CarrierA",instance="lcr.example.net:443",job="trunk_watch",kind="high_rate",trunk="28"}'
+        values: '_ _ 0.2517 0.2517 0.2517'
+      - series: 'trunk_watch_breaches_total{carrier="CarrierB",instance="lcr.example.net:443",job="trunk_watch",kind="unrated",trunk="13"}'
+        values: '_ _ _ 2 2'
+      - series: 'trunk_watch_breaches_total{carrier="CarrierC",instance="lcr.example.net:443",job="trunk_watch",kind="unrated_failover",trunk="13"}'
+        values: '1 2 3 4 5'
+      - series: 'trunk_watch_breaches_total{instance="lcr.example.net:443",job="trunk_watch",kind="calls_per_minute",trunk="13"}'
+        values: '0 0 0 0 1'
+      - series: 'trunk_watch_last_run_timestamp_seconds{instance="lcr.example.net:443",job="trunk_watch"}'
+        values: '0+60x4'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: Outbound call above carrier rate limit
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: Outbound call above carrier rate limit
+        exp_alerts:
+          - exp_labels: {severity: critical, carrier: CarrierA, instance: "lcr.example.net:443", job: trunk_watch, kind: high_rate, trunk: "28"}
+            exp_annotations:
+              summary: 'Trunk 28: outbound call(s) sent to carrier CarrierA at 0.2517 USD/min (latest), above the rate limit, in the last 10 minutes'
+              description: 'The rate is the carrier''s own per-minute rate for the destination (LCR rate deck). Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off 28'
+      - eval_time: 3m
+        alertname: Outbound call to an unrated destination
+        exp_alerts:
+          - exp_labels: {severity: critical, carrier: CarrierB, instance: "lcr.example.net:443", job: trunk_watch, kind: unrated, trunk: "13"}
+            exp_annotations:
+              summary: 'Trunk 13: 2 outbound call(s) in the last 10 minutes to a destination carrier CarrierB has no rate for (cost unknown)'
+              description: 'No rate in the LCR rate deck for the destination with the carrier the call was sent to (international destinations are not priced). Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off 13'
+      # the failover deck gap, the old premium total and the rate kinds do not page as limit breaches
+      - eval_time: 3m
+        alertname: Outbound trunk limit breach
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: Outbound trunk limit breach
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: "lcr.example.net:443", job: trunk_watch, kind: calls_per_minute, trunk: "13"}
+            exp_annotations:
+              summary: 'Trunk 13: 1 calls_per_minute breach(es) in the last 10 minutes'
+              description: 'Possible toll fraud. Nothing is blocked automatically. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off 13'
+      - eval_time: 4m
+        alertname: Trunk watch metrics stale
+        exp_alerts: []
