@@ -126,6 +126,11 @@ cmd_stage() {
         echo "binlog_row_image  = FULL"
         echo "expire_logs_days  = 3"
         echo "log_slave_updates = OFF"
+        if [[ $peer == lcr ]]; then
+            echo "# this host also writes its own dsip_lcr_carrier_quality flags: a clash"
+            echo "# with the writer's row (1062/1032) must not stop the routing tables"
+            echo "slave_exec_mode   = IDEMPOTENT"
+        fi
         echo "# receive only the tables the peer ($peer) writes"
         for t in $(owned_by "$peer"); do echo "$peer.replicate_do_table = kamailio.$t"; done
     } > "$STAGED.new"
