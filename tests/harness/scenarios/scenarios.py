@@ -1628,6 +1628,80 @@ async def k01_options_keepalives(S):
     S.note(f"{out}")
 
 
+# ------------------------------------------------ outbound caller ID that cannot exist
+# route[OUTBOUND_CID_CHECK] (kamailio.cfg, #!define WITH_OUTBOUND_CID): a customer
+# call presenting a caller ID that cannot exist is logged (outbound_cid.action 1)
+# or refused with 603 + Reason (2) before any carrier sees it. Unknown numbers,
+# international caller IDs, allow-listed numbers and calls to 911 always pass.
+def _ocid_lines(S, call_id):
+    return [l for l in S.kamlog("OUTBOUNDCID") if call_id in l]
+
+
+async def o40_outbound_caller_id_that_cannot_exist(S):
+    if not S.cfg_has("WITH_OUTBOUND_CID"):
+        S.note("WITH_OUTBOUND_CID not defined: nothing to test")
+        return
+    S.uas("carrier", ["answer"])
+    got, seen = {}, {}
+    # 555 is not assigned anywhere; mark it assigned in 425 (position 356 of the
+    # map = exchange 555) so +1425555xxxx passes the exchange check and only the
+    # per-number data decides
+    sql("UPDATE dsip_nanp_npa SET nxxmap = INSERT(nxxmap, 356, 1, '1') WHERE npa = '425'")
+    S.rpc("htable.reload", "nanp")
+    try:
+        # log only: the call goes through, one OUTBOUNDCID line with action log
+        S.rpc("cfg.seti", "outbound_cid", "action", "1")
+        c, r = await S.call(pbx(S), dst(40), "5550140", answer_hold=0.4, final_timeout=30)
+        S.check(r is not None and r.code == 200, "log only: short caller ID answered")
+        lines = _ocid_lines(S, c.d.call_id)
+        S.check(len(lines) == 1 and '"action":"log"' in lines[0] and '"reason":"length"' in lines[0],
+                f"log only: one OUTBOUNDCID line, action log ({lines[:1]})")
+        S.rpc("cfg.seti", "outbound_cid", "action", "2")
+        for what, tn in (("short", "5550141"), ("fictional", "+12065550142"), ("zeros", "0000000000"),
+                         ("npa_not_in_service", "+12005550000"), ("exchange_unassigned", "+12065550000"),
+                         ("unknown", "+14255550000"), ("international", "+447700900143"),
+                         ("international_10_digits", "+65" + "55500143")):
+            c, r = await S.call(pbx(S), dst(41), tn, answer_hold=0.3, final_timeout=30)
+            got[what] = r.code if r else None
+            seen[what] = any(i.invite.get("Call-ID") == c.d.call_id for i in S.ua.incoming.values())
+            if what == "fictional":
+                reason = (r.get("Reason") or "") if r is not None else ""
+                S.check("cause=603" in reason and "555 fictional" in reason, f"Reason header names the cause ({reason})")
+        for what in ("short", "fictional", "zeros", "npa_not_in_service", "exchange_unassigned"):
+            S.check(got[what] == 603 and not seen[what], f"{what}: 603, no carrier contacted")
+        S.check(got["unknown"] == 200, "number with no verdict: answered")
+        S.check(got["international"] == 200, "international caller ID: answered")
+        S.check(got["international_10_digits"] == 200, "international caller ID with 10 digits after +: answered")
+        # per-number verdict from dsip_cid_routing (htable ocidblk), then the allow list wins
+        sql("REPLACE INTO dsip_cid_routing (tn, status, verdict, reason, source) "
+            "VALUES ('14255550000', 'Not active', 'invalid', 'no routing record for the exchange', 'harness')")
+        S.rpc("htable.reload", "ocidblk")
+        c, r = await S.call(pbx(S), dst(42), "+14255550000", answer_hold=0.3, final_timeout=30)
+        got["cache_invalid"] = r.code if r else None
+        reason = (r.get("Reason") or "") if r is not None else ""
+        S.check(got["cache_invalid"] == 603 and "no routing record" in reason, f"invalid in the cache: 603 ({reason})")
+        sql("REPLACE INTO dsip_outbound_cid_allow (tn, reason) VALUES ('14255550000', 'harness o40')")
+        S.rpc("htable.reload", "ocidblk")
+        S.rpc("htable.reload", "ocidallow")
+        c, r = await S.call(pbx(S), dst(43), "+14255550000", answer_hold=0.3, final_timeout=30)
+        got["allowlisted"] = r.code if r else None
+        lines = _ocid_lines(S, c.d.call_id)
+        S.check(got["allowlisted"] == 200, "allow-listed number: answered although the cache says invalid")
+        # an emergency call is never judged
+        c, r = await S.call(pbx(S), "911", "5550144", answer_hold=0.3, final_timeout=30)
+        got["911"] = r.code if r else None
+        S.check(got["911"] != 603 and not _ocid_lines(S, c.d.call_id), "call to 911: not judged")
+        S.note(f"codes={got}")
+    finally:
+        sql("DELETE FROM dsip_cid_routing WHERE source = 'harness'")
+        sql("DELETE FROM dsip_outbound_cid_allow WHERE reason = 'harness o40'")
+        sql("UPDATE dsip_nanp_npa SET nxxmap = INSERT(nxxmap, 356, 1, '0') WHERE npa = '425'")
+        S.rpc("htable.reload", "nanp")
+        S.rpc("htable.reload", "ocidblk")
+        S.rpc("htable.reload", "ocidallow")
+        S.rpc("cfg.seti", "outbound_cid", "action", "1")
+
+
 SCENARIOS = [
     ("o01_answer_bye", o01_answer_bye, {"role": "lcr"}),
     ("o02_first_503_failover", o02_first_503_failover, {"role": "lcr"}),
@@ -1668,6 +1742,7 @@ SCENARIOS = [
     ("o39_forwarded_call_div_and_single_identity_retry", o39_forwarded_call_div_and_single_identity_retry, {"role": "lcr"}),
     ("o32_fas_voice_without_verifier_is_fake_voicemail", o32_fas_voice_without_verifier_is_fake_voicemail, {"role": "lcr"}),
     ("o33_fas_voice_with_verifier_is_not_labelled", o33_fas_voice_with_verifier_is_not_labelled, {"role": "lcr"}),
+    ("o40_outbound_caller_id_that_cannot_exist", o40_outbound_caller_id_that_cannot_exist, {"role": "lcr", "timeout": 150}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
