@@ -52,9 +52,13 @@ class Config(unittest.TestCase):
 
     def test_htables_and_check_gated_by_toggle_on_by_default(self):
         self.assertRegex(self.cfg, r'#!ifndef WITHOUT_DID_REPUTATION\n#!trydef WITH_DID_REPUTATION\n#!endif')
-        m = re.search(r'#!ifdef WITH_DID_REPUTATION\n((?:(?!#!endif).*\n)*?)#!endif', self.cfg)
-        self.assertIsNotNone(m)
-        self.assertEqual(m.group(1).count('modparam("htable"'), 8)
+        blocks = [m.group(1) for m in re.finditer(r'#!ifdef WITH_DID_REPUTATION\n((?:(?!#!endif).*\n)*?)#!endif',
+                                                  self.cfg) if 'modparam("htable"' in m.group(1)]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].count('modparam("htable"'), 7)
+        # nanp is shared with the outbound caller-ID check (WITH_NANP_HTABLE)
+        self.assertRegex(self.cfg, r'#!ifdef WITH_DID_REPUTATION\n#!trydef WITH_NANP_HTABLE\n#!endif')
+        self.assertRegex(self.cfg, r'#!ifdef WITH_NANP_HTABLE\nmodparam\("htable", "htable", "nanp=>')
         i = self.cfg.index('route(DID_REPUTATION_CHECK);')
         self.assertIn('#!ifdef WITH_DID_REPUTATION', self.cfg[i - 400:i])
         self.assertIn('#!ifdef WITH_DID_REPUTATION', read(SS))

@@ -8,6 +8,7 @@ Kamailio writes one JSON line per decision and never SQL in the SIP path:
   TNSPAM {...}        spam-list tier decision (stir-shaken.cfg)
   CALLDECISION {...}  every INVITE refused through route[FINAL_REPLY] (kamailio.cfg)
   MEDIAPOLICY {...}   SDP media address on the dsip_media_ip_policy block list
+  OUTBOUNDCID {...}   customer call with a caller ID that cannot exist (kamailio.cfg)
 Each becomes one row keyed (callid, kind), so re-reading a log is harmless and
 the first ingest wins. Rows from DIDREP/TNSPAM also get the caller's
 reputation breakdown (Hiya level/tag/name, YouMail, Blacklist Alliance, DNO,
@@ -36,7 +37,7 @@ from datetime import datetime
 LOG = os.environ.get('CALL_DECISION_LOG', '/var/log/kamailio.log')
 TABLE = 'dsip_call_decision'
 
-LINE_RE = re.compile(r'\b(DIDREP|TNSPAM|CALLDECISION|MEDIAPOLICY) (\{.*\})\s*$')
+LINE_RE = re.compile(r'\b(DIDREP|TNSPAM|CALLDECISION|MEDIAPOLICY|OUTBOUNDCID) (\{.*\})\s*$')
 SYSLOG_TS_RE = re.compile(r'^([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s')
 ISO_TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})')
 BLK_RE = re.compile(r'^[0-9a-f]{16}$')
@@ -50,7 +51,7 @@ SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS `{TABLE}` (
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
   `callid` varchar(255) NOT NULL,
-  `kind` varchar(16) NOT NULL COMMENT 'didrep | tnspam | reply (route FINAL_REPLY) | media',
+  `kind` varchar(16) NOT NULL COMMENT 'didrep | tnspam | reply (route FINAL_REPLY) | media | ocid',
   `event_time` datetime NOT NULL,
   `blk_id` char(16) NOT NULL DEFAULT '' COMMENT 'md5(Call-ID)[:16], the id= of a 603+ Reason header',
   `orig_tn` varchar(32) NOT NULL DEFAULT '',
@@ -60,7 +61,7 @@ CREATE TABLE IF NOT EXISTS `{TABLE}` (
   `verdict` varchar(16) NOT NULL DEFAULT '' COMMENT 'didrep: spam | dno | clean | ...',
   `action` varchar(16) NOT NULL DEFAULT '' COMMENT 'didrep: log | 603plus; tnspam: 603 | 503 | allow',
   `tier` varchar(16) NOT NULL DEFAULT '' COMMENT 'tnspam: potential | confirmed',
-  `dest_kind` varchar(16) NOT NULL DEFAULT '' COMMENT 'didrep: subscriber | canary | ...',
+  `dest_kind` varchar(16) NOT NULL DEFAULT '' COMMENT 'didrep: subscriber | canary | ...; ocid: source gwgroupid',
   `attest` varchar(8) NOT NULL DEFAULT '',
   `signer_ocn` varchar(16) NOT NULL DEFAULT '',
   `src_ip` varchar(64) NOT NULL DEFAULT '',
@@ -156,6 +157,13 @@ def parse_line(line, year):
                    orig_tn=_s(d.get('fu'), 32), dest_tn=_s(d.get('ru'), 32))
         if action == '488':
             row.update(reply_code=488, reply_text='Not Acceptable Here - media source not permitted')
+    elif tag == 'OUTBOUNDCID':
+        action = _s(d.get('action'), 16)
+        row.update(kind='ocid', orig_tn=_s(d.get('tn'), 32), dest_tn=_s(d.get('ru'), 32),
+                   verdict='invalid', action=action, src_ip=_s(d.get('si'), 64),
+                   dest_kind=_s(d.get('gw'), 16), reply_text=_s(d.get('reason'), 255))
+        if action == '603':
+            row.update(reply_code=603)
     elif tag == 'DIDREP':
         action = _s(d.get('action'), 16)
         row.update(kind='didrep', orig_tn=_s(d.get('orig_tn'), 32), verdict=_s(d.get('verdict'), 16),
@@ -185,7 +193,8 @@ def read_rows(path):
     opener = gzip.open if path.endswith('.gz') else open
     with opener(path, 'rt', errors='replace') as f:
         for line in f:
-            if not any(t in line for t in ('DIDREP {', 'TNSPAM {', 'CALLDECISION {', 'MEDIAPOLICY {')):
+            if not any(t in line for t in ('DIDREP {', 'TNSPAM {', 'CALLDECISION {', 'MEDIAPOLICY {',
+                                           'OUTBOUNDCID {')):
                 continue
             row = parse_line(line.rstrip('\n'), mtime.year)
             if row is None:
