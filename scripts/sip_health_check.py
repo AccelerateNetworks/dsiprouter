@@ -22,8 +22,11 @@ Checks (stdlib only, read-only against the local host):
              export the leaf's expiry and whether it matches the local signing
              key. Remote carriers fetch this URL to verify our calls. Successes
              are cached for --stir-interval seconds (failures re-probe every
-             run); the probe fetches the base URL, never a per-call token path,
-             so it is not counted as a verifier fetch
+             run). The probe fetches a token-shaped x5u like the ones Kamailio
+             signs with (STIR_PROBE_TOKEN) with User-Agent STIR_UA, which the
+             verification ingest skips. Signing state (stir_shaken_enabled, key,
+             x5u set) is always exported and checked against
+             --stir-signing-expected
   sip        SIP OPTIONS to every kamailio listening socket (inbound path:
              the same sockets carriers and customers hit); TLS ports use TLS,
              other TCP ports a connect only. Any 2xx-4xx answer counts as alive.
@@ -478,7 +481,16 @@ def check_gui_unit(args, m):
 # --------------------------------------------------------------- stir cert
 
 PEM_RE = re.compile(r'-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----')
-STIR_UA = 'callpipe-health/1 stir-cert-probe'
+STIR_UA = 'callpipe-health/1 stir-cert-probe'   # stirshaken_verification_ingest skips this prefix
+# Fixed token for the probe: the request is the same shape as the x5u Kamailio
+# puts in every PASSporT (cert URL + "/" + 10 hex), so it goes through the same
+# nginx location carriers hit. No real call token is ever all zeros in practice.
+STIR_PROBE_TOKEN = '0000000000'
+
+
+def stir_probe_url(base):
+    """The x5u Kamailio signs with is $ccp(stir_shaken_cert_url) + "/" + token."""
+    return base.rstrip('/') + '/' + STIR_PROBE_TOKEN
 
 
 def kamcmd_cfg(args, group, name):
@@ -531,12 +543,12 @@ def probe_stir_cert(url, key_path, timeout):
     r = {'url': url, 'ok': False, 'status': 0, 'chain': 0, 'not_after': None, 'key_match': None,
          'seconds': None, 'error': ''}
     try:
-        r['status'], body, r['seconds'] = fetch_stir_cert(url, timeout)
+        r['status'], body, r['seconds'] = fetch_stir_cert(stir_probe_url(url), timeout)
     except (OSError, ValueError) as e:
-        r['error'] = f'GET {url}: {e}'
+        r['error'] = f'GET {stir_probe_url(url)}: {e}'
         return r
     if r['status'] != 200:
-        r['error'] = f'GET {url}: HTTP {r["status"]}'
+        r['error'] = f'GET {stir_probe_url(url)}: HTTP {r["status"]}'
         return r
     pems = PEM_RE.findall(body)
     r['chain'] = len(pems)
@@ -578,12 +590,38 @@ def load_stir_cache(path, url, interval, now):
 
 
 def check_stir_cert(args, m):
-    if kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_enabled') == '0':
-        return True, 'STIR/SHAKEN signing disabled'
-    url = args.stir_cert_url or kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_cert_url')
-    if not url:
-        return False, 'no cert URL (pass --stir-cert-url or check kamcmd cfg.get stir_shaken)'
+    """Signing state (always exported, so nothing disappears when signing is
+    switched off) plus the x5u certificate URL probe."""
+    enabled = kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_enabled')
+    url = args.stir_cert_url or kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_cert_url') or ''
     key = args.stir_key or kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_key_path') or ''
+    expected = {'yes': 1, 'no': 0}.get(args.stir_signing_expected)
+    if expected is not None:
+        m.add('callpipe_stir_signing_expected', expected,
+              help_text='1 if this host is meant to sign calls (--stir-signing-expected in /etc/default/callpipe-health)')
+    if enabled in ('0', '1'):
+        m.add('callpipe_stir_signing_enabled', int(enabled),
+              help_text='kamcmd cfg.get stir_shaken stir_shaken_enabled')
+    m.add('callpipe_stir_cert_url_set', int(bool(url)), help_text='1 if stir_shaken_cert_url (x5u base) is set')
+    m.add('callpipe_stir_key_path_set', int(bool(key)), help_text='1 if stir_shaken_key_path is set')
+    m.add('callpipe_stir_key_file_present', int(bool(key) and os.path.isfile(key)),
+          help_text='1 if the STIR signing key file exists')
+    problems = []
+    if expected is None:
+        problems.append('set --stir-signing-expected yes|no in /etc/default/callpipe-health')
+    if enabled not in ('0', '1'):
+        problems.append('cannot read stir_shaken_enabled from kamcmd')
+    elif expected == 1 and enabled == '0':
+        problems.append('STIR signing is OFF on a host expected to sign')
+    signs = enabled == '1' or expected == 1
+    if signs and not url:
+        problems.append('stir_shaken_cert_url is empty')
+    if signs and not (key and os.path.isfile(key)):
+        problems.append(f'signing key {key or "(unset)"} missing')
+    if not url:
+        m.add('callpipe_stir_cert_url_up', 0, {'url': ''},
+              '1 if the STIR/SHAKEN x5u certificate URL served a valid certificate')
+        return (False, '; '.join(problems)) if problems else (True, 'signing off and no cert URL (not expected to sign)')
     now = time.time()
     r = load_stir_cache(args.stir_state_file, url, args.stir_interval, now) if args.stir_state_file else None
     cached = r is not None
@@ -608,10 +646,15 @@ def check_stir_cert(args, m):
     if r['key_match'] is not None:
         m.add('callpipe_stir_cert_key_match', int(r['key_match']), lab,
               '1 if the served leaf cert matches the local STIR signing key')
+    if not r['ok'] and signs:
+        problems.append(r['error'])
+    if problems:
+        return False, '; '.join(problems)
     if not r['ok']:
-        return False, r['error']
+        return True, f"signing off, not expected; cert URL: {r['error']}"
     days = (r['not_after'] - now) / 86400
-    return True, (f"{r['chain']} cert(s), leaf expires in {days:.0f} d"
+    return True, (('signing on, ' if enabled == '1' else 'signing off (not expected), ')
+                  + f"{r['chain']} cert(s), leaf expires in {days:.0f} d"
                   + ('' if r['key_match'] is None else ', matches signing key') + (' (cached)' if cached else ''))
 
 
@@ -1036,6 +1079,8 @@ def parser():
     p.add_argument('--stir-cert-url', default='', help='x5u base URL (default: kamcmd cfg.get stir_shaken)')
     p.add_argument('--stir-key', default='', help='STIR signing key to match (default: kamcmd cfg.get stir_shaken)')
     p.add_argument('--stir-interval', type=int, default=300, help='seconds a good STIR cert probe is reused')
+    p.add_argument('--stir-signing-expected', choices=('yes', 'no'), default=None,
+                   help='whether this host must sign calls (required for the stir_cert check)')
     p.add_argument('--stir-state-file', default='/run/callpipe-health-stir.json', help='"" disables the cache')
     p.add_argument('--skip-ports', default='5090', help='kamailio ports not probed (DMQ)')
     p.add_argument('--tls-ports', default='5061', help='TCP ports that speak SIP over TLS')

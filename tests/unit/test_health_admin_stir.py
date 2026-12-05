@@ -253,6 +253,7 @@ class StirCheck(unittest.TestCase):
         stir_cert_url = ''
         stir_key = ''
         stir_interval = 300
+        stir_signing_expected = 'yes'
 
     def cfg(self, values):
         def run(cmd, timeout=10, inp=None):
@@ -260,11 +261,65 @@ class StirCheck(unittest.TestCase):
             return (0, v + '\n', '') if v is not None else (1, '', 'error')
         return unittest.mock.patch.object(hc, 'run', run)
 
-    def test_disabled_signing_passes(self):
+    GOOD = {'url': 'https://cert.example.net', 'ok': True, 'status': 200, 'chain': 2,
+            'not_after': int(time.time()) + 90 * 86400, 'key_match': True, 'seconds': 0.2, 'error': ''}
+
+    def run_check(self, cfg, expected='yes', probe=None, key_present=True):
         a = self.A()
         a.stir_state_file = ''
-        with self.cfg({'stir_shaken_enabled': '0'}):
-            self.assertEqual(hc.check_stir_cert(a, hc.Metrics()), (True, 'STIR/SHAKEN signing disabled'))
+        a.stir_signing_expected = expected
+        probe = probe or unittest.mock.Mock(return_value=dict(self.GOOD))
+        m = hc.Metrics()
+        with self.cfg(cfg), unittest.mock.patch.object(hc, 'probe_stir_cert', probe), \
+                unittest.mock.patch.object(hc.os.path, 'isfile', return_value=key_present):
+            ok, msg = hc.check_stir_cert(a, m)
+        return ok, msg, m.render(), probe
+
+    CFG_ON = {'stir_shaken_enabled': '1', 'stir_shaken_cert_url': 'https://cert.example.net',
+              'stir_shaken_key_path': '/k.pem'}
+
+    def test_signing_off_on_expected_host_fails_and_series_stay(self):
+        ok, msg, out, probe = self.run_check(dict(self.CFG_ON, stir_shaken_enabled='0'))
+        self.assertFalse(ok)
+        self.assertIn('OFF', msg)
+        self.assertIn('callpipe_stir_signing_enabled 0', out)
+        self.assertIn('callpipe_stir_signing_expected 1', out)
+        # the URL is still probed and exported: nothing disappears when signing is off
+        self.assertIn('callpipe_stir_cert_url_up{url="https://cert.example.net"} 1', out)
+        probe.assert_called_once()
+
+    def test_signing_off_where_not_expected_passes(self):
+        ok, msg, out, _ = self.run_check(dict(self.CFG_ON, stir_shaken_enabled='0'), expected='no')
+        self.assertTrue(ok, msg)
+        self.assertIn('callpipe_stir_signing_expected 0', out)
+        self.assertIn('callpipe_stir_signing_enabled 0', out)
+
+    def test_expectation_must_be_configured(self):
+        ok, msg, out, _ = self.run_check(self.CFG_ON, expected=None)
+        self.assertFalse(ok)
+        self.assertIn('--stir-signing-expected', msg)
+        self.assertNotIn('callpipe_stir_signing_expected', out)
+
+    def test_kamcmd_unreadable_fails(self):
+        ok, msg, out, _ = self.run_check({})
+        self.assertFalse(ok)
+        self.assertIn('cannot read stir_shaken_enabled', msg)
+        self.assertNotIn('callpipe_stir_signing_enabled', out)
+        self.assertIn('callpipe_stir_cert_url_up{url=""} 0', out)
+        self.assertIn('callpipe_stir_cert_url_set 0', out)
+
+    def test_missing_key_file_fails_when_signing(self):
+        ok, msg, out, _ = self.run_check(self.CFG_ON, key_present=False)
+        self.assertFalse(ok)
+        self.assertIn('/k.pem missing', msg)
+        self.assertIn('callpipe_stir_key_file_present 0', out)
+        self.assertIn('callpipe_stir_key_path_set 1', out)
+
+    def test_probe_fetches_the_token_shaped_x5u(self):
+        seen = []
+        with unittest.mock.patch.object(hc, 'fetch_stir_cert', lambda url, t: seen.append(url) or (404, '', 0.1)):
+            hc.probe_stir_cert('https://cert.example.net', '', 1.0)
+        self.assertEqual(seen, ['https://cert.example.net/' + hc.STIR_PROBE_TOKEN])
 
     def test_url_from_kamailio_cfg_and_success_cached(self):
         with tempfile.TemporaryDirectory() as d:
@@ -275,7 +330,8 @@ class StirCheck(unittest.TestCase):
             probe = unittest.mock.Mock(return_value=dict(good))
             cfg = {'stir_shaken_enabled': '1', 'stir_shaken_cert_url': 'https://cert.example.net',
                    'stir_shaken_key_path': '/k.pem'}
-            with self.cfg(cfg), unittest.mock.patch.object(hc, 'probe_stir_cert', probe):
+            with self.cfg(cfg), unittest.mock.patch.object(hc, 'probe_stir_cert', probe), \
+                    unittest.mock.patch.object(hc.os.path, 'isfile', return_value=True):
                 m1, m2 = hc.Metrics(), hc.Metrics()
                 ok1, _ = hc.check_stir_cert(a, m1)
                 ok2, msg2 = hc.check_stir_cert(a, m2)

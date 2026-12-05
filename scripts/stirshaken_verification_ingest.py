@@ -96,6 +96,11 @@ ACCESS_RE = re.compile(
     r'(?: msec=(?P<msec_s>\d+)\.(?P<msec_ms>\d{3}))?'
 )
 
+# scripts/sip_health_check.py's stir_cert probe fetches a real token-shaped
+# x5u URL with this User-Agent prefix (sip_health_check.STIR_UA). It is our
+# own monitoring, not a verifier: never record it as a fetch.
+HEALTH_PROBE_UA_PREFIX = "callpipe-health/"
+
 _MONTHS = {m: i + 1 for i, m in enumerate(
     "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
 
@@ -330,6 +335,8 @@ def _parse_fetches(lines):
         if not m:
             continue
         d = m.groupdict()
+        if (d["ua"] or "").startswith(HEALTH_PROBE_UA_PREFIX):
+            continue
         try:
             if d["msec_s"]:
                 # Local naive time, same as $time_local minus its offset

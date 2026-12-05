@@ -1,21 +1,30 @@
 # promtool test rules prometheus-sip-health-alerts.test.yml (run from this directory)
 # Replays 2026-12-05: a slow admin GUI must not page as SIP; SIP OPTIONS and the STIR cert URL still do.
+# Also: STIR signing switched off on a host expected to sign pages, a host not
+# expected to sign stays quiet, and a host with no STIR series alerts too.
 rule_files: [prometheus-sip-health-alerts.yml]
 evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
-      # replay of 2026-12-05: GUI login times out, everything SIP is fine
       # five failing runs, 12:25-12:29 UTC, then recovered
-      - series: 'callpipe_health_check_ok{check="gui",sip_host="lcr",tier="prod"}'
+      - series: 'callpipe_health_check_ok{check="gui",instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
         values: '0 0 0 0 0 1 1 1'
-      - series: 'callpipe_admin_web_up{sip_host="lcr",tier="prod"}'
+      - series: 'callpipe_admin_web_up{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
         values: '0 0 0 0 0 1 1 1'
-      - series: 'callpipe_gui_socket_backlog{sip_host="lcr",tier="prod",unit="dsiprouter.service"}'
+      - series: 'callpipe_gui_socket_backlog{instance="lcr.example.net:9105",sip_host="lcr",tier="prod",unit="dsiprouter.service"}'
         values: '2 3 3 4 2 0 0 0'
-      - series: 'callpipe_health_check_ok{check="sip_options",sip_host="sbc",tier="prod"}'
+      - series: 'callpipe_stir_signing_expected{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '1x15'
+      - series: 'callpipe_stir_signing_enabled{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '1x15'
+      - series: 'callpipe_health_check_ok{check="sip_options",instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
         values: '0x15'
-      - series: 'callpipe_stir_cert_url_up{sip_host="sbc",tier="prod",url="https://cert.example.net"}'
+      - series: 'callpipe_stir_cert_url_up{instance="sbc.example.net:9105",sip_host="sbc",tier="prod",url="https://cert.example.net"}'
+        values: '0x15'
+      - series: 'callpipe_stir_signing_expected{instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
+        values: '1x15'
+      - series: 'callpipe_stir_signing_enabled{instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
         values: '0x15'
     alert_rule_test:
       - eval_time: 4m
@@ -24,7 +33,7 @@ tests:
       - eval_time: 4m
         alertname: AdminWebBusy
         exp_alerts:
-          - exp_labels: {severity: warning, sip_host: lcr, tier: prod, unit: dsiprouter.service}
+          - exp_labels: {severity: warning, instance: 'lcr.example.net:9105', sip_host: lcr, tier: prod, unit: dsiprouter.service}
             exp_annotations:
               summary: 'lcr: admin web stuck on a long request'
               description: 'Requests queued behind the single bjoern worker for 3+ min. Enhanced-CDR reports are capped by ENHANCED_CDR_DB_BUDGET_SEC (settings.py); journalctl -u dsiprouter shows which endpoint. Calls are not affected.'
@@ -34,21 +43,76 @@ tests:
       - eval_time: 4m
         alertname: AdminWebDown
         exp_alerts:
-          - exp_labels: {severity: warning, sip_host: lcr, tier: prod}
+          - exp_labels: {severity: warning, instance: 'lcr.example.net:9105', sip_host: lcr, tier: prod}
             exp_annotations:
               summary: 'lcr: admin web down'
               description: 'dSIPRouter admin web (:5000) not answering its login page; calls are not affected. callpipe_admin_web_failure reason: timeout = the single GUI worker is busy (see AdminWebBusy), bad_gateway = GUI process down, refused = nginx down. Runbook: systemctl status dsiprouter; journalctl -u dsiprouter -n 50'
       - eval_time: 12m
         alertname: SipOptionsFailing
         exp_alerts:
-          - exp_labels: {severity: critical, sip_host: sbc, tier: prod, check: sip_options}
+          - exp_labels: {severity: critical, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod, check: sip_options}
             exp_annotations:
               summary: 'sbc: SIP OPTIONS failing'
               description: 'A Kamailio socket stopped answering OPTIONS; callpipe_sip_listener_up == 0 names it. Runbook: python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout --skip gui,gui_unit,stir_cert'
       - eval_time: 12m
         alertname: StirCertUrlFailing
         exp_alerts:
-          - exp_labels: {severity: critical, sip_host: sbc, tier: prod, url: 'https://cert.example.net'}
+          - exp_labels: {severity: critical, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod, url: 'https://cert.example.net'}
             exp_annotations:
               summary: 'STIR cert URL unreachable or invalid (from sbc)'
               description: 'Carriers fetch https://cert.example.net (x5u) to verify our signed calls; while it fails they may treat them as unverified. HTTP status: callpipe_stir_cert_http_status. Runbook: journalctl -u callpipe-health -n 5 | grep stir_cert; curl -sv https://cert.example.net/ | openssl x509 -noout -enddate'
+      - eval_time: 12m
+        alertname: StirSigningDisabled
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod}
+            exp_annotations:
+              summary: 'sbc: STIR signing off'
+              description: 'kamcmd cfg.get stir_shaken stir_shaken_enabled is 0 on a host expected to sign: outbound calls go out unsigned. A GUI restart pushes STIR_SHAKEN_ENABLED from /etc/dsiprouter/gui/settings.py into Kamailio; check it matches kamailio.cfg. Fix: kamcmd cfg.seti stir_shaken stir_shaken_enabled 1'
+
+  # a host that is not expected to sign: signing off and no cert URL is quiet
+  - interval: 1m
+    input_series:
+      - series: 'up{job="sip_health",instance="edge.example.net:9105",sip_host="edge",tier="prod"}'
+        values: '1x20'
+      - series: 'callpipe_stir_signing_expected{instance="edge.example.net:9105",sip_host="edge",tier="prod"}'
+        values: '0x20'
+      - series: 'callpipe_stir_signing_enabled{instance="edge.example.net:9105",sip_host="edge",tier="prod"}'
+        values: '0x20'
+      - series: 'callpipe_stir_cert_url_up{instance="edge.example.net:9105",sip_host="edge",tier="prod",url=""}'
+        values: '0x20'
+      - series: 'callpipe_stir_cert_url_set{instance="edge.example.net:9105",sip_host="edge",tier="prod"}'
+        values: '0x20'
+      - series: 'callpipe_stir_key_file_present{instance="edge.example.net:9105",sip_host="edge",tier="prod"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: StirSigningDisabled
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: StirSigningMisconfigured
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: StirCertUrlFailing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: StirMetricsMissing
+        exp_alerts: []
+
+  # scraped but no STIR series at all (old exporter, stir_cert skipped, kamcmd unreadable)
+  - interval: 1m
+    input_series:
+      - series: 'up{job="sip_health",instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '1x20'
+      - series: 'callpipe_stir_signing_expected{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: StirMetricsMissing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: StirMetricsMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: sip_health, instance: 'lcr.example.net:9105', sip_host: lcr, tier: prod}
+            exp_annotations:
+              summary: 'lcr: STIR signing state unknown'
+              description: 'The health exporter is scraped but exports no STIR signing state: --stir-signing-expected missing from /etc/default/callpipe-health, stir_cert skipped, or kamcmd unreadable. Runbook: journalctl -u callpipe-health -n 15 | grep stir_cert'

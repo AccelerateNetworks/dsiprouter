@@ -5,4 +5,6 @@
 # gui/gui_unit (admin web) and stir_cert run by default: --gui-unit, --gui-socket,
 # --stir-cert-url/--stir-key (default: read from kamcmd cfg.get stir_shaken),
 # --stir-interval (seconds a good cert probe is reused). Skip with --skip stir_cert.
-HEALTH_ARGS="--textfile-dir /var/lib/dsiprouter/metrics --require-replication --ignore-units "
+# --stir-signing-expected yes|no (required): whether this host must sign calls;
+# StirSigningDisabled pages when it is yes and stir_shaken_enabled is 0.
+HEALTH_ARGS="--textfile-dir /var/lib/dsiprouter/metrics --require-replication --ignore-units  --stir-signing-expected yes"

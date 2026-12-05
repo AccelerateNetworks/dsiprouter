@@ -123,8 +123,33 @@ groups:
 
   - name: stir_cert
     rules:
+      # --stir-signing-expected yes|no in each host's /etc/default/callpipe-health
+      - alert: StirSigningDisabled
+        expr: callpipe_stir_signing_expected{tier="prod"} == 1 and on(instance) callpipe_stir_signing_enabled == 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: STIR signing off'
+          description: 'kamcmd cfg.get stir_shaken stir_shaken_enabled is 0 on a host expected to sign: outbound calls go out unsigned. A GUI restart pushes STIR_SHAKEN_ENABLED from /etc/dsiprouter/gui/settings.py into Kamailio; check it matches kamailio.cfg. Fix: kamcmd cfg.seti stir_shaken stir_shaken_enabled 1'
+      - alert: StirSigningMisconfigured
+        expr: callpipe_stir_signing_expected{tier="prod"} == 1 and on(instance) (callpipe_stir_key_file_present == 0 or callpipe_stir_cert_url_set == 0)
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: STIR key or x5u missing'
+          description: 'stir_shaken_key_path names no file, or stir_shaken_cert_url is empty (kamcmd cfg.get stir_shaken ...). Signing cannot work.'
+      - alert: StirMetricsMissing
+        expr: |
+          (up{job="sip_health"} == 1 unless on(instance) callpipe_stir_signing_expected)
+          or
+          (up{job="sip_health"} == 1 unless on(instance) callpipe_stir_signing_enabled)
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: STIR signing state unknown'
+          description: 'The health exporter is scraped but exports no STIR signing state: --stir-signing-expected missing from /etc/default/callpipe-health, stir_cert skipped, or kamcmd unreadable. Runbook: journalctl -u callpipe-health -n 15 | grep stir_cert'
       - alert: StirCertUrlFailing
-        expr: callpipe_stir_cert_url_up{tier="prod"} == 0
+        expr: callpipe_stir_cert_url_up{tier="prod"} == 0 and on(instance) (callpipe_stir_signing_expected == 1 or callpipe_stir_signing_enabled == 1)
         for: 5m
         labels: {severity: critical}
         annotations:
