@@ -11,6 +11,7 @@ from sqlalchemy.sql import text
 from shared import debugException, debugEndpoint, showError, strFieldsToDict, forkRoleCheck
 from database import startSession, DummySession
 from modules.api.licensemanager.functions import getLicenseStatus
+from modules.enhanced_cdr.query_budget import BudgetedSession, budget_seconds, is_budget_error, budget_message
 import settings
 
 enhanced_cdr = Blueprint('enhanced_cdr', __name__)
@@ -844,9 +845,13 @@ def getEnhancedCDRS(gwgroupid):
         return jsonify({'error': 'Unauthorized'}), 401
 
     db = DummySession()
+    budget = budget_seconds(settings)
     try:
         db = startSession()
         _ensure_table(db)
+        # bjoern serves one request at a time: cap this request's DB time so a
+        # wide report can't freeze the whole admin site (see query_budget.py)
+        db = BudgetedSession(db, budget, text)
 
         # --- parameter parsing (mirrors getGatewayGroupCDRS) ---
         # Date range: defaults to the last 2 days when the frontend doesn't send one
@@ -1666,6 +1671,8 @@ def getEnhancedCDRS(gwgroupid):
 
     except Exception as ex:
         db.rollback()
+        if is_budget_error(ex):
+            return jsonify({'error': budget_message(budget)}), 503
         debugException(ex)
         return jsonify({'error': str(ex)}), 500
     finally:
@@ -1679,9 +1686,11 @@ def getCdrFilterValues(gwgroupid):
     if not session.get('logged_in'):
         return jsonify({'error': 'Unauthorized'}), 401
     db = DummySession()
+    budget = budget_seconds(settings)
     try:
         db = startSession()
         _ensure_table(db)
+        db = BudgetedSession(db, budget, text)   # see getEnhancedCDRS
 
         search_val = (request.values.get('search') or '').strip()
 
@@ -1757,13 +1766,25 @@ def getCdrFilterValues(gwgroupid):
         # table), not just dsip_stirshaken_verification.fetch_ip, which only
         # ever records the single first-to-respond IP per branch and would
         # silently omit any IP that fetched but didn't win that race.
+        #
+        # Driven from acc: the date-bounded call ids of this gateway group (two
+        # indexed range scans, src and dst, instead of an OR) probe
+        # dsip_stirshaken_verification by primary key. Joined the plain way,
+        # the optimizer walked all of dsip_stirshaken_verification (every
+        # signed call ever) and probed acc for each, whatever the date range:
+        # 6.4 s for 2 days and 22.7 s for 14 days on one gateway group, against
+        # 0.45 s and 9.2 s this way, same rows (measured 2026-12-05). The
+        # CONVERT is needed because acc.callid is utf8mb3 and call_id is
+        # utf8mb4; without it MariaDB can't use the primary key for the probe.
+        _ss_calls = (
+            "SELECT CONVERT(a.callid USING utf8mb4) COLLATE utf8mb4_general_ci AS callid "
+            "FROM acc a WHERE a.{side}_gwgroupid = :gwg "
+            "AND a.time >= :dtfilter AND a.time < :dtfilter_end" + search_where_a)
         ss_ip_rows = db.execute(text(f"""
             SELECT DISTINCT f.fetch_ip
-            FROM acc a
-            JOIN dsip_stirshaken_verification ssv ON ssv.call_id = a.callid
-            JOIN dsip_stirshaken_fetches f ON f.token = ssv.token
-            WHERE (a.src_gwgroupid = :gwg OR a.dst_gwgroupid = :gwg)
-              AND a.time >= :dtfilter AND a.time < :dtfilter_end{search_where_a}
+            FROM ({_ss_calls.format(side='src')} UNION {_ss_calls.format(side='dst')}) c
+            STRAIGHT_JOIN dsip_stirshaken_verification ssv ON ssv.call_id = c.callid
+            STRAIGHT_JOIN dsip_stirshaken_fetches f ON f.token = ssv.token
             ORDER BY f.fetch_ip
             LIMIT 300
         """), params).fetchall()
@@ -1775,6 +1796,8 @@ def getCdrFilterValues(gwgroupid):
             'ss_fetch_ips': [r[0] for r in ss_ip_rows],
         })
     except Exception as ex:
+        if is_budget_error(ex):
+            return jsonify({'error': budget_message(budget)}), 503
         debugException(ex)
         return jsonify({'error': str(ex)}), 500
     finally:
