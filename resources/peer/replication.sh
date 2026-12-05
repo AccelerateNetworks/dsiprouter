@@ -61,9 +61,11 @@ if [[ ${1:-} == --functions-only ]]; then
 fi
 
 # Table ownership: the writer of each table. Everything else stays per host.
+# dsip_lcr_carrier_quality_archive is per host: both hosts archive their own
+# quality flags into it, so replicated ids collide (see archiveStaleQualityFlags).
 LCR_TABLES="dsip_lcr_carriers dsip_lcr_overrides dsip_lcr_carrier_exclusions dsip_lcr_ratedeck
  dsip_lcr_ratedeck_archive dsip_lcr_ratedeck_pending dsip_lcr_rateinfo dsip_lcr_ocn_rates
- dsip_lcr_ocn_routing dsip_lcr_settings dsip_lcr_carrier_quality dsip_lcr_carrier_quality_archive
+ dsip_lcr_ocn_routing dsip_lcr_settings dsip_lcr_carrier_quality
  dsip_npanxx_carrier dsip_media_ip_labels dsip_asn_overrides dsip_carrier_billing_terms
  dsip_carrier_reconciliation dsip_fas_email_contacts dsip_fas_email_templates
  dsip_stirshaken_route_profile dsip_complaint_users dsip_complaint_portal_links"
