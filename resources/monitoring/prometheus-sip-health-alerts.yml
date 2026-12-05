@@ -19,8 +19,16 @@ groups:
         annotations:
           summary: '{{ $labels.sip_host }}: SIP OPTIONS failing'
           description: 'A Kamailio socket stopped answering OPTIONS; callpipe_sip_listener_up == 0 names it. Runbook: python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout --skip gui,gui_unit,stir_cert'
+      # systemd: a failed GUI unit (dsiprouter.service) alone is admin web
+      # (AdminWebServiceDown, warning), not a page; any other failed unit pages.
       - alert: SipHealthCheckFailing
-        expr: callpipe_health_check_ok{tier="prod", check!~"gui|gui_unit|gui_db|stir_cert|sip_options"} == 0
+        expr: |
+          callpipe_health_check_ok{tier="prod", check!~"gui|gui_unit|gui_db|stir_cert|sip_options|systemd"} == 0
+          or
+          (callpipe_health_check_ok{tier="prod", check="systemd"} == 0
+            unless on(instance)
+            (callpipe_systemd_failed_units
+              <= on(instance) count by (instance) (callpipe_systemd_unit_failed{ignored="0", unit="dsiprouter.service"})))
         for: 3m
         labels: {severity: critical}
         annotations:
@@ -160,18 +168,18 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: 'STIR cert URL unreachable or invalid (from {{ $labels.sip_host }})'
-          description: 'Carriers fetch {{ $labels.url }} (x5u) to verify our signed calls; while it fails they may treat them as unverified. HTTP status: callpipe_stir_cert_http_status. Runbook: journalctl -u callpipe-health -n 5 | grep stir_cert; curl -sv {{ $labels.url }}/ | openssl x509 -noout -enddate'
+          description: 'Carriers fetch {{ $labels.url }} (x5u) to verify our signed calls; while it fails they may treat them as unverified. HTTP status: callpipe_stir_cert_http_status. Runbook: journalctl -u callpipe-health -n 5 | grep stir_cert; curl -sv -A callpipe-health/1 {{ $labels.url }}/0000000000 | openssl x509 -noout -enddate'
       - alert: StirCertKeyMismatch
-        expr: callpipe_stir_cert_key_match{tier="prod"} == 0
+        expr: callpipe_stir_cert_key_match{tier="prod"} == 0 and on(instance) (callpipe_stir_signing_expected == 1 or callpipe_stir_signing_enabled == 1)
         for: 5m
         labels: {severity: critical}
         annotations:
           summary: '{{ $labels.sip_host }}: STIR cert does not match signing key'
           description: 'The cert served at {{ $labels.url }} is not for the key Kamailio signs with (kamcmd cfg.get stir_shaken stir_shaken_key_path): every signed call fails verification.'
       - alert: StirCertExpiringSoon
-        expr: (callpipe_stir_cert_expiry_timestamp_seconds{tier="prod"} - time()) / 86400 < 21
+        expr: (callpipe_stir_cert_expiry_timestamp_seconds{tier="prod"} - time()) / 86400 < 21 and on(instance) (callpipe_stir_signing_expected == 1 or callpipe_stir_signing_enabled == 1)
         for: 1h
         labels: {severity: warning}
         annotations:
           summary: 'STIR cert expires in {{ $value | humanize }} days'
-          description: 'Leaf served at {{ $labels.url }}. Renew with the STI-CA and replace the file behind that URL and the signing key together.'
+          description: 'Earliest notAfter in the chain served at {{ $labels.url }}. Renew with the STI-CA and replace the file behind that URL and the signing key together.'

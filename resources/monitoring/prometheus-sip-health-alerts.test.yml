@@ -72,7 +72,7 @@ tests:
           - exp_labels: {severity: critical, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod, url: 'https://cert.example.net'}
             exp_annotations:
               summary: 'STIR cert URL unreachable or invalid (from sbc)'
-              description: 'Carriers fetch https://cert.example.net (x5u) to verify our signed calls; while it fails they may treat them as unverified. HTTP status: callpipe_stir_cert_http_status. Runbook: journalctl -u callpipe-health -n 5 | grep stir_cert; curl -sv https://cert.example.net/ | openssl x509 -noout -enddate'
+              description: 'Carriers fetch https://cert.example.net (x5u) to verify our signed calls; while it fails they may treat them as unverified. HTTP status: callpipe_stir_cert_http_status. Runbook: journalctl -u callpipe-health -n 5 | grep stir_cert; curl -sv -A callpipe-health/1 https://cert.example.net/0000000000 | openssl x509 -noout -enddate'
       - eval_time: 12m
         alertname: StirSigningDisabled
         exp_alerts:
@@ -128,3 +128,81 @@ tests:
             exp_annotations:
               summary: 'lcr: STIR signing state unknown'
               description: 'The health exporter is scraped but exports no STIR signing state: --stir-signing-expected missing from /etc/default/callpipe-health, stir_cert skipped, or kamcmd unreadable. Runbook: journalctl -u callpipe-health -n 15 | grep stir_cert'
+
+  # A failed dsiprouter.service alone is admin web (warning), never a page;
+  # any other failed unit still pages through SipHealthCheckFailing{check="systemd"}.
+  - interval: 1m
+    input_series:
+      # lcr: only the GUI unit failed
+      - series: 'callpipe_health_check_ok{check="systemd",instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '0x10'
+      - series: 'callpipe_systemd_failed_units{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '1x10'
+      - series: 'callpipe_systemd_unit_failed{ignored="0",instance="lcr.example.net:9105",sip_host="lcr",tier="prod",unit="dsiprouter.service"}'
+        values: '1x10'
+      - series: 'callpipe_gui_unit_active{instance="lcr.example.net:9105",sip_host="lcr",tier="prod",unit="dsiprouter.service"}'
+        values: '0x10'
+      # sbc: another unit failed
+      - series: 'callpipe_health_check_ok{check="systemd",instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
+        values: '0x10'
+      - series: 'callpipe_systemd_failed_units{instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
+        values: '1x10'
+      - series: 'callpipe_systemd_unit_failed{ignored="0",instance="sbc.example.net:9105",sip_host="sbc",tier="prod",unit="rtpengine.service"}'
+        values: '1x10'
+      # edge: the GUI unit and another unit failed
+      - series: 'callpipe_health_check_ok{check="systemd",instance="edge.example.net:9105",sip_host="edge",tier="prod"}'
+        values: '0x10'
+      - series: 'callpipe_systemd_failed_units{instance="edge.example.net:9105",sip_host="edge",tier="prod"}'
+        values: '2x10'
+      - series: 'callpipe_systemd_unit_failed{ignored="0",instance="edge.example.net:9105",sip_host="edge",tier="prod",unit="dsiprouter.service"}'
+        values: '1x10'
+      - series: 'callpipe_systemd_unit_failed{ignored="0",instance="edge.example.net:9105",sip_host="edge",tier="prod",unit="apiban.service"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SipHealthCheckFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, check: systemd, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod}
+            exp_annotations:
+              summary: 'sbc: systemd check failing'
+              description: 'Runbook: journalctl -u callpipe-health -n 30; python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout'
+          - exp_labels: {severity: critical, check: systemd, instance: 'edge.example.net:9105', sip_host: edge, tier: prod}
+            exp_annotations:
+              summary: 'edge: systemd check failing'
+              description: 'Runbook: journalctl -u callpipe-health -n 30; python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout'
+      - eval_time: 6m
+        alertname: AdminWebServiceDown
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: 'lcr.example.net:9105', sip_host: lcr, tier: prod, unit: dsiprouter.service}
+            exp_annotations:
+              summary: 'lcr: admin web service not running'
+              description: 'dsiprouter.service inactive, or active with nothing on its unix socket (dead worker). Runbook: journalctl -u dsiprouter -n 80 (look for a Traceback / ImportError), then systemctl restart dsiprouter.'
+
+  # STIR cert key mismatch / expiry only matter where this host signs.
+  - interval: 1m
+    input_series:
+      - series: 'callpipe_stir_cert_key_match{instance="lcr.example.net:9105",sip_host="lcr",tier="prod",url="https://cert.example.net"}'
+        values: '0x80'
+      - series: 'callpipe_stir_cert_expiry_timestamp_seconds{instance="lcr.example.net:9105",sip_host="lcr",tier="prod",url="https://cert.example.net"}'
+        values: '864000x80'
+      - series: 'callpipe_stir_signing_expected{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '0x80'
+      - series: 'callpipe_stir_signing_enabled{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '0x80'
+      - series: 'callpipe_stir_cert_key_match{instance="sbc.example.net:9105",sip_host="sbc",tier="prod",url="https://cert.example.net"}'
+        values: '0x80'
+      - series: 'callpipe_stir_signing_expected{instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
+        values: '1x80'
+      - series: 'callpipe_stir_signing_enabled{instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: StirCertKeyMismatch
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod, url: 'https://cert.example.net'}
+            exp_annotations:
+              summary: 'sbc: STIR cert does not match signing key'
+              description: 'The cert served at https://cert.example.net is not for the key Kamailio signs with (kamcmd cfg.get stir_shaken stir_shaken_key_path): every signed call fails verification.'
+      - eval_time: 70m
+        alertname: StirCertExpiringSoon
+        exp_alerts: []

@@ -61,6 +61,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_TEXTFILE_DIR = '/var/lib/prometheus/node-exporter'   # Debian node-exporter default
@@ -122,8 +123,21 @@ def write_textfile(path, text):
         raise
 
 
+# monotonic time by which every check must be done (main() sets it from
+# --run-budget): the unit's TimeoutStartSec kills the run otherwise, before the
+# textfile is written, and stale metrics stay on disk. Subprocess timeouts are
+# capped by what is left, and checks not started in time are reported failed.
+DEADLINE = None
+
+
+def time_left(default):
+    if DEADLINE is None:
+        return default
+    return max(0.5, min(default, DEADLINE - time.monotonic()))
+
+
 def run(cmd, timeout=10, inp=None):
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=inp)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=time_left(timeout), input=inp)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -334,7 +348,7 @@ def check_systemd(args, m):
         return False, f'systemctl failed: {e}'
     if rc != 0:
         return False, 'systemctl --failed: ' + err.strip()[:120]
-    ignore = {u.strip() for u in args.ignore_units.split(',') if u.strip()}
+    ignore = {u.strip() for u in (args.ignore_units or '').split(',') if u.strip()}
     failed = sorted({ln.split()[0] for ln in out.splitlines() if ln.strip()})
     for unit in failed:
         m.add('callpipe_systemd_unit_failed', 1, {'unit': unit, 'ignored': str(int(unit in ignore))},
@@ -520,9 +534,12 @@ def stir_probe_url(base):
     return base.rstrip('/') + '/' + STIR_PROBE_TOKEN
 
 
+KAMCMD_CFG_TIMEOUT = 3.0     # one cfg.get; a hung Kamailio costs this once (see check_stir_cert)
+
+
 def kamcmd_cfg(args, group, name):
     try:
-        rc, out, _ = run([args.kamcmd, 'cfg.get', group, name], timeout=args.timeout)
+        rc, out, _ = run([args.kamcmd, 'cfg.get', group, name], timeout=min(args.timeout, KAMCMD_CFG_TIMEOUT))
     except (OSError, subprocess.TimeoutExpired):
         return None
     return out.strip() if rc == 0 else None
@@ -554,12 +571,25 @@ def pubkey_of_key(path):
     return out.strip()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx comes back as an HTTPError: verifiers fetch the x5u as signed, and
+    one that does not follow redirects (or not to http://) would fail."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def fetch_stir_cert(url, timeout):
-    """GET the cert URL with full TLS verification. -> (status, body, seconds)."""
+    """GET the cert URL with full TLS verification, https:// only, no redirects
+    followed. -> (status, body, seconds); raises ValueError for a non-https URL."""
+    if urllib.parse.urlsplit(url).scheme.lower() != 'https':
+        raise ValueError('not an https:// URL (verifiers require https)')
     req = urllib.request.Request(url, headers={'User-Agent': STIR_UA})
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                                         _NoRedirect())
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
+        with opener.open(req, timeout=time_left(timeout)) as r:
             return r.status, r.read(65536).decode('ascii', 'replace'), time.monotonic() - t0
     except urllib.error.HTTPError as e:
         return e.code, '', time.monotonic() - t0
@@ -575,7 +605,9 @@ def probe_stir_cert(url, key_path, timeout):
         r['error'] = f'GET {stir_probe_url(url)}: {e}'
         return r
     if r['status'] != 200:
-        r['error'] = f'GET {stir_probe_url(url)}: HTTP {r["status"]}'
+        r['error'] = f'GET {stir_probe_url(url)}: HTTP {r["status"]}' + (
+            ' (redirect: not followed, the x5u must serve the certificate itself)'
+            if 300 <= r['status'] < 400 else '')
         return r
     pems = PEM_RE.findall(body)
     r['chain'] = len(pems)
@@ -587,7 +619,7 @@ def probe_stir_cert(url, key_path, timeout):
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         r['error'] = f'certificate does not parse: {e}'
         return r
-    r['not_after'] = afters[0]
+    r['not_after'] = min(afters)     # an intermediate can expire before the leaf
     if key_path and os.path.exists(key_path):
         try:
             r['key_match'] = pubkey_of_cert(pems[0] + '\n') == pubkey_of_key(key_path)
@@ -620,8 +652,9 @@ def check_stir_cert(args, m):
     """Signing state (always exported, so nothing disappears when signing is
     switched off) plus the x5u certificate URL probe."""
     enabled = kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_enabled')
-    url = args.stir_cert_url or kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_cert_url') or ''
-    key = args.stir_key or kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_key_path') or ''
+    # kamcmd unreadable (Kamailio down or hung): no second and third wait for it
+    url = args.stir_cert_url or (enabled is not None and kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_cert_url')) or ''
+    key = args.stir_key or (enabled is not None and kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_key_path')) or ''
     expected = {'yes': 1, 'no': 0}.get(args.stir_signing_expected)
     if expected is not None:
         m.add('callpipe_stir_signing_expected', expected,
@@ -669,7 +702,7 @@ def check_stir_cert(args, m):
     if r['seconds'] is not None:
         m.add('callpipe_stir_cert_fetch_seconds', round(r['seconds'], 4), lab, 'STIR cert URL fetch time')
     if r['not_after'] is not None:
-        m.add('callpipe_stir_cert_expiry_timestamp_seconds', r['not_after'], lab, 'notAfter of the served leaf cert')
+        m.add('callpipe_stir_cert_expiry_timestamp_seconds', r['not_after'], lab, 'Earliest notAfter in the served chain (leaf or intermediate)')
     if r['key_match'] is not None:
         m.add('callpipe_stir_cert_key_match', int(r['key_match']), lab,
               '1 if the served leaf cert matches the local STIR signing key')
@@ -681,7 +714,7 @@ def check_stir_cert(args, m):
         return True, f"signing off, not expected; cert URL: {r['error']}"
     days = (r['not_after'] - now) / 86400
     return True, (('signing on, ' if enabled == '1' else 'signing off (not expected), ')
-                  + f"{r['chain']} cert(s), leaf expires in {days:.0f} d"
+                  + f"{r['chain']} cert(s), first expiry in {days:.0f} d"
                   + ('' if r['key_match'] is None else ', matches signing key') + (' (cached)' if cached else ''))
 
 
@@ -1099,7 +1132,10 @@ def parser():
     p.add_argument('--mysql-defaults-file', default='')
     p.add_argument('--require-replication', action='store_true')
     p.add_argument('--max-repl-lag', type=int, default=60)
-    p.add_argument('--ignore-units', default='', help='comma list of systemd services allowed to be failed')
+    p.add_argument('--ignore-units', default=None,
+                   help='comma list of systemd services allowed to be failed (leave the flag out for none)')
+    p.add_argument('--run-budget', type=float, default=50.0,
+                   help='seconds all checks may take together; keep under the unit\'s TimeoutStartSec (60)')
     p.add_argument('--gui-url', default='https://127.0.0.1:5000/login')
     p.add_argument('--gui-marker', default='', help='text that must appear on the GUI page')
     p.add_argument('--gui-unit', default='dsiprouter.service')
@@ -1128,8 +1164,13 @@ def parser():
 
 
 def main(argv=None):
+    global DEADLINE
     p = parser()
     args = p.parse_args(argv)
+    if args.ignore_units is not None and not args.ignore_units.strip(', '):
+        print('refusing: --ignore-units was given an empty value; name the units '
+              '(--ignore-units=a.service,b.service) or leave the flag out', file=sys.stderr)
+        return 2
     if args.place_test_call:
         if not args.i_understand_this_may_be_billed:
             print('refusing: --place-test-call needs --i-understand-this-may-be-billed', file=sys.stderr)
@@ -1147,12 +1188,16 @@ def main(argv=None):
     if args.place_test_call:
         todo.append(('synthetic_call', check_synthetic))
     failed = []
+    DEADLINE = time.monotonic() + args.run_budget
     for name, fn in todo:
         t0 = time.monotonic()
-        try:
-            ok, msg = fn(args, m)
-        except Exception as e:      # a broken check must not hide the others
-            ok, msg = False, f'{type(e).__name__}: {e}'
+        if t0 >= DEADLINE:
+            ok, msg = False, f'not run: the run budget ({args.run_budget:g} s) was used up by earlier checks'
+        else:
+            try:
+                ok, msg = fn(args, m)
+            except Exception as e:      # a broken check must not hide the others
+                ok, msg = False, f'{type(e).__name__}: {e}'
         m.add('callpipe_health_check_ok', int(ok), {'check': name}, '1 if the check passed')
         m.add('callpipe_health_check_duration_seconds', round(time.monotonic() - t0, 4), {'check': name},
               'Time the check took')

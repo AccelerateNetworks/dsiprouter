@@ -234,15 +234,49 @@ class StirCert(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def urlopen(req, timeout, context):
-            seen['ua'] = req.get_header('User-agent')
-            seen['verify'] = context.verify_mode
-            return Resp()
+        real_build = hc.urllib.request.build_opener
+
+        def build_opener(*handlers):
+            for h in handlers:
+                if isinstance(h, hc.urllib.request.HTTPSHandler):
+                    seen['verify'] = h._context.verify_mode
+                if isinstance(h, hc.urllib.request.HTTPRedirectHandler):
+                    seen['redirect'] = type(h)
+            op = real_build(*handlers)
+
+            def open_(req, timeout):
+                seen['ua'] = req.get_header('User-agent')
+                return Resp()
+            op.open = open_
+            return op
         import ssl
-        with unittest.mock.patch.object(hc.urllib.request, 'urlopen', urlopen):
+        with unittest.mock.patch.object(hc.urllib.request, 'build_opener', build_opener):
             hc.fetch_stir_cert('https://cert.example.net', 1)
         self.assertEqual(seen['ua'], hc.STIR_UA)
         self.assertEqual(seen['verify'], ssl.CERT_REQUIRED)
+        self.assertIs(seen['redirect'], hc._NoRedirect)
+
+    def test_only_https_urls(self):
+        for url in ('http://cert.example.net/0000000000', 'file:///etc/passwd', 'ftp://x/y'):
+            with self.assertRaises(ValueError):
+                hc.fetch_stir_cert(url, 1)
+        r = hc.probe_stir_cert('http://cert.example.net', '', 1.0)
+        self.assertFalse(r['ok'])
+        self.assertIn('https', r['error'])
+
+    def test_redirect_is_not_followed(self):
+        """a local plain-HTTP server answering 302: the handler must not chase it"""
+        h = hc._NoRedirect()
+        self.assertIsNone(h.redirect_request(None, None, 302, 'Found', {}, 'http://elsewhere.example/'))
+        self.assertIn('redirect', self.probe('', status=302)['error'])
+        self.assertIn('HTTP 301', self.probe('', status=301)['error'])
+
+    def test_chain_expiry_is_the_earliest(self):
+        if not self.expired_pem:
+            self.skipTest('openssl too old for -not_after')
+        r = self.probe(self.pem + self.expired_pem)
+        self.assertFalse(r['ok'])
+        self.assertLess(r['not_after'], time.time())     # the intermediate, not the leaf
 
 
 class StirCheck(unittest.TestCase):
@@ -307,6 +341,20 @@ class StirCheck(unittest.TestCase):
         self.assertNotIn('callpipe_stir_signing_enabled', out)
         self.assertIn('callpipe_stir_cert_url_up{url=""} 0', out)
         self.assertIn('callpipe_stir_cert_url_set 0', out)
+
+    def test_hung_kamcmd_is_waited_for_once(self):
+        calls = []
+
+        def run(cmd, timeout=10, inp=None):
+            calls.append((cmd[-1], timeout))
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        a = self.A()
+        a.stir_state_file = ''
+        a.timeout = 5.0
+        with unittest.mock.patch.object(hc, 'run', run):
+            ok, msg = hc.check_stir_cert(a, hc.Metrics())
+        self.assertFalse(ok)
+        self.assertEqual(calls, [('stir_shaken_enabled', hc.KAMCMD_CFG_TIMEOUT)])
 
     def test_missing_key_file_fails_when_signing(self):
         ok, msg, out, _ = self.run_check(self.CFG_ON, key_present=False)
@@ -414,7 +462,9 @@ class Wiring(unittest.TestCase):
         t = self.rules()
         block = t[t.index('alert: SipHealthCheckFailing\n'):]
         block = block[:block.index('- alert:', 1)]
-        self.assertIn('check!~"gui|gui_unit|gui_db|stir_cert|sip_options"', block)
+        self.assertIn('check!~"gui|gui_unit|gui_db|stir_cert|sip_options|systemd"', block)
+        # systemd still pages, unless the GUI unit is the only failed one
+        self.assertIn('callpipe_systemd_unit_failed{ignored="0", unit="dsiprouter.service"}', block)
         self.assertIn('severity: critical', block)
 
     def test_admin_web_is_not_critical(self):
@@ -438,11 +488,85 @@ class Wiring(unittest.TestCase):
                 rendered = re.sub(r'\{\{.*?\}\}', 'xxxx', line.strip()[len('summary:'):].strip(" '"))
                 self.assertLess(len(rendered), 60, line)
 
+    def test_stir_cert_alerts_gated_on_signing(self):
+        t = self.rules()
+        for name in ('StirCertUrlFailing', 'StirCertKeyMismatch', 'StirCertExpiringSoon'):
+            block = t[t.index(f'alert: {name}\n'):]
+            block = block[:block.index('- alert:', 1)] if '- alert:' in block[1:] else block
+            self.assertIn('and on(instance) (callpipe_stir_signing_expected == 1 or callpipe_stir_signing_enabled == 1)',
+                          block, name)
+
     def test_every_alerted_metric_is_emitted(self):
         import re
         src = open(os.path.join(REPO, 'scripts', 'sip_health_check.py')).read()
         for name in set(re.findall(r'callpipe_[a-z_]+', self.rules())):
             self.assertIn(f"'{name}'", src, name)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+
+class Args(unittest.TestCase):
+    """/etc/default/callpipe-health: HEALTH_ARGS is split on spaces by systemd."""
+
+    def health_args(self):
+        import re
+        t = open(os.path.join(MON, 'callpipe-health.default')).read()
+        return re.search(r'^HEALTH_ARGS="([^"]*)"', t, re.M).group(1).split()
+
+    def test_template_parses(self):
+        args = hc.parser().parse_args(self.health_args())
+        self.assertEqual(args.stir_signing_expected, 'yes')
+        self.assertIsNone(args.ignore_units)
+
+    def test_empty_ignore_units_refused(self):
+        for argv in (['--ignore-units='], ['--ignore-units', ''], ['--ignore-units', ',']):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(hc.main(['--stdout'] + argv), 2)
+            self.assertIn('--ignore-units was given an empty value', err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hc.parser().parse_args(['--ignore-units', '--stir-signing-expected', 'yes'])
+
+    def test_ignore_units_value(self):
+        args = hc.parser().parse_args(['--ignore-units=a.service,b.service'])
+        m = hc.Metrics()
+        out = 'a.service loaded failed failed A\nc.service loaded failed failed C\n'
+        with unittest.mock.patch.object(hc, 'run', return_value=(0, out, '')):
+            ok, msg = hc.check_systemd(args, m)
+        self.assertFalse(ok)
+        self.assertEqual(msg, 'failed: c.service')
+
+
+class RunBudget(unittest.TestCase):
+
+    def test_checks_after_the_budget_fail_and_the_file_is_still_written(self):
+        def slow(args, m):
+            time.sleep(0.3)
+            return True, 'slow'
+        never = unittest.mock.Mock(return_value=(True, 'x'))
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(hc, 'CHECKS', [('kamailio', slow), ('dispatcher', never)]), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = hc.main(['--textfile-dir', d, '--run-budget', '0.2'])
+            text = open(os.path.join(d, hc.PROM_NAME)).read()
+        self.assertEqual(rc, 1)
+        never.assert_not_called()
+        self.assertIn('callpipe_health_check_ok{check="dispatcher"} 0', text)
+        self.assertIn('callpipe_health_check_ok{check="kamailio"} 1', text)
+        self.assertIn('run budget', err.getvalue())
+        hc.DEADLINE = None
+
+    def test_subprocess_timeouts_capped_by_what_is_left(self):
+        hc.DEADLINE = time.monotonic() + 2
+        try:
+            self.assertLessEqual(hc.time_left(10), 2)
+            self.assertEqual(hc.time_left(1), 1)
+        finally:
+            hc.DEADLINE = None
+        self.assertEqual(hc.time_left(10), 10)
 
 
 if __name__ == '__main__':
