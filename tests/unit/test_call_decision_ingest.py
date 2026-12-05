@@ -97,6 +97,7 @@ class Route(unittest.TestCase):
         self.assertIn('route(CALL_DECISION_LOG);', final)
         body = extract_route(cfg, 'CALL_DECISION_LOG')
         self.assertIn('!is_method("INVITE") || has_totag() || $var(fr_code_int) < 300', body)
+        self.assertIn('$var(fr_code_int) == 401 || $var(fr_code_int) == 407', body)
         self.assertIn('xlog("L_WARN", "CALLDECISION $var(cd_j)', body)
         # never SQL in the SIP path for this record
         self.assertNotIn('sql_query', body)
