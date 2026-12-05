@@ -41,8 +41,8 @@
     <h4>DID Reputation Lookup</h4>
 
     <div class="dl-note">
-      <p style="margin:0 0 8px">Looks one caller ID up against CallerAPI: Hiya's handset profile, YouMail
-      and Blacklist Alliance listings, FTC-style complaint history, Do-Not-Originate status, and
+      <p style="margin:0 0 8px">Looks one caller ID up against CallerAPI: Hiya's handset profile
+      (YouMail and Blacklist Alliance listings only on lookups before CallerAPI dropped them in 2026-09), FTC-style complaint history, Do-Not-Originate status, and
       LERG/routing data.</p>
       <p class="text-body-secondary" style="margin:0; font-size:12px">
       <strong>Each uncached lookup costs 1 CallerAPI credit.</strong> This is the only page in the GUI that
@@ -152,11 +152,11 @@
                   <td>{{ row.callerapi_complaints }}{% if row.callerapi_last_complaint %},
                       most recent {{ row.callerapi_last_complaint }}{% endif %}</td></tr>
               <tr><th>YouMail</th>
-                  <td>{% if row.youmail_listed %}<span class="badge text-bg-danger">listed</span>{% else %}<span class="dl-empty">not listed</span>{% endif %}</td></tr>
+                  <td>{% if row.youmail_listed %}<span class="badge text-bg-danger">listed</span>{% else %}<span class="dl-empty">not provided (CallerAPI dropped it, 2026-09)</span>{% endif %}</td></tr>
               <tr><th>Blacklist Alliance</th>
                   <td>{% if row.ba_listed %}<span class="badge text-bg-danger">listed</span>
                       {% if row.ba_codes %}<br/><small>codes: {{ row.ba_codes }}</small>{% endif %}
-                      {% else %}<span class="dl-empty">not listed</span>{% endif %}</td></tr>
+                      {% else %}<span class="dl-empty">not provided (CallerAPI dropped it, 2026-09)</span>{% endif %}</td></tr>
               <tr><th>Do-Not-Originate</th>
                   <td>{% if row.dno_listed %}<span class="badge text-bg-danger">listed ({{ row.dno_type }})</span>{% else %}<span class="dl-empty">not listed</span>{% endif %}</td></tr>
             </table>

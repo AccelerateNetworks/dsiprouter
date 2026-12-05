@@ -13,8 +13,8 @@ ID, before it ever reaches us:
   Hiya                 what a mobile handset displays for this number
                        ("Scam Likely"), plus its reputationLevel/profileTag
   CallerAPI complaints FTC-style complaint counts and the most recent date
-  YouMail              listed on YouMail's spam feed
-  Blacklist Alliance   listed, with classification codes
+  YouMail              listed on YouMail's spam feed     } no longer returned by CallerAPI
+  Blacklist Alliance   listed, with classification codes } (2026-09); the columns stay for old rows
   DNO                  Do-Not-Originate: the number should never originate a
                        call at all, so a call *from* it is spoofed by
                        definition -- categorically stronger than the rest
@@ -788,5 +788,5 @@ if __name__ == '__main__':
             print(f"                {row['hiya_line_type']}{'  ' + row['hiya_location'] if row['hiya_location'] else ''}")
     print(f"  Complaints    {row['callerapi_complaints']}"
           f"{'  last ' + str(row['callerapi_last_complaint']) if row['callerapi_last_complaint'] else ''}")
-    print(f"  YouMail       {'listed' if row['youmail_listed'] else 'not listed'}")
-    print(f"  Blacklist All {'listed: ' + row['ba_codes'] if row['ba_listed'] else 'not listed'}")
+    print(f"  YouMail       {'listed' if row['youmail_listed'] else 'not provided by CallerAPI'}")
+    print(f"  Blacklist All {'listed: ' + row['ba_codes'] if row['ba_listed'] else 'not provided by CallerAPI'}")
