@@ -412,14 +412,12 @@ class Config(unittest.TestCase):
         lk = self.lookup_body()
         self.assertLess(lk.index('route(ENRICH_CARRIER_INBOUND);'), lk.index('t_newtran()'))
         self.assertIn('$avp(didrep_enriched) = 1;', lk)
+        # the CNAM name is only kept (resumed or not); FROM_DISPLAY writes it
         cnam = slice_route(sbc, 'CNAM_LOOKUP_PBX_SINCH')
-        self.assertRegex(cnam, r'\$avp\(didrep_tm\) == 1\) \{[^}]*\$avp\(cnam_display\) = \$var\(cnam_name\);\s*\}\s*else \{\s*\$fn = [^\n]*\n\s*if \(!msg_apply_changes\(\)\)')
-        # resumed call: the name goes on every branch, and never on top of STIR's From lump
-        br = sbc[sbc.index('\nbranch_route[MANAGE_BRANCH] {'):]
-        br = br[:br.index('\n}')]
-        self.assertRegex(br, r'\$avp\(cnam_display\) != \$null\) \{\s*if \(\$avp\(stir_from_replaced\) == 1\) \{[^}]*\}\s*else \{\s*\$fn = ')
-        stir = extract_route(self.ss_sbc, 'STIRSHAKEN_INBOUND')
-        self.assertEqual(stir.count('$avp(stir_from_replaced) = 1;'), 2)   # verified and invalid branches
+        self.assertIn('$avp(cnam_display) = $var(cnam_name);', cnam)
+        code = '\n'.join(l.split('#', 1)[0] for l in cnam.split('\n'))
+        self.assertNotIn('msg_apply_changes(', code)
+        self.assertNotRegex(code, r'\$fn\s*=')
 
     def test_calltype_set_before_the_transaction_for_acc(self):
         lk = self.lookup_body()
@@ -1045,3 +1043,91 @@ class Dec2026Policy(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FromDisplay(unittest.TestCase):
+    """The From display name a PBX gets (CNAM name, STIR/SHAKEN prefix) is
+    written in one place, route[FROM_DISPLAY], from branch_route[MANAGE_BRANCH].
+    A second writer put two lumps on the one span: a verified new caller lost
+    its CNAM name (the resumed call skipped it), a known one got the number and
+    the name side by side, or a From Kamailio itself could not parse."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cfg = read(CFG)
+        cls.ss = read(SS)
+
+    def renders(self):
+        for role in ('SBC', 'LCR'):
+            yield role, preprocess_roles(self.cfg, role), preprocess_roles(self.ss, role)
+
+    def test_only_from_display_writes_the_from_display_name(self):
+        for role, cfg, ss in self.renders():
+            fd = extract_route(cfg, 'FROM_DISPLAY')
+            rest = (cfg + ss).replace(fd, '')
+            for line in rest.split('\n'):
+                code = line.split('#', 1)[0]
+                self.assertNotRegex(code, r'\$fn\s*=[^=]', (role, line))
+            # uac_replace_from is left to the outbound/topology-hiding URI rewrites,
+            # which keep the display name as it is ("$fn")
+            # (two arguments: display, URI; one argument: the URI only)
+            for m in re.finditer(r'uac_replace_from\((.*)\);', rest):
+                args = m.group(1)
+                if re.fullmatch(r'"[^"]*"', args.strip()):
+                    continue
+                self.assertRegex(args, r'^"\$fn",', (role, m.group(0)))
+
+    def test_stir_inbound_only_records_flag_and_nonempty_prefix(self):
+        for role, cfg, ss in self.renders():
+            stir = extract_route(ss, 'STIRSHAKEN_INBOUND')
+            self.assertNotIn('uac_replace_from', stir)
+            self.assertNotIn('stir_from_replaced', cfg + ss)
+            self.assertEqual(stir.count('$avp(stir_disp) = 1;'), 2)   # verified and invalid
+            for p in ('a', 'b', 'c', 'invalid'):
+                ccp = '$ccp(stir_shaken.stir_shaken_prefix_%s)' % p
+                self.assertRegex(stir, r'if \(!strempty\(%s\)\) \{\s*\$avp\(stir_disp_prefix\) = %s;'
+                                 % (re.escape(ccp), re.escape(ccp)), (role, p))
+            # attestation other than A/B/C keeps its fixed prefix
+            self.assertIn('$avp(stir_disp_prefix) = "VERIFIED";', stir)
+
+    def test_from_display_called_from_every_branch_outside_feature_ifdefs(self):
+        for role, cfg, ss in self.renders():
+            br = extract_route(cfg, 'MANAGE_BRANCH')
+            i = br.index('route(FROM_DISPLAY);')
+            # after the B2BUA hairpin early return, before any SDP/signing work
+            self.assertLess(br.index('FLB_FAS_HAIRPIN'), i)
+            self.assertLess(i, br.index('route(RTPENGINEOFFER);'))
+            # not inside an #!ifdef (lcr builds WITHOUT_DID_REPUTATION)
+            depth = 0
+            for line in br[:i].split('\n'):
+                if re.match(r'#!if(n?def)\b', line):
+                    depth += 1
+                elif line.startswith('#!endif'):
+                    depth -= 1
+            self.assertEqual(depth, 0, role)
+        raw = self.cfg[:self.cfg.index('\nroute[FROM_DISPLAY] {')]
+        self.assertEqual(raw.count('#!ifdef') + raw.count('#!ifndef'), raw.count('#!endif'))
+
+    def test_from_display_composition(self):
+        fd = extract_route(self.cfg, 'FROM_DISPLAY')
+        # initial INVITEs only; nothing to say leaves the carrier's From alone
+        self.assertRegex(fd, r'if \(!is_method\("INVITE"\) \|\| has_totag\(\)\) \{\s*return;')
+        self.assertRegex(fd, r'if \(\$avp\(cnam_display\) == \$null && \$avp\(stir_disp\) != 1\) \{\s*return;')
+        # CNAM name first, else the number
+        self.assertRegex(fd, r'\$avp\(cnam_display\) != \$null\) \{\s*\$var\(fd_name\) = \$avp\(cnam_display\);')
+        self.assertRegex(fd, r'else \{\s*\$var\(fd_name\) = \$fU;')
+        # prefix + two spaces + name, quoted; the name alone quoted; the bare number not
+        self.assertIn('$fn = "\\"" + $avp(stir_disp_prefix) + "  " + $var(fd_name) + "\\"";', fd)
+        self.assertIn('$fn = "\\"" + $var(fd_name) + "\\"";', fd)
+        self.assertIn('$fn = $var(fd_name);', fd)
+        self.assertEqual(len(re.findall(r'\$fn\s*=[^=]', fd)), 3)
+        # one positive log line per branch, with the Call-ID
+        self.assertIn('xlog("L_INFO", "[FROM_DISPLAY] <$ci>', fd)
+        self.assertNotIn('$var(cnam_name)', fd)     # a $var does not survive the suspension
+
+    def test_inputs_are_avps_that_survive_the_reputation_suspension(self):
+        # STIR's prefix and the CNAM name reach a resumed call only as AVPs
+        stir = extract_route(self.ss, 'STIRSHAKEN_INBOUND')
+        self.assertNotRegex(stir, r'\$var\(ss_prefix\)')
+        for avp in ('stir_disp', 'stir_disp_prefix'):
+            self.assertIn('$avp(%s)' % avp, stir)
