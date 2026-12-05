@@ -9,7 +9,21 @@ Checks (stdlib only, read-only against the local host):
   mariadb    SELECT 1 over the local socket, thread usage
   replication SHOW ALL SLAVES STATUS: IO/SQL threads and lag per connection
   systemd    services in the failed state (--ignore-units for known ones)
-  gui        GET the GUI login page over HTTPS (certificate not verified: local)
+  gui        GET the GUI login page over HTTPS (certificate not verified: local).
+             This is the management website, NOT the call path: it exports
+             callpipe_admin_web_up and a failure reason (timeout = the single
+             bjoern worker is busy, refused/bad_gateway = GUI process down)
+  gui_unit   systemd state of the GUI unit (active, restarts, memory vs
+             MemoryMax) and the accept backlog on its unix socket: bjoern
+             serves one request at a time, so a backlog means requests are
+             queued behind a long-running one
+  stir_cert  GET the STIR/SHAKEN certificate URL Kamailio signs with (x5u
+             base from kamcmd cfg.get, TLS verified), parse every PEM cert,
+             export the leaf's expiry and whether it matches the local signing
+             key. Remote carriers fetch this URL to verify our calls. Successes
+             are cached for --stir-interval seconds (failures re-probe every
+             run); the probe fetches the base URL, never a per-call token path,
+             so it is not counted as a verifier fetch
   sip        SIP OPTIONS to every kamailio listening socket (inbound path:
              the same sockets carriers and customers hit); TLS ports use TLS,
              other TCP ports a connect only. Any 2xx-4xx answer counts as alive.
@@ -31,6 +45,7 @@ Synthetic call (OFF unless explicitly asked, may be billed):
 """
 import argparse
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -362,26 +377,242 @@ def check_replication(args, m):
 
 # --------------------------------------------------------------- gui
 
+def gui_failure_reason(exc=None, code=None):
+    """Short reason label for a failed GUI GET. timeout: nginx accepted but the
+    GUI did not answer in time (worker busy); bad_gateway: nginx up, GUI
+    process gone; refused: nothing on the port (nginx down)."""
+    if code is not None:
+        return 'bad_gateway' if code in (502, 503, 504) else f'http_{code}'
+    reason = getattr(exc, 'reason', exc)
+    if isinstance(reason, (socket.timeout, TimeoutError)) or 'timed out' in str(exc):
+        return 'timeout'
+    if isinstance(reason, ConnectionRefusedError) or 'refused' in str(exc).lower():
+        return 'refused'
+    if isinstance(reason, ssl.SSLError):
+        return 'tls'
+    return 'error'
+
+
 def check_gui(args, m):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     t0 = time.monotonic()
+
+    def down(reason, msg):
+        m.add('callpipe_admin_web_up', 0, help_text='1 if the management website (GUI) answered its login page')
+        m.add('callpipe_admin_web_failure', 1, {'reason': reason},
+              'Why the management website check failed (timeout = worker busy, bad_gateway = GUI down)')
+        return False, msg
     try:
         with urllib.request.urlopen(args.gui_url, timeout=args.timeout, context=ctx) as r:
             code, body = r.status, r.read(65536).decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
         code, body = e.code, ''
     except (OSError, ValueError) as e:
-        return False, f'GET {args.gui_url} failed: {e}'
+        return down(gui_failure_reason(e), f'GET {args.gui_url} failed: {e}')
     dt = time.monotonic() - t0
     m.add('callpipe_gui_http_status', code, help_text='HTTP status of the GUI login page (after redirects)')
     m.add('callpipe_gui_response_seconds', round(dt, 4), help_text='GUI login page response time')
     if code != 200:
-        return False, f'HTTP {code}'
+        return down(gui_failure_reason(code=code), f'HTTP {code}')
     if args.gui_marker and args.gui_marker.lower() not in body.lower():
-        return False, f'HTTP 200 but "{args.gui_marker}" not in page'
+        return down('marker', f'HTTP 200 but "{args.gui_marker}" not in page')
+    m.add('callpipe_admin_web_up', 1, help_text='1 if the management website (GUI) answered its login page')
     return True, f'HTTP 200 in {dt * 1000:.0f}ms'
+
+
+def parse_systemctl_show(text):
+    return dict(ln.split('=', 1) for ln in text.splitlines() if '=' in ln)
+
+
+def parse_unix_listen_backlog(text, path):
+    """`ss -Hxl` -> accept-queue length (Recv-Q) of the listening socket at
+    `path`, or None when nothing listens there."""
+    for ln in text.splitlines():
+        f = ln.split()
+        if len(f) >= 5 and f[4] == path and f[2].isdigit():
+            return int(f[2])
+    return None
+
+
+def check_gui_unit(args, m):
+    """systemd state of the GUI unit plus the accept backlog of its socket."""
+    props = 'ActiveState,SubState,NRestarts,MemoryCurrent,MemoryMax,ExecMainStartTimestamp'
+    try:
+        rc, out, err = run(['systemctl', 'show', args.gui_unit, '-p', props, '--timestamp=unix'])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'systemctl failed: {e}'
+    if rc != 0:
+        return False, 'systemctl show: ' + err.strip()[:120]
+    p = parse_systemctl_show(out)
+    lab = {'unit': args.gui_unit}
+    active = p.get('ActiveState') == 'active'
+    m.add('callpipe_gui_unit_active', int(active), lab, '1 if the GUI systemd unit is active')
+    if p.get('NRestarts', '').isdigit():
+        m.add('callpipe_gui_unit_restarts', int(p['NRestarts']), lab,
+              'Automatic restarts of the GUI unit since it was last started by hand (crash loop if rising)')
+    if p.get('MemoryCurrent', '').isdigit():
+        m.add('callpipe_gui_unit_memory_bytes', int(p['MemoryCurrent']), lab, 'GUI unit memory use')
+    if p.get('MemoryMax', '').isdigit():
+        m.add('callpipe_gui_unit_memory_max_bytes', int(p['MemoryMax']), lab, 'GUI unit MemoryMax (OOM-kill limit)')
+    ts = p.get('ExecMainStartTimestamp', '')
+    if ts.startswith('@') and ts[1:].isdigit():
+        m.add('callpipe_gui_unit_start_timestamp_seconds', int(ts[1:]), lab, 'When the GUI process started')
+    if not active:
+        return False, f"{args.gui_unit} is {p.get('ActiveState', '?')}/{p.get('SubState', '?')}"
+    try:
+        rc, out, _ = run(['ss', '-Hxl', 'src', args.gui_socket])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'ss failed: {e}'
+    backlog = parse_unix_listen_backlog(out, args.gui_socket) if rc == 0 else None
+    m.add('callpipe_gui_socket_listening', int(backlog is not None), lab,
+          '1 if the GUI process listens on its unix socket')
+    if backlog is None:
+        return False, f'{args.gui_unit} active but nothing listens on {args.gui_socket} (dead worker)'
+    m.add('callpipe_gui_socket_backlog', backlog, lab,
+          'Connections waiting for the single GUI worker (>0: stuck behind a long request)')
+    return True, f"active, {p.get('NRestarts', '?')} restarts, backlog {backlog}"
+
+
+# --------------------------------------------------------------- stir cert
+
+PEM_RE = re.compile(r'-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----')
+STIR_UA = 'callpipe-health/1 stir-cert-probe'
+
+
+def kamcmd_cfg(args, group, name):
+    try:
+        rc, out, _ = run([args.kamcmd, 'cfg.get', group, name], timeout=args.timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.strip() if rc == 0 else None
+
+
+def openssl(argv, inp):
+    rc, out, err = run(['openssl'] + argv, inp=inp)
+    if rc != 0:
+        raise ValueError((err.strip() or 'openssl failed')[:120])
+    return out
+
+
+def cert_not_after(pem):
+    """notAfter of one PEM certificate as a unix timestamp (raises ValueError)."""
+    out = openssl(['x509', '-noout', '-enddate'], pem).strip()
+    if not out.startswith('notAfter='):
+        raise ValueError('no notAfter')
+    return int(ssl.cert_time_to_seconds(out[len('notAfter='):]))
+
+
+def pubkey_of_cert(pem):
+    return openssl(['x509', '-noout', '-pubkey'], pem).strip()
+
+
+def pubkey_of_key(path):
+    rc, out, err = run(['openssl', 'pkey', '-in', path, '-pubout'])
+    if rc != 0:
+        raise ValueError((err.strip() or 'openssl pkey failed')[:120])
+    return out.strip()
+
+
+def fetch_stir_cert(url, timeout):
+    """GET the cert URL with full TLS verification. -> (status, body, seconds)."""
+    req = urllib.request.Request(url, headers={'User-Agent': STIR_UA})
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
+            return r.status, r.read(65536).decode('ascii', 'replace'), time.monotonic() - t0
+    except urllib.error.HTTPError as e:
+        return e.code, '', time.monotonic() - t0
+
+
+def probe_stir_cert(url, key_path, timeout):
+    """One probe -> dict of results (never raises for network/parse errors)."""
+    r = {'url': url, 'ok': False, 'status': 0, 'chain': 0, 'not_after': None, 'key_match': None,
+         'seconds': None, 'error': ''}
+    try:
+        r['status'], body, r['seconds'] = fetch_stir_cert(url, timeout)
+    except (OSError, ValueError) as e:
+        r['error'] = f'GET {url}: {e}'
+        return r
+    if r['status'] != 200:
+        r['error'] = f'GET {url}: HTTP {r["status"]}'
+        return r
+    pems = PEM_RE.findall(body)
+    r['chain'] = len(pems)
+    if not pems:
+        r['error'] = 'no PEM certificate in the response'
+        return r
+    try:
+        afters = [cert_not_after(p + '\n') for p in pems]
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        r['error'] = f'certificate does not parse: {e}'
+        return r
+    r['not_after'] = afters[0]
+    if key_path and os.path.exists(key_path):
+        try:
+            r['key_match'] = pubkey_of_cert(pems[0] + '\n') == pubkey_of_key(key_path)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            r['error'] = f'cannot compare with signing key: {e}'
+            return r
+    if afters[0] <= time.time():
+        r['error'] = 'leaf certificate expired'
+    elif min(afters) <= time.time():
+        r['error'] = 'a chain certificate expired'
+    elif r['key_match'] is False:
+        r['error'] = 'served certificate does not match the signing key'
+    else:
+        r['ok'] = True
+    return r
+
+
+def load_stir_cache(path, url, interval, now):
+    try:
+        with open(path) as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if c.get('ok') and c.get('url') == url and 0 <= now - c.get('probed_at', 0) < interval:
+        return c
+    return None
+
+
+def check_stir_cert(args, m):
+    if kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_enabled') == '0':
+        return True, 'STIR/SHAKEN signing disabled'
+    url = args.stir_cert_url or kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_cert_url')
+    if not url:
+        return False, 'no cert URL (pass --stir-cert-url or check kamcmd cfg.get stir_shaken)'
+    key = args.stir_key or kamcmd_cfg(args, 'stir_shaken', 'stir_shaken_key_path') or ''
+    now = time.time()
+    r = load_stir_cache(args.stir_state_file, url, args.stir_interval, now) if args.stir_state_file else None
+    cached = r is not None
+    if not cached:
+        r = probe_stir_cert(url, key, args.timeout)
+        r['probed_at'] = int(now)
+        if args.stir_state_file:
+            try:
+                write_textfile(args.stir_state_file, json.dumps(r))
+            except OSError:
+                pass
+    lab = {'url': url}
+    m.add('callpipe_stir_cert_url_up', int(r['ok']), lab,
+          '1 if the STIR/SHAKEN x5u certificate URL served a valid certificate')
+    m.add('callpipe_stir_cert_http_status', r['status'], lab, 'HTTP status of the STIR cert URL')
+    m.add('callpipe_stir_cert_chain_length', r['chain'], lab, 'PEM certificates served at the STIR cert URL')
+    m.add('callpipe_stir_cert_probe_timestamp_seconds', r['probed_at'], lab, 'When the STIR cert URL was last fetched')
+    if r['seconds'] is not None:
+        m.add('callpipe_stir_cert_fetch_seconds', round(r['seconds'], 4), lab, 'STIR cert URL fetch time')
+    if r['not_after'] is not None:
+        m.add('callpipe_stir_cert_expiry_timestamp_seconds', r['not_after'], lab, 'notAfter of the served leaf cert')
+    if r['key_match'] is not None:
+        m.add('callpipe_stir_cert_key_match', int(r['key_match']), lab,
+              '1 if the served leaf cert matches the local STIR signing key')
+    if not r['ok']:
+        return False, r['error']
+    days = (r['not_after'] - now) / 86400
+    return True, (f"{r['chain']} cert(s), leaf expires in {days:.0f} d"
+                  + ('' if r['key_match'] is None else ', matches signing key') + (' (cached)' if cached else ''))
 
 
 # --------------------------------------------------------------- sip options
@@ -778,7 +1009,8 @@ def check_synthetic(args, m):
 
 CHECKS = [('kamailio', check_kamailio), ('dispatcher', check_dispatcher), ('rtpengine', check_rtpengine),
           ('mariadb', check_mariadb), ('replication', check_replication), ('gui', check_gui),
-          ('sip_options', check_sip), ('systemd', check_systemd)]
+          ('gui_unit', check_gui_unit), ('sip_options', check_sip), ('systemd', check_systemd),
+          ('stir_cert', check_stir_cert)]
 
 
 def parser():
@@ -799,6 +1031,12 @@ def parser():
     p.add_argument('--ignore-units', default='', help='comma list of systemd services allowed to be failed')
     p.add_argument('--gui-url', default='https://127.0.0.1:5000/login')
     p.add_argument('--gui-marker', default='', help='text that must appear on the GUI page')
+    p.add_argument('--gui-unit', default='dsiprouter.service')
+    p.add_argument('--gui-socket', default='/run/dsiprouter/dsiprouter.sock', help='unix socket bjoern listens on')
+    p.add_argument('--stir-cert-url', default='', help='x5u base URL (default: kamcmd cfg.get stir_shaken)')
+    p.add_argument('--stir-key', default='', help='STIR signing key to match (default: kamcmd cfg.get stir_shaken)')
+    p.add_argument('--stir-interval', type=int, default=300, help='seconds a good STIR cert probe is reused')
+    p.add_argument('--stir-state-file', default='/run/callpipe-health-stir.json', help='"" disables the cache')
     p.add_argument('--skip-ports', default='5090', help='kamailio ports not probed (DMQ)')
     p.add_argument('--tls-ports', default='5061', help='TCP ports that speak SIP over TLS')
     p.add_argument('--connect-only-ports', default='4443', help='TCP ports only connect-tested (WSS)')

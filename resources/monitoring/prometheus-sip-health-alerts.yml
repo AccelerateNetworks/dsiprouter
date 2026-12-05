@@ -3,40 +3,55 @@
 # (e.g. /etc/prometheus/alerting-rules/sip_health.yml).
 # severity critical goes to ntfy, everything else to email (alertmanager.yml).
 # tier="lab" hosts (sbc3) never page.
+#
+# Three groups, so a management-website problem never reads as a SIP outage:
+#   sip_health  the call path (Kamailio, dispatcher, RTPEngine, DB, OPTIONS): critical
+#   admin_web   the dSIPRouter GUI on :5000 (checks gui, gui_unit): warning, calls unaffected
+#   stir_cert   the x5u certificate URL remote carriers fetch to verify our calls: critical
+# Summaries stay short ("lcr: admin web down"); the runbook goes in the description.
 groups:
   - name: sip_health
     rules:
-      - alert: SipHealthCheckFailing
-        expr: callpipe_health_check_ok{tier="prod"} == 0
+      - alert: SipOptionsFailing
+        expr: callpipe_health_check_ok{tier="prod", check="sip_options"} == 0
         for: 3m
         labels: {severity: critical}
         annotations:
-          summary: '{{ $labels.sip_host }}: health check {{ $labels.check }} failing'
-          description: 'On the host: systemctl status callpipe-health; /usr/bin/python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout'
+          summary: '{{ $labels.sip_host }}: SIP OPTIONS failing'
+          description: 'A Kamailio socket stopped answering OPTIONS; callpipe_sip_listener_up == 0 names it. Runbook: python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout --skip gui,gui_unit,stir_cert'
+      - alert: SipHealthCheckFailing
+        expr: callpipe_health_check_ok{tier="prod", check!~"gui|gui_unit|stir_cert|sip_options"} == 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: {{ $labels.check }} check failing'
+          description: 'Runbook: journalctl -u callpipe-health -n 30; python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout'
       - alert: SipHealthCheckFailingLab
         expr: callpipe_health_check_ok{tier="lab"} == 0
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: '{{ $labels.sip_host }} (lab): health check {{ $labels.check }} failing'
+          summary: '{{ $labels.sip_host }} (lab): {{ $labels.check }} failing'
       - alert: SipHealthStale
         expr: time() - callpipe_health_last_run_timestamp_seconds > 300
         for: 2m
         labels: {severity: warning}
         annotations:
-          summary: '{{ $labels.sip_host }}: health timer has not run for 5 minutes'
+          summary: '{{ $labels.sip_host }}: health checks not running'
+          description: 'No run for 5 minutes. Runbook: systemctl status callpipe-health.timer callpipe-health.service'
       - alert: SipHealthScrapeDown
         expr: up{job=~"sip_health|sip_health_lab"} == 0
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: '{{ $labels.sip_host }}: health metrics not reachable at {{ $labels.instance }}'
+          summary: '{{ $labels.sip_host }}: health metrics unreachable'
+          description: 'Prometheus cannot scrape {{ $labels.instance }}. Runbook: nginx on the host (:9105 allow list), firewall.'
       - alert: SipReplicationBroken
         expr: (callpipe_mariadb_replication_io_running{tier="prod"} == 0) or (callpipe_mariadb_replication_sql_running{tier="prod"} == 0)
         for: 2m
         labels: {severity: critical}
         annotations:
-          summary: '{{ $labels.sip_host }}: replication {{ $labels.connection }} thread stopped'
+          summary: '{{ $labels.sip_host }}: replication {{ $labels.connection }} stopped'
           description: 'SHOW SLAVE "{{ $labels.connection }}" STATUS\G on the host; Last_SQL_Error says which table and row.'
       - alert: SipReplicationLag
         expr: callpipe_mariadb_replication_lag_seconds{tier="prod"} > 60
@@ -49,7 +64,8 @@ groups:
         for: 5m
         labels: {severity: critical}
         annotations:
-          summary: '{{ $labels.sip_host }}: Kamailio has less than 10% shared memory free'
+          summary: '{{ $labels.sip_host }}: Kamailio shared memory under 10%'
+          description: 'Runbook: kamcmd core.shmmem; kamcmd mod.stats all shm'
       - alert: SipDispatcherSetWithoutActiveDestination
         expr: |
           sum by (sip_host, set) (callpipe_dispatcher_destinations{state="active", tier="prod"}) == 0
@@ -58,10 +74,73 @@ groups:
         for: 3m
         labels: {severity: critical}
         annotations:
-          summary: '{{ $labels.sip_host }}: dispatcher set {{ $labels.set }} has no active destination'
+          summary: '{{ $labels.sip_host }}: dispatcher set {{ $labels.set }} all down'
+          description: 'No active destination in the set. Runbook: kamcmd dispatcher.list'
       - alert: SipSystemdUnitFailed
         expr: callpipe_systemd_failed_units > 0
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: '{{ $labels.sip_host }}: {{ $value }} failed systemd service(s) not on the ignore list'
+          summary: '{{ $labels.sip_host }}: {{ $value }} failed service(s)'
+          description: 'callpipe_systemd_unit_failed{ignored="0"} names them. Runbook: systemctl --failed'
+
+  - name: admin_web
+    rules:
+      - alert: AdminWebDown
+        expr: callpipe_admin_web_up{tier="prod"} == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: admin web down'
+          description: 'dSIPRouter admin web (:5000) not answering its login page; calls are not affected. callpipe_admin_web_failure reason: timeout = the single GUI worker is busy (see AdminWebBusy), bad_gateway = GUI process down, refused = nginx down. Runbook: systemctl status dsiprouter; journalctl -u dsiprouter -n 50'
+      - alert: AdminWebBusy
+        expr: callpipe_gui_socket_backlog{tier="prod"} > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: admin web stuck on a long request'
+          description: 'Requests queued behind the single bjoern worker for 10 min. Enhanced-CDR reports are capped by ENHANCED_CDR_DB_BUDGET_SEC (settings.py); journalctl -u dsiprouter shows which endpoint. Calls are not affected.'
+      - alert: AdminWebServiceDown
+        expr: (callpipe_gui_unit_active{tier="prod"} == 0) or (callpipe_gui_socket_listening{tier="prod"} == 0)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: admin web service not running'
+          description: '{{ $labels.unit }} inactive, or active with nothing on its unix socket (dead worker). Runbook: journalctl -u dsiprouter -n 80 (look for a Traceback / ImportError), then systemctl restart dsiprouter.'
+      - alert: AdminWebRestarting
+        expr: increase(callpipe_gui_unit_restarts{tier="prod"}[30m]) > 2
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: admin web crash-looping'
+          description: 'systemd restarted {{ $labels.unit }} more than twice in 30 min. Runbook: journalctl -u dsiprouter -n 200 for the traceback; MemoryMax kills show as "oom-kill" in journalctl -k.'
+      - alert: AdminWebMemoryHigh
+        expr: callpipe_gui_unit_memory_bytes{tier="prod"} / callpipe_gui_unit_memory_max_bytes{tier="prod"} > 0.9
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: admin web near its memory cap'
+          description: 'Over 90% of MemoryMax; systemd kills the GUI at the cap. Calls are not affected.'
+
+  - name: stir_cert
+    rules:
+      - alert: StirCertUrlFailing
+        expr: callpipe_stir_cert_url_up{tier="prod"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: 'STIR cert URL unreachable or invalid (from {{ $labels.sip_host }})'
+          description: 'Carriers fetch {{ $labels.url }} (x5u) to verify our signed calls; while it fails they may treat them as unverified. HTTP status: callpipe_stir_cert_http_status. Runbook: journalctl -u callpipe-health -n 5 | grep stir_cert; curl -sv {{ $labels.url }}/ | openssl x509 -noout -enddate'
+      - alert: StirCertKeyMismatch
+        expr: callpipe_stir_cert_key_match{tier="prod"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: STIR cert does not match signing key'
+          description: 'The cert served at {{ $labels.url }} is not for the key Kamailio signs with (kamcmd cfg.get stir_shaken stir_shaken_key_path): every signed call fails verification.'
+      - alert: StirCertExpiringSoon
+        expr: (callpipe_stir_cert_expiry_timestamp_seconds{tier="prod"} - time()) / 86400 < 21
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: 'STIR cert expires in {{ $value | humanize }} days'
+          description: 'Leaf served at {{ $labels.url }}. Renew with the STI-CA and replace the file behind that URL and the signing key together.'

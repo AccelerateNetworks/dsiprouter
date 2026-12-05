@@ -2,4 +2,7 @@
 # The textfile is served by nginx (callpipe-metrics-nginx.conf) at /metrics/health.
 # --require-replication on hosts that receive replication (lcr, sbc).
 # --ignore-units: services already known to be failed (still exported, ignored=1).
+# gui/gui_unit (admin web) and stir_cert run by default: --gui-unit, --gui-socket,
+# --stir-cert-url/--stir-key (default: read from kamcmd cfg.get stir_shaken),
+# --stir-interval (seconds a good cert probe is reused). Skip with --skip stir_cert.
 HEALTH_ARGS="--textfile-dir /var/lib/dsiprouter/metrics --require-replication --ignore-units "

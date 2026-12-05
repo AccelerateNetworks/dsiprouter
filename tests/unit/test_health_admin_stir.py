@@ -1,0 +1,362 @@
+"""sip_health_check.py: management website (gui, gui_unit) kept apart from SIP,
+and the STIR/SHAKEN certificate URL check (stir_cert).
+
+2026-12-05: the GUI's single bjoern worker sat on 60-90 s enhanced-CDR
+queries, the 5 s login GET timed out, and the generic critical rule paged
+"health check gui failing" as if SIP were down. Calls were unaffected."""
+import contextlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+
+from _helpers import REPO
+
+spec = importlib.util.spec_from_file_location('sip_health_check', os.path.join(REPO, 'scripts', 'sip_health_check.py'))
+hc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hc)
+MON = os.path.join(REPO, 'resources', 'monitoring')
+
+
+class GuiArgs:
+    timeout = 0.5
+    gui_marker = ''
+    gui_unit = 'dsiprouter.service'
+    gui_socket = '/run/dsiprouter/dsiprouter.sock'
+
+
+def http_server(status=200, delay=0.0):
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(delay)
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(b'<title>login</title>')
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class AdminWeb(unittest.TestCase):
+
+    def run_gui(self, url):
+        a = GuiArgs()
+        a.gui_url = url
+        m = hc.Metrics()
+        ok, msg = hc.check_gui(a, m)
+        return ok, msg, m.render()
+
+    def test_up(self):
+        srv = http_server()
+        try:
+            ok, _, out = self.run_gui(f'http://127.0.0.1:{srv.server_port}/login')
+        finally:
+            srv.shutdown()
+        self.assertTrue(ok)
+        self.assertIn('callpipe_admin_web_up 1', out)
+        self.assertNotIn('callpipe_admin_web_failure', out)
+
+    def test_busy_worker_is_timeout(self):
+        """What happened on 2026-12-05: nginx accepts, the GUI never answers."""
+        srv = http_server(delay=2)
+        try:
+            ok, msg, out = self.run_gui(f'http://127.0.0.1:{srv.server_port}/login')
+        finally:
+            srv.shutdown()
+        self.assertFalse(ok)
+        self.assertIn('callpipe_admin_web_up 0', out)
+        self.assertIn('callpipe_admin_web_failure{reason="timeout"} 1', out)
+
+    def test_gui_process_down_is_bad_gateway(self):
+        srv = http_server(status=502)
+        try:
+            ok, _, out = self.run_gui(f'http://127.0.0.1:{srv.server_port}/login')
+        finally:
+            srv.shutdown()
+        self.assertFalse(ok)
+        self.assertIn('callpipe_admin_web_failure{reason="bad_gateway"} 1', out)
+        self.assertIn('callpipe_gui_http_status 502', out)
+
+    def test_nothing_listening_is_refused(self):
+        s = socket.socket()
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+        s.close()
+        ok, _, out = self.run_gui(f'http://127.0.0.1:{port}/login')
+        self.assertFalse(ok)
+        self.assertIn('callpipe_admin_web_failure{reason="refused"} 1', out)
+
+    def test_reason_labels(self):
+        self.assertEqual(hc.gui_failure_reason(code=504), 'bad_gateway')
+        self.assertEqual(hc.gui_failure_reason(code=403), 'http_403')
+        self.assertEqual(hc.gui_failure_reason(TimeoutError('The read operation timed out')), 'timeout')
+        self.assertEqual(hc.gui_failure_reason(OSError('something else')), 'error')
+
+
+SS_UNIX = ('u_str LISTEN 3      1024   /run/dsiprouter/dsiprouter.sock 72583 * 0\n'
+           'u_str LISTEN 0      4096   /run/other.sock 1 * 0\n')
+SHOW_OK = ('ActiveState=active\nSubState=running\nNRestarts=2\nMemoryCurrent=591568896\n'
+           'MemoryMax=1610612736\nExecMainStartTimestamp=@1700000000\n')
+
+
+class GuiUnit(unittest.TestCase):
+
+    def fake_run(self, show, ss):
+        def run(cmd, timeout=10, inp=None):
+            if cmd[0] == 'systemctl':
+                return 0, show, ''
+            if cmd[0] == 'ss':
+                return 0, ss, ''
+            raise AssertionError(cmd)
+        return run
+
+    def check(self, show, ss):
+        m = hc.Metrics()
+        with unittest.mock.patch.object(hc, 'run', self.fake_run(show, ss)):
+            ok, msg = hc.check_gui_unit(GuiArgs(), m)
+        return ok, msg, m.render()
+
+    def test_backlog_parsed(self):
+        self.assertEqual(hc.parse_unix_listen_backlog(SS_UNIX, '/run/dsiprouter/dsiprouter.sock'), 3)
+        self.assertIsNone(hc.parse_unix_listen_backlog(SS_UNIX, '/run/missing.sock'))
+
+    def test_active_with_backlog(self):
+        ok, msg, out = self.check(SHOW_OK, SS_UNIX)
+        self.assertTrue(ok, msg)       # a backlog alone is a symptom for the rules, not a failed check
+        self.assertIn('callpipe_gui_unit_active{unit="dsiprouter.service"} 1', out)
+        self.assertIn('callpipe_gui_unit_restarts{unit="dsiprouter.service"} 2', out)
+        self.assertIn('callpipe_gui_unit_memory_max_bytes{unit="dsiprouter.service"} 1610612736', out)
+        self.assertIn('callpipe_gui_unit_start_timestamp_seconds{unit="dsiprouter.service"} 1700000000', out)
+        self.assertIn('callpipe_gui_socket_backlog{unit="dsiprouter.service"} 3', out)
+
+    def test_memory_max_infinity_skipped(self):
+        _, _, out = self.check(SHOW_OK.replace('MemoryMax=1610612736', 'MemoryMax=infinity'), SS_UNIX)
+        self.assertNotIn('callpipe_gui_unit_memory_max_bytes', out)
+
+    def test_unit_failed(self):
+        ok, msg, out = self.check(SHOW_OK.replace('ActiveState=active', 'ActiveState=failed'), SS_UNIX)
+        self.assertFalse(ok)
+        self.assertIn('failed', msg)
+        self.assertIn('callpipe_gui_unit_active{unit="dsiprouter.service"} 0', out)
+
+    def test_active_but_no_socket_is_dead_worker(self):
+        ok, msg, out = self.check(SHOW_OK, 'u_str LISTEN 0 4096 /run/other.sock 1 * 0\n')
+        self.assertFalse(ok)
+        self.assertIn('dead worker', msg)
+        self.assertIn('callpipe_gui_socket_listening{unit="dsiprouter.service"} 0', out)
+
+
+@unittest.skipUnless(shutil.which('openssl'), 'openssl not installed')
+class StirCert(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp()
+
+        def make(name, *extra):
+            key, crt = os.path.join(cls.d, name + '.key'), os.path.join(cls.d, name + '.crt')
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                            '-nodes', '-keyout', key, '-out', crt, '-subj', '/CN=test ' + name, *extra],
+                           check=True, capture_output=True)
+            return key, open(crt).read()
+        cls.key, cls.pem = make('leaf', '-days', '30')
+        cls.other_key, _ = make('other', '-days', '30')
+        try:
+            _, cls.expired_pem = make('old', '-not_before', '20200101000000Z', '-not_after', '20200102000000Z')
+        except subprocess.CalledProcessError:
+            cls.expired_pem = None
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.d)
+
+    def probe(self, body, status=200, key=''):
+        with unittest.mock.patch.object(hc, 'fetch_stir_cert', return_value=(status, body, 0.1)):
+            return hc.probe_stir_cert('https://cert.example.net', key, 1.0)
+
+    def test_good_chain_matching_key(self):
+        r = self.probe(self.pem + self.pem, key=self.key)
+        self.assertTrue(r['ok'], r['error'])
+        self.assertEqual(r['chain'], 2)
+        self.assertTrue(r['key_match'])
+        self.assertGreater(r['not_after'], time.time() + 20 * 86400)
+
+    def test_key_mismatch_fails(self):
+        r = self.probe(self.pem, key=self.other_key)
+        self.assertFalse(r['ok'])
+        self.assertFalse(r['key_match'])
+        self.assertIn('signing key', r['error'])
+
+    def test_http_error_and_garbage(self):
+        self.assertIn('HTTP 404', self.probe('', status=404)['error'])
+        self.assertIn('no PEM', self.probe('<html>hello</html>')['error'])
+        bad = '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n'
+        self.assertIn('does not parse', self.probe(bad)['error'])
+
+    def test_unreachable(self):
+        with unittest.mock.patch.object(hc, 'fetch_stir_cert', side_effect=OSError('Name or service not known')):
+            r = hc.probe_stir_cert('https://cert.example.net', '', 1.0)
+        self.assertFalse(r['ok'])
+        self.assertEqual(r['status'], 0)
+
+    def test_expired_leaf(self):
+        if not self.expired_pem:
+            self.skipTest('openssl too old for -not_after')
+        r = self.probe(self.expired_pem)
+        self.assertFalse(r['ok'])
+        self.assertIn('expired', r['error'])
+
+    def test_probe_sends_its_own_user_agent_and_verifies_tls(self):
+        seen = {}
+
+        class Resp:
+            status = 200
+
+            def read(self, n):
+                return b''
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout, context):
+            seen['ua'] = req.get_header('User-agent')
+            seen['verify'] = context.verify_mode
+            return Resp()
+        import ssl
+        with unittest.mock.patch.object(hc.urllib.request, 'urlopen', urlopen):
+            hc.fetch_stir_cert('https://cert.example.net', 1)
+        self.assertEqual(seen['ua'], hc.STIR_UA)
+        self.assertEqual(seen['verify'], ssl.CERT_REQUIRED)
+
+
+class StirCheck(unittest.TestCase):
+
+    class A:
+        kamcmd = 'kamcmd'
+        timeout = 1.0
+        stir_cert_url = ''
+        stir_key = ''
+        stir_interval = 300
+
+    def cfg(self, values):
+        def run(cmd, timeout=10, inp=None):
+            v = values.get(cmd[-1])
+            return (0, v + '\n', '') if v is not None else (1, '', 'error')
+        return unittest.mock.patch.object(hc, 'run', run)
+
+    def test_disabled_signing_passes(self):
+        a = self.A()
+        a.stir_state_file = ''
+        with self.cfg({'stir_shaken_enabled': '0'}):
+            self.assertEqual(hc.check_stir_cert(a, hc.Metrics()), (True, 'STIR/SHAKEN signing disabled'))
+
+    def test_url_from_kamailio_cfg_and_success_cached(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self.A()
+            a.stir_state_file = os.path.join(d, 'stir.json')
+            good = {'url': 'https://cert.example.net', 'ok': True, 'status': 200, 'chain': 2,
+                    'not_after': int(time.time()) + 90 * 86400, 'key_match': True, 'seconds': 0.2, 'error': ''}
+            probe = unittest.mock.Mock(return_value=dict(good))
+            cfg = {'stir_shaken_enabled': '1', 'stir_shaken_cert_url': 'https://cert.example.net',
+                   'stir_shaken_key_path': '/k.pem'}
+            with self.cfg(cfg), unittest.mock.patch.object(hc, 'probe_stir_cert', probe):
+                m1, m2 = hc.Metrics(), hc.Metrics()
+                ok1, _ = hc.check_stir_cert(a, m1)
+                ok2, msg2 = hc.check_stir_cert(a, m2)
+            self.assertTrue(ok1 and ok2)
+            probe.assert_called_once_with('https://cert.example.net', '/k.pem', 1.0)
+            self.assertIn('(cached)', msg2)
+            out = m2.render()
+            self.assertIn('callpipe_stir_cert_url_up{url="https://cert.example.net"} 1', out)
+            self.assertIn('callpipe_stir_cert_key_match{url="https://cert.example.net"} 1', out)
+
+    def test_failure_is_never_cached(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'stir.json')
+            with open(p, 'w') as f:
+                json.dump({'url': 'u', 'ok': False, 'probed_at': time.time()}, f)
+            self.assertIsNone(hc.load_stir_cache(p, 'u', 300, time.time()))
+            with open(p, 'w') as f:
+                json.dump({'url': 'u', 'ok': True, 'probed_at': time.time() - 301}, f)
+            self.assertIsNone(hc.load_stir_cache(p, 'u', 300, time.time()))
+            self.assertIsNone(hc.load_stir_cache(p, 'other', 300, time.time()))
+
+    def test_failure_exports_down(self):
+        a = self.A()
+        a.stir_state_file = ''
+        a.stir_cert_url = 'https://cert.example.net'
+        bad = {'url': a.stir_cert_url, 'ok': False, 'status': 0, 'chain': 0, 'not_after': None,
+               'key_match': None, 'seconds': None, 'error': 'GET: timed out'}
+        with self.cfg({'stir_shaken_enabled': '1'}), \
+                unittest.mock.patch.object(hc, 'probe_stir_cert', return_value=bad):
+            m = hc.Metrics()
+            ok, msg = hc.check_stir_cert(a, m)
+        self.assertFalse(ok)
+        self.assertIn('callpipe_stir_cert_url_up{url="https://cert.example.net"} 0', m.render())
+
+
+class Wiring(unittest.TestCase):
+
+    def test_new_checks_registered_and_skippable(self):
+        names = [n for n, _ in hc.CHECKS]
+        for n in ('gui', 'gui_unit', 'stir_cert', 'sip_options'):
+            self.assertIn(n, names)
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hc.main(['--stdout', '--skip', ','.join(names)]), 0)
+
+    def rules(self):
+        return open(os.path.join(MON, 'prometheus-sip-health-alerts.yml')).read()
+
+    def test_generic_sip_rule_excludes_non_sip_checks(self):
+        t = self.rules()
+        block = t[t.index('alert: SipHealthCheckFailing\n'):]
+        block = block[:block.index('- alert:', 1)]
+        self.assertIn('check!~"gui|gui_unit|stir_cert|sip_options"', block)
+        self.assertIn('severity: critical', block)
+
+    def test_admin_web_is_not_critical(self):
+        t = self.rules()
+        for name in ('AdminWebDown', 'AdminWebBusy', 'AdminWebServiceDown', 'AdminWebRestarting'):
+            block = t[t.index(f'alert: {name}\n'):]
+            block = block[:block.index('- alert:', 1)] if '- alert:' in block[1:] else block
+            self.assertIn('severity: warning', block, name)
+            self.assertIn('admin web', block, name)
+
+    def test_stir_rules_and_short_summaries(self):
+        t = self.rules()
+        self.assertIn("summary: 'STIR cert URL unreachable", t)
+        self.assertIn("summary: '{{ $labels.sip_host }}: SIP OPTIONS failing'", t)
+        self.assertIn("summary: '{{ $labels.sip_host }}: admin web down'", t)
+        block = t[t.index('alert: StirCertUrlFailing\n'):]
+        self.assertIn('severity: critical', block[:block.index('- alert:', 1)])
+        import re
+        for line in t.splitlines():
+            if line.strip().startswith('summary:'):
+                rendered = re.sub(r'\{\{.*?\}\}', 'xxxx', line.strip()[len('summary:'):].strip(" '"))
+                self.assertLess(len(rendered), 60, line)
+
+    def test_every_alerted_metric_is_emitted(self):
+        import re
+        src = open(os.path.join(REPO, 'scripts', 'sip_health_check.py')).read()
+        for name in set(re.findall(r'callpipe_[a-z_]+', self.rules())):
+            self.assertIn(f"'{name}'", src, name)
+
+
+if __name__ == '__main__':
+    unittest.main()
