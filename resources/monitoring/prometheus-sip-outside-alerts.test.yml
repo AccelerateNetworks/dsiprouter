@@ -1,0 +1,24 @@
+rule_files:
+  - prometheus-sip-outside-alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'callpipe_sip_outside_up{instance="monitoring:9100",sip_host="lcr",tier="prod",proto="udp"}'
+        values: '1 1 0x10'
+      - series: 'callpipe_sip_outside_up{instance="monitoring:9100",sip_host="sbc",tier="prod",proto="udp"}'
+        values: '1x12'
+      - series: 'callpipe_sip_outside_last_run_timestamp_seconds{instance="monitoring:9100"}'
+        values: '0+60x12'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SipUnreachableFromOutside
+      - eval_time: 8m
+        alertname: SipUnreachableFromOutside
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: 'monitoring:9100', sip_host: lcr, tier: prod, proto: udp}
+            exp_annotations:
+              summary: 'lcr: no SIP reply from outside over udp'
+              description: 'SIP OPTIONS from the monitoring server to lcr over udp got no final reply in 3 consecutive runs (2 tries each). Carriers and customers may not reach it either: check Kamailio, the firewall and the network path.'
+      - eval_time: 10m
+        alertname: SipOutsideProbeStale

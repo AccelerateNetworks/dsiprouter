@@ -1,0 +1,11 @@
+# /etc/systemd/system/sip-outside-probe.timer (on the monitoring server)
+[Unit]
+Description=Probe the SIP hosts from outside every 2 minutes
+
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

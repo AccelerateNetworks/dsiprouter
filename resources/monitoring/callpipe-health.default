@@ -11,4 +11,4 @@
 # StirSigningDisabled pages when it is yes and stir_shaken_enabled is 0.
 # --gui-db-user: the GUI's own MariaDB account (resources/systemd/create-gui-db-user.sh)
 # for the gui_db check; leave it out where the GUI still shares KAM_DB_USER.
-HEALTH_ARGS="--textfile-dir /var/lib/dsiprouter/metrics --require-replication --stir-signing-expected yes --gui-db-user dsip_gui"
+HEALTH_ARGS="--skip sip_options --textfile-dir /var/lib/dsiprouter/metrics --require-replication --stir-signing-expected yes --gui-db-user dsip_gui"

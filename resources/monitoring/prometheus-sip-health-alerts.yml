@@ -5,20 +5,13 @@
 # tier="lab" hosts (sbc3) never page.
 #
 # Three groups, so a management-website problem never reads as a SIP outage:
-#   sip_health  the call path (Kamailio, dispatcher, RTPEngine, DB, OPTIONS): critical
+#   sip_health  the call path (Kamailio, dispatcher, RTPEngine, DB): critical
 #   admin_web   the dSIPRouter GUI on :5000 (checks gui, gui_unit): warning, calls unaffected
 #   stir_cert   the x5u certificate URL remote carriers fetch to verify our calls: critical
 # Summaries stay short ("lcr: admin web down"); the runbook goes in the description.
 groups:
   - name: sip_health
     rules:
-      - alert: SipOptionsFailing
-        expr: callpipe_health_check_ok{tier="prod", check="sip_options"} == 0
-        for: 3m
-        labels: {severity: critical}
-        annotations:
-          summary: '{{ $labels.sip_host }}: SIP OPTIONS failing'
-          description: 'A Kamailio socket stopped answering OPTIONS; callpipe_sip_listener_up == 0 names it. Runbook: python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout --skip gui,gui_unit,stir_cert'
       # systemd: a failed GUI unit (dsiprouter.service) alone is admin web
       # (AdminWebServiceDown, warning), not a page; any other failed unit pages.
       - alert: SipHealthCheckFailing

@@ -1,0 +1,11 @@
+# /etc/systemd/system/sip-outside-probe.service (on the monitoring server)
+[Unit]
+Description=SIP OPTIONS to the SIP hosts from outside their network
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/sip-outside-probe
+ExecStart=/usr/bin/python3 -I /usr/local/bin/sip_outside_probe.py $PROBE_ARGS
+SuccessExitStatus=1
+TimeoutStartSec=60

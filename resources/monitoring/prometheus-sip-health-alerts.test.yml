@@ -60,13 +60,6 @@ tests:
               summary: 'lcr: admin web down'
               description: 'dSIPRouter admin web (:5000) not answering its login page; calls are not affected. callpipe_admin_web_failure reason: timeout = the single GUI worker is busy (see AdminWebBusy), bad_gateway = GUI process down, refused = nginx down. Runbook: systemctl status dsiprouter; journalctl -u dsiprouter -n 50'
       - eval_time: 12m
-        alertname: SipOptionsFailing
-        exp_alerts:
-          - exp_labels: {severity: critical, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod, check: sip_options}
-            exp_annotations:
-              summary: 'sbc: SIP OPTIONS failing'
-              description: 'A Kamailio socket stopped answering OPTIONS; callpipe_sip_listener_up == 0 names it. Runbook: python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout --skip gui,gui_unit,stir_cert'
-      - eval_time: 12m
         alertname: StirCertUrlFailing
         exp_alerts:
           - exp_labels: {severity: critical, instance: 'sbc.example.net:9105', sip_host: sbc, tier: prod, url: 'https://cert.example.net'}

@@ -1,0 +1,2 @@
+# /etc/default/sip-outside-probe (on the monitoring server)
+PROBE_ARGS="--out /var/lib/prometheus/node-exporter/sip_outside.prom --target lcr=lcr.callpipe.com:5060:prod --target sbc=sbc.callpipe.com:5060:prod"

@@ -1,0 +1,31 @@
+groups:
+  - name: sip_outside
+    rules:
+      - alert: SipUnreachableFromOutside
+        expr: callpipe_sip_outside_up{tier="prod"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: no SIP reply from outside over {{ $labels.proto }}'
+          description: 'SIP OPTIONS from the monitoring server to {{ $labels.sip_host }} over {{ $labels.proto }} got no final reply in 3 consecutive runs (2 tries each). Carriers and customers may not reach it either: check Kamailio, the firewall and the network path.'
+      - alert: SipSlowFromOutside
+        expr: callpipe_sip_outside_rtt_seconds{tier="prod"} > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: SIP replies from outside take {{ $value | humanizeDuration }} over {{ $labels.proto }}'
+          description: 'OPTIONS round trip from the monitoring server stayed above 1 s for 10 minutes.'
+      - alert: SipOutsideProbeStale
+        expr: time() - callpipe_sip_outside_last_run_timestamp_seconds > 600
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'outside SIP probe has not run for {{ $value | humanizeDuration }}'
+          description: 'sip-outside-probe.timer on the monitoring server is not writing sip_outside.prom: systemctl status sip-outside-probe.service'
+      - alert: SipOutsideProbeMissing
+        expr: absent(callpipe_sip_outside_last_run_timestamp_seconds)
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: 'outside SIP probe metrics are missing'
+          description: 'No callpipe_sip_outside_* metrics: the probe never ran or node_exporter on the monitoring server is not scraped.'
