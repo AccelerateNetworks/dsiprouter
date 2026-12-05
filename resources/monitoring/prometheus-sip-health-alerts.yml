@@ -20,7 +20,7 @@ groups:
           summary: '{{ $labels.sip_host }}: SIP OPTIONS failing'
           description: 'A Kamailio socket stopped answering OPTIONS; callpipe_sip_listener_up == 0 names it. Runbook: python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout --skip gui,gui_unit,stir_cert'
       - alert: SipHealthCheckFailing
-        expr: callpipe_health_check_ok{tier="prod", check!~"gui|gui_unit|stir_cert|sip_options"} == 0
+        expr: callpipe_health_check_ok{tier="prod", check!~"gui|gui_unit|gui_db|stir_cert|sip_options"} == 0
         for: 3m
         labels: {severity: critical}
         annotations:
@@ -113,6 +113,12 @@ groups:
         annotations:
           summary: '{{ $labels.sip_host }}: admin web crash-looping'
           description: 'systemd restarted {{ $labels.unit }} more than twice in 30 min. Runbook: journalctl -u dsiprouter -n 200 for the traceback; MemoryMax kills show as "oom-kill" in journalctl -k.'
+      - alert: AdminWebSlowQuery
+        expr: callpipe_gui_db_longest_query_seconds{tier="prod"} > 45
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: admin web DB query over 45s'
+          description: 'A statement under the GUI account ({{ $labels.user }}) has run {{ $value }}s; the single GUI worker waits on it. Runbook: mysql -e "SELECT ID, TIME, LEFT(INFO, 200) FROM information_schema.PROCESSLIST WHERE USER = ''{{ $labels.user }}''"; KILL QUERY <ID> if needed. Calls are not affected.'
       - alert: AdminWebMemoryHigh
         expr: callpipe_gui_unit_memory_bytes{tier="prod"} / callpipe_gui_unit_memory_max_bytes{tier="prod"} > 0.9
         for: 10m

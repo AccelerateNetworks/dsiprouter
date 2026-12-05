@@ -13,6 +13,8 @@ Checks (stdlib only, read-only against the local host):
              This is the management website, NOT the call path: it exports
              callpipe_admin_web_up and a failure reason (timeout = the single
              bjoern worker is busy, refused/bad_gateway = GUI process down)
+  gui_db     connections and longest running statement of the GUI's own
+             MariaDB account (--gui-db-user) from the processlist
   gui_unit   systemd state of the GUI unit (active, restarts, memory vs
              MemoryMax) and the accept backlog on its unix socket: bjoern
              serves one request at a time, so a backlog means requests are
@@ -476,6 +478,31 @@ def check_gui_unit(args, m):
     m.add('callpipe_gui_socket_backlog', backlog, lab,
           'Connections waiting for the single GUI worker (>0: stuck behind a long request)')
     return True, f"active, {p.get('NRestarts', '?')} restarts, backlog {backlog}"
+
+
+def check_gui_db(args, m):
+    """The GUI's own MariaDB account (resources/systemd/create-gui-db-user.sh):
+    its connections and its longest-running statement, from the processlist.
+    Kamailio uses another account, so this is GUI load only."""
+    if not args.gui_db_user:
+        return True, 'no --gui-db-user (GUI shares the Kamailio account)'
+    if not re.match(r'^[A-Za-z0-9_]{1,32}$', args.gui_db_user):
+        return False, 'bad --gui-db-user'
+    sql = ("SELECT COUNT(*), COALESCE(MAX(IF(COMMAND = 'Query', TIME_MS, 0)), 0) / 1000 "
+           f"FROM information_schema.PROCESSLIST WHERE USER = '{args.gui_db_user}'")
+    try:
+        rc, out, err = run(mysql_cmd(args, sql))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'mysql client failed: {e}'
+    f = out.split()
+    if rc != 0 or len(f) != 2:
+        return False, 'processlist query failed: ' + err.strip()[:120]
+    conns, longest = int(f[0]), float(f[1])
+    lab = {'user': args.gui_db_user}
+    m.add('callpipe_gui_db_connections', conns, lab, "Connections open under the GUI's own DB account")
+    m.add('callpipe_gui_db_longest_query_seconds', round(longest, 3), lab,
+          "Longest statement now running under the GUI's DB account (0 = none)")
+    return True, f'{conns} connection(s), longest query {longest:.1f}s'
 
 
 # --------------------------------------------------------------- stir cert
@@ -1052,7 +1079,8 @@ def check_synthetic(args, m):
 
 CHECKS = [('kamailio', check_kamailio), ('dispatcher', check_dispatcher), ('rtpengine', check_rtpengine),
           ('mariadb', check_mariadb), ('replication', check_replication), ('gui', check_gui),
-          ('gui_unit', check_gui_unit), ('sip_options', check_sip), ('systemd', check_systemd),
+          ('gui_unit', check_gui_unit), ('gui_db', check_gui_db), ('sip_options', check_sip),
+          ('systemd', check_systemd),
           ('stir_cert', check_stir_cert)]
 
 
@@ -1076,6 +1104,7 @@ def parser():
     p.add_argument('--gui-marker', default='', help='text that must appear on the GUI page')
     p.add_argument('--gui-unit', default='dsiprouter.service')
     p.add_argument('--gui-socket', default='/run/dsiprouter/dsiprouter.sock', help='unix socket bjoern listens on')
+    p.add_argument('--gui-db-user', default='', help="the GUI's own MariaDB account, for gui_db")
     p.add_argument('--stir-cert-url', default='', help='x5u base URL (default: kamcmd cfg.get stir_shaken)')
     p.add_argument('--stir-key', default='', help='STIR signing key to match (default: kamcmd cfg.get stir_shaken)')
     p.add_argument('--stir-interval', type=int, default=300, help='seconds a good STIR cert probe is reused')

@@ -16,6 +16,8 @@ tests:
         values: '2 3 3 4 2 0 0 0'
       - series: 'callpipe_stir_signing_expected{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
         values: '1x15'
+      - series: 'callpipe_gui_db_longest_query_seconds{instance="lcr.example.net:9105",sip_host="lcr",tier="prod",user="dsip_gui"}'
+        values: '62 87 0 0 0 0 0 0'
       - series: 'callpipe_stir_signing_enabled{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
         values: '1x15'
       - series: 'callpipe_health_check_ok{check="sip_options",instance="sbc.example.net:9105",sip_host="sbc",tier="prod"}'
@@ -39,6 +41,16 @@ tests:
               description: 'Requests queued behind the single bjoern worker for 3+ min. Enhanced-CDR reports are capped by ENHANCED_CDR_DB_BUDGET_SEC (settings.py); journalctl -u dsiprouter shows which endpoint. Calls are not affected.'
       - eval_time: 7m
         alertname: AdminWebDown
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: AdminWebSlowQuery
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: 'lcr.example.net:9105', sip_host: lcr, tier: prod, user: dsip_gui}
+            exp_annotations:
+              summary: 'lcr: admin web DB query over 45s'
+              description: 'A statement under the GUI account (dsip_gui) has run 87s; the single GUI worker waits on it. Runbook: mysql -e "SELECT ID, TIME, LEFT(INFO, 200) FROM information_schema.PROCESSLIST WHERE USER = ''dsip_gui''"; KILL QUERY <ID> if needed. Calls are not affected.'
+      - eval_time: 3m
+        alertname: AdminWebSlowQuery
         exp_alerts: []
       - eval_time: 4m
         alertname: AdminWebDown

@@ -16,6 +16,8 @@ from shared import IO, debugException, dictToStrFields, rowToDict, objToDict
 from util.networking import safeUriToHost, safeFormatSipUri, encodeSipUser
 from util.security import AES_CTR
 from util.audit import installActorHooks
+from util.gui_db_account import guiDbCredentials
+from urllib.parse import quote_plus
 
 # DB specific settings
 UnsignedInt = Integer()
@@ -601,6 +603,9 @@ def createDBURI(db_driver=None, db_type=None, db_user=None, db_pass=None, db_hos
     :return:    list of DB URI connection strings
     """
     uri_list = []
+    # the GUI service's own account (util/gui_db_account.py), tried first;
+    # only when the caller did not ask for specific credentials
+    gui_creds = guiDbCredentials() if db_user is None and db_pass is None else None
 
     # URI is built from the following by order of precedence:
     # 1: function arguments
@@ -629,6 +634,12 @@ def createDBURI(db_driver=None, db_type=None, db_user=None, db_pass=None, db_hos
         db_driver = '+{}'.format(db_driver)
     # string template
     db_uri_str = db_type + db_driver + "://" + db_user + ":" + db_pass + "@" + "{host}" + ":" + db_port + "/" + db_name + "?charset=" + db_charset
+    if gui_creds:
+        gui_uri_str = (db_type + db_driver + "://" + quote_plus(gui_creds[0]) + ":" + quote_plus(gui_creds[1])
+                       + "@{host}:" + db_port + "/" + db_name + "?charset=" + db_charset)
+        hosts = db_host if isinstance(db_host, list) else [db_host]
+        # KAM_DB_USER URIs follow as the fallback (createValidEngine tries in order)
+        uri_list.extend(gui_uri_str.format(host=h) for h in hosts)
     # for cluster of DB add all hosts
     if isinstance(db_host, list):
         for host in db_host:
@@ -661,7 +672,7 @@ def createValidEngine(uri_list):
 
     errors = []
 
-    for conn_uri in uri_list:
+    for idx, conn_uri in enumerate(uri_list):
         try:
             db_engine = create_engine(conn_uri,
                 echo=settings.DEBUG,
@@ -672,6 +683,10 @@ def createValidEngine(uri_list):
                 connect_args={"connect_timeout": 5})
             # test connection
             _ = db_engine.connect()
+            if idx > 0:
+                # never the URI itself: it carries the password
+                IO.printwarn('database: connected as {} after {} failed connection attempt(s)'.format(
+                    db_engine.url.username, idx))
             # conn good return it
             return db_engine
         except Exception as ex:

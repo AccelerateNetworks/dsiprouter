@@ -367,11 +367,42 @@ class StirCheck(unittest.TestCase):
         self.assertIn('callpipe_stir_cert_url_up{url="https://cert.example.net"} 0', m.render())
 
 
+class GuiDb(unittest.TestCase):
+
+    class A:
+        mysql = 'mysql'
+        mysql_defaults_file = ''
+        gui_db_user = 'dsip_gui'
+
+    def test_metrics_from_processlist(self):
+        seen = {}
+
+        def run(cmd, timeout=10, inp=None):
+            seen['sql'] = cmd[-1]
+            return 0, '3\t87.250\n', ''
+        m = hc.Metrics()
+        with unittest.mock.patch.object(hc, 'run', run):
+            ok, msg = hc.check_gui_db(self.A(), m)
+        self.assertTrue(ok, msg)
+        self.assertIn("USER = 'dsip_gui'", seen['sql'])
+        self.assertIn("COMMAND = 'Query'", seen['sql'])
+        out = m.render()
+        self.assertIn('callpipe_gui_db_connections{user="dsip_gui"} 3', out)
+        self.assertIn('callpipe_gui_db_longest_query_seconds{user="dsip_gui"} 87.25', out)
+
+    def test_not_configured_and_bad_name(self):
+        a = self.A()
+        a.gui_db_user = ''
+        self.assertTrue(hc.check_gui_db(a, hc.Metrics())[0])
+        a.gui_db_user = "x' OR 1=1 -- "
+        self.assertFalse(hc.check_gui_db(a, hc.Metrics())[0])
+
+
 class Wiring(unittest.TestCase):
 
     def test_new_checks_registered_and_skippable(self):
         names = [n for n, _ in hc.CHECKS]
-        for n in ('gui', 'gui_unit', 'stir_cert', 'sip_options'):
+        for n in ('gui', 'gui_unit', 'gui_db', 'stir_cert', 'sip_options'):
             self.assertIn(n, names)
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(hc.main(['--stdout', '--skip', ','.join(names)]), 0)
@@ -383,12 +414,12 @@ class Wiring(unittest.TestCase):
         t = self.rules()
         block = t[t.index('alert: SipHealthCheckFailing\n'):]
         block = block[:block.index('- alert:', 1)]
-        self.assertIn('check!~"gui|gui_unit|stir_cert|sip_options"', block)
+        self.assertIn('check!~"gui|gui_unit|gui_db|stir_cert|sip_options"', block)
         self.assertIn('severity: critical', block)
 
     def test_admin_web_is_not_critical(self):
         t = self.rules()
-        for name in ('AdminWebDown', 'AdminWebBusy', 'AdminWebServiceDown', 'AdminWebRestarting'):
+        for name in ('AdminWebDown', 'AdminWebBusy', 'AdminWebServiceDown', 'AdminWebRestarting', 'AdminWebSlowQuery'):
             block = t[t.index(f'alert: {name}\n'):]
             block = block[:block.index('- alert:', 1)] if '- alert:' in block[1:] else block
             self.assertIn('severity: warning', block, name)
