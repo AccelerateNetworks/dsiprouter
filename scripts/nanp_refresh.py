@@ -25,10 +25,14 @@ Options: --dry-run (download, validate and print the summary only).
 import argparse
 import csv
 import io
+import shutil
 import subprocess
 import sys
 import urllib.request
 import zipfile
+
+# cron's PATH has no /usr/sbin, where kamcmd lives
+KAMCMD = shutil.which('kamcmd') or '/usr/sbin/kamcmd'
 
 NPA_URL = 'https://reports.nanpa.com/public/npa_report.csv'
 NXX_URL = 'https://reports.nanpa.com/public/CoCodeAssignment_Utilized_AllStates_Public.zip'
@@ -163,7 +167,7 @@ def main():
     if args.dry_run or (old and not changed):
         return 0
     store(rows)
-    subprocess.run(['kamcmd', 'htable.reload', 'nanp'], capture_output=True)
+    subprocess.run([KAMCMD, 'htable.reload', 'nanp'], capture_output=True)
     return 0
 
 

@@ -51,6 +51,7 @@ import json
 import os
 import re
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,9 @@ import time
 import urllib.request
 import zipfile
 from datetime import datetime, timedelta
+
+# cron's PATH has no /usr/sbin, where kamcmd lives
+KAMCMD = shutil.which('kamcmd') or '/usr/sbin/kamcmd'
 
 CNAC_URL = 'https://www.cnac.ca/data/COCodeStatus_ALL.zip'
 CNAC_CACHE = os.environ.get('OUTBOUND_CID_CNAC', '/var/lib/dsiprouter/cnac_cocodes.csv')
@@ -275,7 +279,7 @@ def reload_if_changed():
     changed = []
     for view, ht in (('dsip_outbound_cid_block_h', 'ocidblk'), ('dsip_outbound_cid_allow_h', 'ocidallow')):
         if old.get(view) != now[view]:
-            res = subprocess.run(['kamcmd', 'htable.reload', ht], capture_output=True, text=True)
+            res = subprocess.run([KAMCMD, 'htable.reload', ht], capture_output=True, text=True)
             if res.returncode == 0 and 'error' not in (res.stdout + res.stderr).lower():
                 changed.append(ht)
             else:
@@ -563,7 +567,7 @@ def cmd_hiya_validate(args):
 
 # ------------------------------------------------------------------ metrics
 def kamcmd_action():
-    res = subprocess.run(['kamcmd', 'cfg.get', 'outbound_cid', 'action'], capture_output=True, text=True)
+    res = subprocess.run([KAMCMD, 'cfg.get', 'outbound_cid', 'action'], capture_output=True, text=True)
     try:
         return int(res.stdout.strip())
     except ValueError:
