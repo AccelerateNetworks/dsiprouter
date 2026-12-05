@@ -621,7 +621,10 @@ def _ensure_table(db):
             fetch_ip  VARCHAR(64)  NOT NULL,
             fetch_ua  VARCHAR(255) DEFAULT NULL,
             PRIMARY KEY (id),
-            KEY idx_token_fetch_at (token, fetch_at)
+            KEY idx_token_fetch_at (token, fetch_at),
+            -- covers the fetch-IP filter list (getCdrFilterValues): DISTINCT
+            -- fetch_ip per token without reading the rows
+            KEY idx_token_fetch_ip (token, fetch_ip)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         COMMENT='Every individual STIR/SHAKEN cert fetch event; dsip_stirshaken_verification.fetch_count is recomputed from a COUNT() over this table. Surrogate id PK (not a natural key on token+fetch_at+fetch_ip) because the ingest script now tracks a byte offset per log file and never re-reads a line, so it does not need content-based dedup -- two genuinely separate same-IP requests in the same millisecond would otherwise collide.'
     """))

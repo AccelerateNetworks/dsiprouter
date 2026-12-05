@@ -172,3 +172,17 @@ class RoutesWiring(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FetchIpIndex(unittest.TestCase):
+    """(token, fetch_ip) covers the fetch-IP filter list: one index range per call."""
+
+    def test_schema_and_ensure_table_have_it(self):
+        sql = open(os.path.join(GUI, '..', 'resources', 'schema', 'fork_schema.sql')).read()
+        create = sql[sql.index('CREATE TABLE IF NOT EXISTS `dsip_stirshaken_fetches`'):]
+        create = create[:create.index(';')]
+        self.assertIn('KEY `idx_token_fetch_ip` (`token`,`fetch_ip`)', create)
+        self.assertRegex(sql, r'ALTER TABLE `dsip_stirshaken_fetches`\n  ADD INDEX IF NOT EXISTS `idx_token_fetch_ip` '
+                              r'\(`token`,`fetch_ip`\),\n  ALGORITHM=INPLACE, LOCK=NONE;')
+        src = open(ROUTES).read()
+        self.assertIn('KEY idx_token_fetch_ip (token, fetch_ip)', src)

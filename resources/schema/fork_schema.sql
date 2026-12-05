@@ -647,7 +647,8 @@ CREATE TABLE IF NOT EXISTS `dsip_stirshaken_fetches` (
   `fetch_ip` varchar(64) NOT NULL,
   `fetch_ua` text DEFAULT NULL,
   PRIMARY KEY (`id`),
-  KEY `idx_token_fetch_at` (`token`,`fetch_at`)
+  KEY `idx_token_fetch_at` (`token`,`fetch_at`),
+  KEY `idx_token_fetch_ip` (`token`,`fetch_ip`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='Every individual STIR/SHAKEN cert fetch event; dsip_stirshaken_verification.fetch_count is recomputed from a COUNT() over this table. Surrogate id PK (not a natural key on token+fetch_at+fetch_ip) because the ingest script now tracks a byte offset per log file and never re-reads a line, so it does not need content-based dedup -- two genuinely separate same-IP requests in the same millisecond would otherwise collide.';
 
 CREATE TABLE IF NOT EXISTS `dsip_stirshaken_route_profile` (
@@ -1061,5 +1062,8 @@ ALTER TABLE `cdrs`
 
 ALTER TABLE `missed_calls`
   ADD INDEX IF NOT EXISTS `idx_didrep_recent` (`calltype`,`method`,`time`),
+  ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `dsip_stirshaken_fetches`
+  ADD INDEX IF NOT EXISTS `idx_token_fetch_ip` (`token`,`fetch_ip`),
   ALGORITHM=INPLACE, LOCK=NONE;
 
