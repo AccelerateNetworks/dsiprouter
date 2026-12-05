@@ -34,16 +34,28 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 [[ $ACCOUNT =~ ^[a-z0-9_]{1,32}$ && $SRC_ACCOUNT =~ ^[a-z0-9_]{1,32}$ ]] || { echo "bad account name" >&2; exit 2; }
 [[ $ACCOUNT != "$SRC_ACCOUNT" ]] || { echo "the GUI account must differ from $SRC_ACCOUNT" >&2; exit 2; }
 
-# grants of the source account, retargeted; the USAGE line (password hash) is skipped.
+# Grants of the source account, retargeted. Only object-level grants (ON
+# `db`.* / `db`.`table`) are copied: global ON *.* lines (USAGE, PROCESS, ...)
+# and PROXY lines are not, since on MariaDB they carry the source account's
+# password hash (IDENTIFIED BY PASSWORD '*...' / IDENTIFIED VIA ...), which
+# would replace this account's password. Any IDENTIFIED clause left on a kept
+# line is cut out as well. Nothing here ever prints a hash: see redact().
 # -r: raw output; batch mode otherwise doubles the backslash in `dsip\_audit`,
 # and the re-applied grant would name a different database
-GRANTS=$(mysql -N -B -r -e "SHOW GRANTS FOR '${SRC_ACCOUNT}'@'localhost'" \
-    | grep -v '^GRANT USAGE ON \*\.\* TO' \
-    | sed "s/ TO \`${SRC_ACCOUNT}\`@\`localhost\`/ TO \`${ACCOUNT}\`@\`localhost\`/")
-[[ -n $GRANTS ]] || { echo "no grants found for ${SRC_ACCOUNT}@localhost" >&2; exit 1; }
-if grep -v " TO \`${ACCOUNT}\`@\`localhost\`" <<<"$GRANTS" | grep -q .; then
-    echo "unexpected grant line, not applied:" >&2
-    grep -v " TO \`${ACCOUNT}\`@\`localhost\`" <<<"$GRANTS" >&2
+redact() { perl -pe 's/ IDENTIFIED (?:BY|VIA|WITH)\b.*?(?= REQUIRE | WITH (?:GRANT|MAX_)|$)//'; }
+OBJECT_GRANT="^GRANT .* ON \`[^\`]+\`\.(\*|\`[^\`]+\`) TO \`${SRC_ACCOUNT}\`@\`localhost\`"
+ALL_GRANTS=$(mysql -N -B -r -e "SHOW GRANTS FOR '${SRC_ACCOUNT}'@'localhost'" | redact)
+GRANTS=$(grep -E "$OBJECT_GRANT" <<<"$ALL_GRANTS" \
+    | sed "s/ TO \`${SRC_ACCOUNT}\`@\`localhost\`/ TO \`${ACCOUNT}\`@\`localhost\`/" || true)
+SKIPPED=$(grep -vE "$OBJECT_GRANT" <<<"$ALL_GRANTS" | grep -v '^GRANT USAGE ON \*\.\* TO' || true)
+[[ -n $GRANTS ]] || { echo "no object-level grants found for ${SRC_ACCOUNT}@localhost" >&2; exit 1; }
+if [[ -n $SKIPPED ]]; then
+    echo "not copied (global or proxy grants; IDENTIFIED clauses removed from this listing):" >&2
+    sed 's/^/  /' <<<"$SKIPPED" >&2
+fi
+if grep -v " TO \`${ACCOUNT}\`@\`localhost\`" <<<"$GRANTS" | grep -q . || grep -q ' IDENTIFIED ' <<<"$GRANTS"; then
+    echo "unexpected grant line (shown without any IDENTIFIED clause), nothing applied:" >&2
+    grep -v " TO \`${ACCOUNT}\`@\`localhost\`" <<<"$GRANTS" | redact >&2 || true
     exit 1
 fi
 
@@ -61,9 +73,10 @@ fi
 {
     echo "SET SESSION sql_log_bin = 0;"
     echo "CREATE USER IF NOT EXISTS '${ACCOUNT}'@'localhost' IDENTIFIED BY '$(cat "$TMP")';"
-    echo "ALTER USER '${ACCOUNT}'@'localhost' IDENTIFIED BY '$(cat "$TMP")';"
     echo "REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${ACCOUNT}'@'localhost';"
     sed 's/$/;/' <<<"$GRANTS"
+    # last, so nothing replayed above can leave a different password in place
+    echo "ALTER USER '${ACCOUNT}'@'localhost' IDENTIFIED BY '$(cat "$TMP")';"
 } | mysql
 
 chown root:root "$TMP"
@@ -77,5 +90,10 @@ sed "s/^Environment=DSIP_GUI_DB_USER=.*/Environment=DSIP_GUI_DB_USER=${ACCOUNT}/
 chmod 644 "$DROPIN_DIR/gui-db-user.conf"
 systemctl daemon-reload
 
-echo "account ${ACCOUNT}@localhost ready (grants copied from ${SRC_ACCOUNT}@localhost); restart dsiprouter to use it"
-mysql -N -B -r -e "SHOW GRANTS FOR '${ACCOUNT}'@'localhost'" | grep -v '^GRANT USAGE'
+echo "account ${ACCOUNT}@localhost ready (object grants copied from ${SRC_ACCOUNT}@localhost); restart dsiprouter to use it"
+if [[ $ROTATE == 1 ]]; then
+    echo "WARNING: password rotated. The running GUI still holds the old one: its pooled DB" \
+         "connections fail as they recycle (within 5 minutes). Restart dsiprouter now (and" \
+         "compare kamcmd cfg.get before/after, see above)." >&2
+fi
+mysql -N -B -r -e "SHOW GRANTS FOR '${ACCOUNT}'@'localhost'" | grep -v '^GRANT USAGE ON \*\.\* TO' | redact

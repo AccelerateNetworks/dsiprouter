@@ -55,6 +55,37 @@ class Wiring(unittest.TestCase):
         self.assertNotRegex(sh, r'echo[^\n]*\$\(cat "\$TMP"\)[^\n]*>&2')
         self.assertNotIn('set -x', sh)
 
+    def test_grant_replay_cannot_carry_a_password(self):
+        """MariaDB puts the source account's hash on its global ON *.* line when it has a
+        global privilege: only object-level grants are replayed, IDENTIFIED is cut, the new
+        password is set after the replay, and no output path prints a grant unredacted."""
+        import shutil
+        import subprocess
+        sh = open(os.path.join(REPO, 'resources', 'systemd', 'create-gui-db-user.sh')).read()
+        self.assertLess(sh.index('sed \'s/$/;/\' <<<"$GRANTS"'), sh.index("ALTER USER '${ACCOUNT}'"))
+        self.assertIn('SHOW GRANTS FOR \'${ACCOUNT}\'@\'localhost\'" | grep -v \'^GRANT USAGE ON \\*\\.\\* TO\' | redact', sh)
+        if not shutil.which('perl'):
+            self.skipTest('perl not installed')
+        filt = sh[sh.index('redact() {'):sh.index('umask 077')]
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'mysql'), 'w') as f:
+                f.write("#!/bin/sh\ncat <<'X'\n"
+                        "GRANT PROCESS ON *.* TO `kamailio`@`localhost` IDENTIFIED BY PASSWORD '*ABCDEF0123456789'\n"
+                        "GRANT ALL PRIVILEGES ON `kamailio`.* TO `kamailio`@`localhost` WITH GRANT OPTION\n"
+                        "GRANT SELECT ON `dsip\\_audit`.`log` TO `kamailio`@`localhost` IDENTIFIED VIA ed25519 USING 'x9'\n"
+                        "X\n")
+            os.chmod(os.path.join(d, 'mysql'), 0o755)
+            p = subprocess.run(['bash', '-c', 'set -euo pipefail\n' + filt + '\nprintf "%s\\n" "$GRANTS"'],
+                               env={'PATH': d + ':' + os.environ['PATH'], 'SRC_ACCOUNT': 'kamailio',
+                                    'ACCOUNT': 'dsip_gui'}, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.splitlines(), [
+            'GRANT ALL PRIVILEGES ON `kamailio`.* TO `dsip_gui`@`localhost` WITH GRANT OPTION',
+            'GRANT SELECT ON `dsip\\_audit`.`log` TO `dsip_gui`@`localhost`'])
+        self.assertNotIn('ABCDEF', p.stdout + p.stderr)
+        self.assertNotIn('x9', p.stdout + p.stderr)
+        self.assertIn('GRANT PROCESS ON *.* TO `kamailio`@`localhost`', p.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
