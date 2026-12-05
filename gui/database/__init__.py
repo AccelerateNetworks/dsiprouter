@@ -683,14 +683,19 @@ def createValidEngine(uri_list):
                 connect_args={"connect_timeout": 5})
             # test connection
             _ = db_engine.connect()
-            if idx > 0:
-                # never the URI itself: it carries the password
-                IO.printwarn('database: connected as {} after {} failed connection attempt(s)'.format(
-                    db_engine.url.username, idx))
-            # conn good return it
-            return db_engine
         except Exception as ex:
             errors.append(ex)
+            continue
+        if idx > 0:
+            # outside the try: a logging problem must not discard a good engine;
+            # never the URI itself, it carries the password
+            try:
+                IO.printwarn('database: connected as {} after {} failed connection attempt(s)'.format(
+                    db_engine.url.username, idx))
+            except Exception:
+                pass
+        # conn good return it
+        return db_engine
 
     # we failed to return good connection raise exceptions
     if settings.DEBUG:
