@@ -1,6 +1,6 @@
 # Alert rules for the SIP hosts' health checker (scripts/sip_health_check.py via
 # callpipe-health.timer). Drop into Prometheus' rule_files directory
-# (/etc/prometheus/alerting-rules/sip_health.yml on monitoring0).
+# (e.g. /etc/prometheus/alerting-rules/sip_health.yml).
 # severity critical goes to ntfy, everything else to email (alertmanager.yml).
 # tier="lab" hosts (sbc3) never page.
 groups:

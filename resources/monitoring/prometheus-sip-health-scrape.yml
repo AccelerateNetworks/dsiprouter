@@ -7,9 +7,9 @@
     metrics_path: /metrics/health
     scrape_interval: 60s
     static_configs:
-      - targets: ['sbc.callpipe.com:9105']
+      - targets: ['sbc.example.net:9105']
         labels: {sip_host: sbc, tier: prod}
-      - targets: ['lcr.callpipe.com:9105']
+      - targets: ['lcr.example.net:9105']
         labels: {sip_host: lcr, tier: prod}
   - job_name: sip_health_lab
     scheme: https
@@ -18,5 +18,5 @@
     tls_config:
       insecure_skip_verify: true   # self-signed dSIPRouter certificate on the lab host
     static_configs:
-      - targets: ['sbc3.callpipe.com:9105']
+      - targets: ['sbc3.example.net:9105']
         labels: {sip_host: sbc3, tier: lab}
