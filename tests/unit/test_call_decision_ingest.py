@@ -75,6 +75,32 @@ class Parse(unittest.TestCase):
         self.assertEqual(C.lookup_where("x'@h"), "d.callid = 'x\\'@h'")
 
 
+MEDIA = ('Dec  4 02:00:00 sbc /usr/sbin/kamailio[1]: WARNING: MEDIAPOLICY {"callid":"m1@h","media_ip":"192.0.2.66",'
+         '"si":"192.0.2.9","action":"log","fu":"+12065550103","ru":"2065550199"}')
+
+
+class Media(unittest.TestCase):
+    def test_media_policy_line(self):
+        r = C.parse_line(MEDIA, 2026)
+        self.assertEqual((r['kind'], r['action'], r['reply_code'], r['src_ip']), ('media', 'log', 0, '192.0.2.9'))
+        self.assertIn('192.0.2.66', r['detail'])
+        r = C.parse_line(MEDIA.replace('"log"', '"488"'), 2026)
+        self.assertEqual(r['reply_code'], 488)
+
+    def test_route_runs_once_and_fails_open(self):
+        with open(os.path.join(REPO, 'kamailio', 'configs', 'kamailio.cfg')) as f:
+            cfg = f.read()
+        self.assertIn('route(MEDIA_POLICY_CHECK);', extract_route(cfg, 'NEXTHOP'))
+        body = extract_route(cfg, 'MEDIA_POLICY_CHECK')
+        self.assertIn('$avp(mpol_done) == 1', body)
+        # an empty block list (table empty, view or htable not loaded) never refuses
+        self.assertLess(body.index('strempty($var(mp_block))'), body.index('route(FINAL_REPLY)'))
+        self.assertIn('(int)$ccp(media_policy.action) == 2', body)
+        self.assertNotIn('sql_query', body)
+        self.assertIn('#!trydef MEDIA_POLICY_ACTION 1', cfg)
+        self.assertIn("dbtable=dsip_media_ip_policy_h;cols='k,v'", cfg)
+
+
 class Files(unittest.TestCase):
     def test_rotated_gz_and_year_from_mtime(self):
         with tempfile.TemporaryDirectory() as d:

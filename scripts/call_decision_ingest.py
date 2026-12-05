@@ -7,6 +7,7 @@ Kamailio writes one JSON line per decision and never SQL in the SIP path:
   DIDREP {...}        caller-ID reputation verdict (stir-shaken.cfg), allows too
   TNSPAM {...}        spam-list tier decision (stir-shaken.cfg)
   CALLDECISION {...}  every INVITE refused through route[FINAL_REPLY] (kamailio.cfg)
+  MEDIAPOLICY {...}   SDP media address on the dsip_media_ip_policy block list
 Each becomes one row keyed (callid, kind), so re-reading a log is harmless and
 the first ingest wins. Rows from DIDREP/TNSPAM also get the caller's
 reputation breakdown (Hiya level/tag/name, YouMail, Blacklist Alliance, DNO,
@@ -35,7 +36,7 @@ from datetime import datetime
 LOG = os.environ.get('CALL_DECISION_LOG', '/var/log/kamailio.log')
 TABLE = 'dsip_call_decision'
 
-LINE_RE = re.compile(r'\b(DIDREP|TNSPAM|CALLDECISION) (\{.*\})\s*$')
+LINE_RE = re.compile(r'\b(DIDREP|TNSPAM|CALLDECISION|MEDIAPOLICY) (\{.*\})\s*$')
 SYSLOG_TS_RE = re.compile(r'^([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s')
 ISO_TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})')
 BLK_RE = re.compile(r'^[0-9a-f]{16}$')
@@ -49,7 +50,7 @@ SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS `{TABLE}` (
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
   `callid` varchar(255) NOT NULL,
-  `kind` varchar(16) NOT NULL COMMENT 'didrep | tnspam | reply (route FINAL_REPLY)',
+  `kind` varchar(16) NOT NULL COMMENT 'didrep | tnspam | reply (route FINAL_REPLY) | media',
   `event_time` datetime NOT NULL,
   `blk_id` char(16) NOT NULL DEFAULT '' COMMENT 'md5(Call-ID)[:16], the id= of a 603+ Reason header',
   `orig_tn` varchar(32) NOT NULL DEFAULT '',
@@ -149,6 +150,12 @@ def parse_line(line, year):
         row.update(kind='reply', reply_code=code if 0 <= code < 1000 else 0,
                    reply_text=_s(d.get('rt'), 255), src_ip=_s(d.get('si'), 64),
                    orig_tn=_s(d.get('fu'), 32), dest_tn=_s(d.get('ru'), 32))
+    elif tag == 'MEDIAPOLICY':
+        action = _s(d.get('action'), 16)
+        row.update(kind='media', action=action, src_ip=_s(d.get('si'), 64),
+                   orig_tn=_s(d.get('fu'), 32), dest_tn=_s(d.get('ru'), 32))
+        if action == '488':
+            row.update(reply_code=488, reply_text='Not Acceptable Here - media source not permitted')
     elif tag == 'DIDREP':
         action = _s(d.get('action'), 16)
         row.update(kind='didrep', orig_tn=_s(d.get('orig_tn'), 32), verdict=_s(d.get('verdict'), 16),
@@ -178,7 +185,7 @@ def read_rows(path):
     opener = gzip.open if path.endswith('.gz') else open
     with opener(path, 'rt', errors='replace') as f:
         for line in f:
-            if 'DIDREP {' not in line and 'TNSPAM {' not in line and 'CALLDECISION {' not in line:
+            if not any(t in line for t in ('DIDREP {', 'TNSPAM {', 'CALLDECISION {', 'MEDIAPOLICY {')):
                 continue
             row = parse_line(line.rstrip('\n'), mtime.year)
             if row is None:

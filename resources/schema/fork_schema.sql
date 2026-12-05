@@ -539,6 +539,18 @@ CREATE TABLE IF NOT EXISTS `dsip_media_ip_labels` (
   UNIQUE KEY `uq_ip_addr` (`ip_addr`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
+CREATE TABLE IF NOT EXISTS `dsip_media_ip_policy` (
+
+  `id` int(10) unsigned NOT NULL AUTO_INCREMENT,
+  `cidr` varchar(64) NOT NULL COMMENT 'IPv4 address or CIDR, e.g. 192.0.2.0/24',
+  `action` enum('block','allow') NOT NULL DEFAULT 'block' COMMENT 'allow exempts addresses inside a blocked range',
+  `note` varchar(255) NOT NULL DEFAULT '',
+  `enabled` tinyint(1) NOT NULL DEFAULT 1,
+  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_media_ip_policy` (`cidr`,`action`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+
 CREATE TABLE IF NOT EXISTS `dsip_media_ip_quality` (
 
   `ip_addr` varchar(64) NOT NULL,
@@ -994,6 +1006,8 @@ CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lrn_tn_ocn_map` AS select `
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_lrn_tn_spid_map` AS select `dsip_lrn_cache`.`orig_tn` AS `orig_tn`,`dsip_lrn_cache`.`spid` AS `lrn_spid` from `dsip_lrn_cache` where `dsip_lrn_cache`.`dip_error` = '' and `dsip_lrn_cache`.`spid` <> '';
 
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_tn_spam_map` AS select `dsip_tn_spam_list`.`orig_tn` AS `orig_tn`,`dsip_tn_spam_list`.`tier` AS `tier` from `dsip_tn_spam_list`;
+
+CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_media_ip_policy_h` AS select `dsip_media_ip_policy`.`action` AS `k`,group_concat(`dsip_media_ip_policy`.`cidr` order by `dsip_media_ip_policy`.`cidr` ASC separator ',') AS `v` from `dsip_media_ip_policy` where `dsip_media_ip_policy`.`enabled` = 1 and `dsip_media_ip_policy`.`cidr` regexp '^[0-9]{1,3}(\\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' group by `dsip_media_ip_policy`.`action`;
 
 CREATE SQL SECURITY INVOKER VIEW IF NOT EXISTS `dsip_trunk_limits_h` AS select `dsip_trunk_limits`.`ip` AS `ip`,`dsip_trunk_limits`.`trunk` AS `trunk`,cast(`dsip_trunk_limits`.`max_calls` as char charset utf8mb3) AS `max_calls` from `dsip_trunk_limits`;
 
