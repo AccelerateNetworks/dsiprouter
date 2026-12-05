@@ -424,7 +424,7 @@ def check_gui(args, m):
               'Why the management website check failed (timeout = worker busy, bad_gateway = GUI down)')
         return False, msg
     try:
-        with urllib.request.urlopen(args.gui_url, timeout=args.timeout, context=ctx) as r:
+        with urllib.request.urlopen(args.gui_url, timeout=time_left(args.timeout), context=ctx) as r:
             code, body = r.status, r.read(65536).decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
         code, body = e.code, ''
@@ -857,15 +857,18 @@ def check_sip(args, m):
     if not socks:
         return False, 'no kamailio listening sockets found'
     bad = []
-    for proto, addr, port in socks:
+    for n, (proto, addr, port) in enumerate(socks):
+        if DEADLINE is not None and time.monotonic() >= DEADLINE:
+            bad.append(f'{len(socks) - n} socket(s) not probed: run budget used up')
+            break
         lab = {'proto': 'tls' if (proto == 'tcp' and port in tls_ports) else proto, 'addr': addr, 'port': port}
         try:
             if proto == 'tcp' and port in plain_tcp:
                 t0 = time.monotonic()
-                socket.create_connection((addr, port), timeout=args.timeout).close()
+                socket.create_connection((addr, port), timeout=time_left(args.timeout)).close()
                 code, rtt = 0, time.monotonic() - t0
             else:
-                code, rtt = sip_options(lab['proto'], addr, port, args.options_timeout,
+                code, rtt = sip_options(lab['proto'], addr, port, time_left(args.options_timeout),
                                         args.tls_client_cert, args.tls_client_key)
             ok = code == 0 or 200 <= code < 500
         except (OSError, ssl.SSLError, ValueError, socket.timeout) as e:

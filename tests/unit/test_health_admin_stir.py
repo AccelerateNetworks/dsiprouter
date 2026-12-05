@@ -559,6 +559,29 @@ class RunBudget(unittest.TestCase):
         self.assertIn('run budget', err.getvalue())
         hc.DEADLINE = None
 
+    def test_sip_probe_loop_stops_at_the_deadline(self):
+        class A:
+            skip_ports, tls_ports, connect_only_ports = '5090', '5061', '4443'
+            timeout, options_timeout, tls_client_cert, tls_client_key = 1.0, 1.0, '', ''
+        ss = ('udp UNCONN 0 0 10.0.0.1:5060 0.0.0.0:* users:(("kamailio",pid=1,fd=5))\n'
+              'udp UNCONN 0 0 10.0.0.2:5060 0.0.0.0:* users:(("kamailio",pid=1,fd=6))\n')
+        probed = []
+        hc.DEADLINE = time.monotonic() + 0.05
+
+        def opt(*a):
+            probed.append(a[1])
+            time.sleep(0.1)
+            return 200, 0.1
+        try:
+            with unittest.mock.patch.object(hc, 'run', return_value=(0, ss, '')), \
+                    unittest.mock.patch.object(hc, 'sip_options', opt):
+                ok, msg = hc.check_sip(A(), hc.Metrics())
+        finally:
+            hc.DEADLINE = None
+        self.assertEqual(len(probed), 1)
+        self.assertFalse(ok)
+        self.assertIn('1 socket(s) not probed: run budget used up', msg)
+
     def test_subprocess_timeouts_capped_by_what_is_left(self):
         hc.DEADLINE = time.monotonic() + 2
         try:
