@@ -796,12 +796,16 @@ def _fas_next_leg(call_id):
 
 
 def _fas_flag_map(db, where, params):
-    """{call_id: set(flags)} from the FAS guard log; {} where the log does not exist"""
+    """{call_id: set(flags)} from the FAS guard log; {} where the log does not
+    exist. A used-up DB budget is not "no log": it is raised, so the report
+    answers 503 instead of silently showing no FAS flags (or no rows)."""
     out = {}
     try:
         rows = db.execute(text(
             f"SELECT call_id, rule, action, detail FROM dsip_lcr_fas_guard_log WHERE {where}"), params).all()
-    except Exception:
+    except Exception as ex:
+        if is_budget_error(ex):
+            raise
         return out
     for call_id, rule, action, detail in rows:
         flags = _fas_flags(rule, action, detail)

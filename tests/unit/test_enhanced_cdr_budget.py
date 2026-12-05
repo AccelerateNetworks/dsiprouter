@@ -163,15 +163,33 @@ class RoutesWiring(unittest.TestCase):
         self.assertIn('{side}_gwgroupid = :gwg', calls)
         self.assertIn('search_where_a', calls)   # the search box still narrows the list
 
+    def test_fas_flag_map_raises_budget_errors_only(self):
+        """a used-up budget must reach the 503 handler; a missing log table is {}"""
+        src = self.SRC[self.SRC.index('def _fas_flag_map('):]
+        src = src[:src.index('\n\n\n')]
+        ns = {'text': lambda s: s, 'is_budget_error': qb.is_budget_error,
+              '_fas_flags': lambda *a: set(), '_fas_next_leg': lambda c: None}
+        exec(src, ns)
+
+        class Db:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def execute(self, *a):
+                raise self.exc
+        with self.assertRaises(qb.QueryBudgetExceeded):
+            ns['_fas_flag_map'](Db(qb.QueryBudgetExceeded('used up')), '1', {})
+        with self.assertRaises(Exception):
+            ns['_fas_flag_map'](Db(Exception(1969, 'Query execution was interrupted (max_statement_time exceeded)')),
+                                '1', {})
+        self.assertEqual(ns['_fas_flag_map'](Db(Exception(1146, "Table 'dsip_lcr_fas_guard_log' doesn't exist")),
+                                             '1', {}), {})
+
     def test_search_where_a_has_no_format_braces(self):
         """_ss_calls is str.format()ed after search_where_a is appended."""
         body = _func(self.SRC, 'getCdrFilterValues')
         m = re.search(r'search_where_a = """(.*?)"""', body, re.S)
         self.assertNotRegex(m.group(1), r'[{}]')
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class FetchIpIndex(unittest.TestCase):
@@ -186,3 +204,7 @@ class FetchIpIndex(unittest.TestCase):
                               r'\(`token`,`fetch_ip`\),\n  ALGORITHM=INPLACE, LOCK=NONE;')
         src = open(ROUTES).read()
         self.assertIn('KEY idx_token_fetch_ip (token, fetch_ip)', src)
+
+
+if __name__ == '__main__':
+    unittest.main()

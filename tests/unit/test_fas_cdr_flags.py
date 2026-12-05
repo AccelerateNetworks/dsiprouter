@@ -3,6 +3,7 @@ friends in gui/modules/enhanced_cdr/routes.py). The helpers are pure or take a
 database handle, so they are pulled out of the module source and run on their
 own (importing the blueprint needs Flask and a database)."""
 import ast
+import importlib.util
 import os
 import re
 import unittest
@@ -14,7 +15,11 @@ JS = os.path.join(REPO, 'gui', 'static', 'js', 'enhanced_cdrs.js')
 
 def _load():
     tree = ast.parse(open(ROUTES).read())
-    ns = {'re': re, 'text': lambda s: s}
+    spec = importlib.util.spec_from_file_location(
+        'query_budget', os.path.join(REPO, 'gui', 'modules', 'enhanced_cdr', 'query_budget.py'))
+    qb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(qb)
+    ns = {'re': re, 'text': lambda s: s, 'is_budget_error': qb.is_budget_error}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in ('_fas_flags', '_fas_next_leg', '_fas_flag_map',
                                                                 '_fas_flags_for_row'):

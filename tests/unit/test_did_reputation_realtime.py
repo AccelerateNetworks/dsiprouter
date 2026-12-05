@@ -1022,7 +1022,6 @@ class CronReload(Base):
         self.assertEqual(self.fns.warmDidReputation(), (0, 0, 0))
 
 
-
 class Dec2026Policy(unittest.TestCase):
     """2026-12-03: verified A no longer exempts a spam-labelled caller, and calls to
     unassigned numbers (the canary) are not worth a paid real-time lookup."""
@@ -1043,10 +1042,6 @@ class Dec2026Policy(unittest.TestCase):
         for later in ('route(ENRICH_CARRIER_INBOUND);', 't_suspend', 'http_async_query'):
             if later in r:
                 self.assertLess(skip, r.index(later), later)
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class FromDisplay(unittest.TestCase):
@@ -1135,3 +1130,7 @@ class FromDisplay(unittest.TestCase):
         self.assertNotRegex(stir, r'\$var\(ss_prefix\)')
         for avp in ('stir_disp', 'stir_disp_prefix'):
             self.assertIn('$avp(%s)' % avp, stir)
+
+
+if __name__ == '__main__':
+    unittest.main()
