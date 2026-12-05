@@ -7,7 +7,10 @@ groups:
   #   high_rate         carrier rate above trunk_watch.max_rate (kamcmd cfg.get trunk_watch max_rate,
   #                     millionths of a USD a minute)
   #   unrated           the carrier chosen first has no rate for the destination (e.g. international)
-  #   unrated_failover  the same on a failover carrier: a gap in that carrier's deck; counted, no alert
+  #   rate_suspect      an international, premium (900, 976 outside toll-free), Caribbean or 867
+  #                     number priced at or below max_rate (e.g. by a carrier's catch-all "1" row),
+  #                     or not priced; label "class" says which
+  #   unrated_failover  the same as unrated on a failover carrier: a deck gap; counted, no alert
   # "offset ... or * 0" so the first breach of a new series fires too (increase() sees no
   # rise on a series that has just appeared).
   - name: trunk_watch
@@ -23,6 +26,17 @@ groups:
         annotations:
           summary: 'Trunk {{ $labels.trunk }}: outbound call(s) sent to carrier {{ $labels.carrier }} at {{ printf "%.4f" $value }} USD/min (latest), above the rate limit, in the last 10 minutes'
           description: 'The rate is the carrier''s own per-minute rate for the destination (LCR rate deck). Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off {{ $labels.trunk }}'
+      - alert: Outbound call to a suspect destination
+        expr: >-
+          trunk_watch_last_rate_usd_per_minute{kind="rate_suspect"}
+          and on (kind, trunk, carrier, class)
+          ((trunk_watch_breaches_total{kind="rate_suspect"}
+            - (trunk_watch_breaches_total{kind="rate_suspect"} offset 10m or trunk_watch_breaches_total{kind="rate_suspect"} * 0)) > 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Trunk {{ $labels.trunk }}: outbound call(s) to a {{ $labels.class }} number sent to carrier {{ $labels.carrier }} at {{ if lt $value 0.0 }}no rate{{ else }}{{ printf "%.4f" $value }} USD/min{{ end }} (latest), in the last 10 minutes'
+          description: 'International, premium (900 or 976), Caribbean or 867 destinations are watched whatever the deck rate: a carrier''s catch-all rate prices them like domestic calls. Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off {{ $labels.trunk }}'
       - alert: Outbound call to an unrated destination
         expr: '(trunk_watch_breaches_total{kind="unrated"} - (trunk_watch_breaches_total{kind="unrated"} offset 10m or trunk_watch_breaches_total{kind="unrated"} * 0)) > 0'
         labels:

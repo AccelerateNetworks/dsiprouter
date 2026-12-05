@@ -35,16 +35,24 @@ def rate_micro(rate, car='x'):
     return -1
 
 
-def kind(rate, car='x', stage='route', max_rate=60000, unrated=1):
+SUSPECT = ('international', 'premium', 'caribbean', 'canada_north')
+
+
+def kind(rate, car='x', stage='route', max_rate=60000, unrated=1, cls='nanp'):
+    """route[TRUNK_WATCH_RATE]'s kind, mirrored (the branch order is asserted below)"""
     u = rate_micro(rate, car)
+    if max_rate > 0 and u > max_rate:
+        return 'high_rate'
+    if cls in SUSPECT:
+        return 'rate_suspect'
     if u < 0:
         return ('unrated_failover' if stage == 'failover' else 'unrated') if unrated else ''
-    return 'high_rate' if max_rate > 0 and u > max_rate else ''
+    return ''
 
 
 def klass(dst):
     """the "class" info field route[TRUNK_WATCH_RATE] writes for a dialed number (no +)"""
-    blocks = re.findall(r'if \((.*?)\) \{\n(?:\t\t#[^\n]*\n)*\t\t\$var\(twr_class\) = "([a-z]+)";', RR)
+    blocks = re.findall(r'if \((.*?)\) \{\n(?:\t\t#[^\n]*\n)*\t\t\$var\(twr_class\) = "([a-z_]+)";', RR)
     for cond, k in blocks:
         if any(re.search(p, dst) for p in re.findall(r'\$var\(twr_dst\) =~ "([^"]+)"', cond)):
             return k
@@ -79,6 +87,25 @@ class RateParsing(unittest.TestCase):
         self.assertEqual(kind('', stage='failover'), 'unrated_failover')
         self.assertEqual(kind('', unrated=0), '')
 
+    def test_suspect_classes_are_not_cleared_by_a_low_or_missing_rate(self):
+        # a catch-all "1" row prices Jamaica like Seattle: still logged
+        for cls in ('caribbean', 'premium', 'international', 'canada_north'):
+            self.assertEqual(kind('0.002000', cls=cls), 'rate_suspect', cls)
+            self.assertEqual(kind('', cls=cls), 'rate_suspect', cls)
+            self.assertEqual(kind('', cls=cls, stage='failover'), 'rate_suspect', cls)
+            self.assertEqual(kind('0.060000', cls=cls), 'rate_suspect', cls)
+            # above the limit: high_rate, one line
+            self.assertEqual(kind('0.251700', cls=cls), 'high_rate', cls)
+        self.assertEqual(kind('-0.001200', cls='tollfree'), '')
+        self.assertEqual(kind('0.002000', cls='nanp'), '')
+
+    def test_kind_branch_order(self):
+        i = [RR.index(x) for x in ('$var(twr_kind) = "high_rate";', '$var(twr_kind) = "rate_suspect";',
+                                    '$var(twr_kind) = "unrated";')]
+        self.assertEqual(i, sorted(i))
+        self.assertIn('else if ($var(twr_suspect) == 1) {', RR)
+        self.assertEqual(re.findall(r'\$var\(twr_class\) == "([a-z_]+)"', RR), list(SUSPECT))
+
     def test_null_rate_is_read_from_the_xavp_not_a_var(self):
         # a NULL column copied into a $var becomes 0 ("free"): unrated must come from the xavp
         self.assertIn('if ($xavp(pci_init=>rate) != $null) {\n\t\t\t\t\t$var(twr_rate) = $xavp(pci_init=>rate);', LCR)
@@ -89,10 +116,8 @@ class RateParsing(unittest.TestCase):
 
 class Classes(unittest.TestCase):
     def test_classes_are_info_only(self):
-        self.assertEqual(re.findall(r'\$var\(twr_class\) = "([a-z]+)";', RR),
-                         ['nanp', 'international', 'tollfree', 'premium', 'caribbean'])
-        # the kind comes from the rate alone
-        self.assertNotIn('twr_class', RR[:RR.index('$var(twr_class) = "nanp";')])
+        self.assertEqual(re.findall(r'\$var\(twr_class\) = "([a-z_]+)";', RR),
+                         ['nanp', 'international', 'tollfree', 'premium', 'caribbean', 'canada_north'])
 
     def test_toll_free_976_is_toll_free(self):
         for n in ('1866' + '976' + '0100', '866' + '976' + '0100', '1800' + '976' + '0100', '1833' + '976' + '0100'):
@@ -100,8 +125,10 @@ class Classes(unittest.TestCase):
 
     def test_other_classes(self):
         self.assertEqual(klass('1206' + '555' + '0100'), 'nanp')
-        self.assertEqual(klass('1206' + '976' + '0100'), 'nanp')
+        self.assertEqual(klass('1206' + '976' + '0100'), 'premium')
+        self.assertEqual(klass('206' + '976' + '0100'), 'premium')
         self.assertEqual(klass('1900' + '555' + '0100'), 'premium')
+        self.assertEqual(klass('1867' + '555' + '0100'), 'canada_north')
         self.assertEqual(klass('1876' + '555' + '0100'), 'caribbean')
         self.assertEqual(klass('1787' + '555' + '0100'), 'nanp')
         self.assertEqual(klass('011' + '4420' + '79460000'), 'international')

@@ -34,12 +34,31 @@ class Metrics(unittest.TestCase):
         self.assertEqual(twm.count(lines, totals, rates), 4)
         self.assertEqual(totals, {('high_rate', '28', 'Carrier_A'): 2, ('unrated', '28', 'gw:192.0.2.9'): 1,
                                   ('unrated_failover', '13', 'Carrier_B'): 1})
-        self.assertEqual(rates, {('high_rate', '28', 'Carrier_A'): 0.3})
+        self.assertEqual(rates, {('high_rate', '28', 'Carrier_A'): 0.3, ('unrated', '28', 'gw:192.0.2.9'): -1.0,
+                                 ('unrated_failover', '13', 'Carrier_B'): -1.0})
         text = twm.render(totals, 1700000000, rates)
         self.assertIn('trunk_watch_breaches_total{carrier="Carrier_A",kind="high_rate",trunk="28"} 2', text)
         self.assertIn('trunk_watch_breaches_total{carrier="gw:192.0.2.9",kind="unrated",trunk="28"} 1', text)
         self.assertIn('trunk_watch_last_rate_usd_per_minute{carrier="Carrier_A",kind="high_rate",trunk="28"} 0.3',
                       text)
+
+    def test_rate_suspect_carries_class(self):
+        totals, rates = {}, {}
+        lines = [RL % ('rate_suspect', '28', 'Carrier A', '0.002000'),
+                 (RL % ('rate_suspect', '28', 'Carrier A', 'null')).replace('caribbean', 'madeup')]
+        self.assertEqual(twm.count(lines, totals, rates), 2)
+        self.assertEqual(totals, {('rate_suspect', '28', 'Carrier_A|caribbean'): 1,
+                                  ('rate_suspect', '28', 'Carrier_A|other'): 1})
+        text = twm.render(totals, 1, rates)
+        self.assertIn('trunk_watch_breaches_total{carrier="Carrier_A",class="caribbean",kind="rate_suspect",'
+                      'trunk="28"} 1', text)
+        self.assertIn('trunk_watch_last_rate_usd_per_minute{carrier="Carrier_A",class="caribbean",'
+                      'kind="rate_suspect",trunk="28"} 0.002', text)
+        self.assertIn('class="other"', text)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 's.json')
+            twm.write_atomic(p, twm.dump(totals), 0o600)
+            self.assertEqual(twm.load(p), totals)
 
     def test_carrier_label_is_safe(self):
         self.assertEqual(twm.carrier_label({'carrier': 'a"b\\c\nd' + 'x' * 60}), ('a_b_c_d' + 'x' * 60)[:40])

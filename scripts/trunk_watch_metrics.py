@@ -14,7 +14,9 @@ collector):
   trunk_watch_last_run_timestamp_seconds 1796371000
 
 Kinds: high_rate (the carrier's per-minute rate from the LCR rate deck is above
-trunk_watch.max_rate), unrated / unrated_failover (the carrier has no rate for
+trunk_watch.max_rate), rate_suspect (an international, premium, Caribbean or 867
+number priced at or below it, or not at all; also labelled with its class),
+unrated / unrated_failover (the carrier has no rate for
 the destination, on the first carrier / on a failover carrier), calls_per_minute,
 calls_per_day. international, premium and caribbean are no longer logged (the
 destination is judged by its rate); their old totals are still reported.
@@ -35,9 +37,10 @@ import sys
 import time
 
 LINE = re.compile(r'TRUNKWATCH (\{.*\})')
-KINDS = ('high_rate', 'unrated', 'unrated_failover', 'calls_per_minute', 'calls_per_day',
+KINDS = ('high_rate', 'rate_suspect', 'unrated', 'unrated_failover', 'calls_per_minute', 'calls_per_day',
          'international', 'premium', 'caribbean')
-RATE_KINDS = ('high_rate', 'unrated', 'unrated_failover')
+RATE_KINDS = ('high_rate', 'rate_suspect', 'unrated', 'unrated_failover')
+CLASSES = ('international', 'premium', 'caribbean', 'canada_north', 'tollfree', 'nanp')
 LABEL_OK = re.compile(r'^[A-Za-z0-9_.:-]{1,40}$')
 LABEL_BAD = re.compile(r'[^A-Za-z0-9_.:-]')
 
@@ -77,15 +80,24 @@ def count(lines, totals, rates=None):
         if kind not in KINDS or not LABEL_OK.match(trunk):
             continue
         carrier = carrier_label(d) if kind in RATE_KINDS else ''
+        if kind == 'rate_suspect':
+            # the class (a fixed set) is part of the series: the alert names it
+            cls = str(d.get('class', ''))
+            carrier = '%s|%s' % (carrier, cls if cls in CLASSES else 'other')
         key = (kind, trunk, carrier)
         totals[key] = totals.get(key, 0) + 1
-        if rates is not None and isinstance(d.get('rate'), (int, float)) and not isinstance(d.get('rate'), bool):
-            rates[key] = float(d['rate'])
+        if rates is not None and kind in RATE_KINDS:
+            r = d.get('rate')
+            # -1: no rate (null in the line), so an alert can say "none"
+            rates[key] = float(r) if isinstance(r, (int, float)) and not isinstance(r, bool) else -1.0
         added += 1
     return added
 
 
 def labels(kind, trunk, carrier):
+    if '|' in carrier:
+        carrier, cls = carrier.split('|', 1)
+        return 'carrier="%s",class="%s",kind="%s",trunk="%s"' % (carrier, cls, kind, trunk)
     if carrier:
         return 'carrier="%s",kind="%s",trunk="%s"' % (carrier, kind, trunk)
     return 'kind="%s",trunk="%s"' % (kind, trunk)
@@ -98,7 +110,7 @@ def render(totals, now, rates=None):
         out.append('trunk_watch_breaches_total{%s} %d' % (labels(kind, trunk, carrier), n))
     if rates:
         out += ['# HELP trunk_watch_last_rate_usd_per_minute Carrier rate a minute (LCR rate deck) of the latest '
-                'rate breach.',
+                'rate breach; -1 when the carrier has no rate.',
                 '# TYPE trunk_watch_last_rate_usd_per_minute gauge']
         for (kind, trunk, carrier), r in sorted(rates.items()):
             out.append('trunk_watch_last_rate_usd_per_minute{%s} %s' % (labels(kind, trunk, carrier), repr(r)))
@@ -109,8 +121,9 @@ def render(totals, now, rates=None):
 
 
 def load(path, cast=int):
-    """state file {"kind|trunk[|carrier]": value} -> {(kind, trunk, carrier): value}; files
-    written before the carrier label have two-part keys"""
+    """state file {"kind|trunk[|carrier[|class]]": value} -> {(kind, trunk, carrier): value}
+    (rate_suspect keeps "carrier|class" as its third part); files written before the
+    carrier label have two-part keys"""
     try:
         with open(path) as f:
             out = {}

@@ -46,7 +46,8 @@ def summarize(hits, days, limits):
                  % (limits.get('calls_per_minute', '?'), limits.get('calls_per_day', '?'), limits.get('mode', '?')))
     lines.append('Carrier rate above %s USD a minute is high_rate; a carrier with no rate for the destination is'
                  % _usd(limits.get('max_rate')))
-    lines.append('unrated (unrated_failover on a failover carrier). Rates are the LCR rate deck\'s.')
+    lines.append('unrated (unrated_failover on a failover carrier); an international, premium, Caribbean or 867')
+    lines.append('number at or below that rate, or unpriced, is rate_suspect. Rates are the LCR rate deck\'s.')
     lines.append('')
     if not hits:
         lines.append('No breaches were logged: no call above the rate limit or to a destination our carriers do not')
@@ -56,12 +57,14 @@ def summarize(hits, days, limits):
         lines.append('%-8s %-18s %s' % ('trunk', 'kind', 'count'))
         for (trunk, kind), n in sorted(by.items(), key=lambda kv: (-kv[1], kv[0])):
             lines.append('%-8s %-18s %d' % (trunk, kind, n))
-        car = collections.Counter((h.get('kind'), h.get('carrier') or h.get('gw') or '?', h.get('rate'))
-                                  for h in hits if h.get('kind') in ('high_rate', 'unrated', 'unrated_failover'))
+        car = collections.Counter((h.get('kind'), h.get('carrier') or h.get('gw') or '?', h.get('rate'),
+                                   h.get('class', ''))
+                                  for h in hits if h.get('kind') in ('high_rate', 'rate_suspect', 'unrated',
+                                                                     'unrated_failover'))
         if car:
-            lines += ['', 'Rate breaches by carrier and rate (USD a minute):']
-            for (kind, carrier, rate), n in car.most_common(10):
-                lines.append('  %-17s %-20s %-10s %d' % (kind, carrier, 'none' if rate is None else rate, n))
+            lines += ['', 'Rate breaches by carrier, rate (USD a minute) and number class:']
+            for (kind, carrier, rate, cls), n in car.most_common(10):
+                lines.append('  %-17s %-20s %-10s %-14s %d' % (kind, carrier, 'none' if rate is None else rate, cls, n))
         dests = collections.Counter((h.get('kind'), h.get('dst', '')[:7]) for h in hits if h.get('dst'))
         if dests:
             lines += ['', 'Most-called flagged destinations (first digits only):']

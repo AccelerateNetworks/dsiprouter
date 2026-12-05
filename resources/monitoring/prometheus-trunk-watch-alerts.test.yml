@@ -15,6 +15,14 @@ tests:
         values: '_ _ _ 2 2'
       - series: 'trunk_watch_breaches_total{carrier="CarrierC",instance="lcr.example.net:443",job="trunk_watch",kind="unrated_failover",trunk="13"}'
         values: '1 2 3 4 5'
+      - series: 'trunk_watch_breaches_total{carrier="CarrierD",class="caribbean",instance="lcr.example.net:443",job="trunk_watch",kind="rate_suspect",trunk="28"}'
+        values: '_ 1 1 1 1'
+      - series: 'trunk_watch_last_rate_usd_per_minute{carrier="CarrierD",class="caribbean",instance="lcr.example.net:443",job="trunk_watch",kind="rate_suspect",trunk="28"}'
+        values: '_ 0.002 0.002 0.002 0.002'
+      - series: 'trunk_watch_breaches_total{carrier="CarrierB",class="international",instance="lcr.example.net:443",job="trunk_watch",kind="rate_suspect",trunk="13"}'
+        values: '_ _ _ 1 1'
+      - series: 'trunk_watch_last_rate_usd_per_minute{carrier="CarrierB",class="international",instance="lcr.example.net:443",job="trunk_watch",kind="rate_suspect",trunk="13"}'
+        values: '_ _ _ -1 -1'
       - series: 'trunk_watch_breaches_total{instance="lcr.example.net:443",job="trunk_watch",kind="calls_per_minute",trunk="13"}'
         values: '0 0 0 0 1'
       - series: 'trunk_watch_last_run_timestamp_seconds{instance="lcr.example.net:443",job="trunk_watch"}'
@@ -30,6 +38,27 @@ tests:
             exp_annotations:
               summary: 'Trunk 28: outbound call(s) sent to carrier CarrierA at 0.2517 USD/min (latest), above the rate limit, in the last 10 minutes'
               description: 'The rate is the carrier''s own per-minute rate for the destination (LCR rate deck). Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off 28'
+      - eval_time: 0m
+        alertname: Outbound call to a suspect destination
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: Outbound call to a suspect destination
+        exp_alerts:
+          - exp_labels: {severity: critical, carrier: CarrierD, class: caribbean, instance: "lcr.example.net:443", job: trunk_watch, kind: rate_suspect, trunk: "28"}
+            exp_annotations:
+              summary: 'Trunk 28: outbound call(s) to a caribbean number sent to carrier CarrierD at 0.0020 USD/min (latest), in the last 10 minutes'
+              description: 'International, premium (900 or 976), Caribbean or 867 destinations are watched whatever the deck rate: a carrier''s catch-all rate prices them like domestic calls. Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off 28'
+      - eval_time: 3m
+        alertname: Outbound call to a suspect destination
+        exp_alerts:
+          - exp_labels: {severity: critical, carrier: CarrierD, class: caribbean, instance: "lcr.example.net:443", job: trunk_watch, kind: rate_suspect, trunk: "28"}
+            exp_annotations:
+              summary: 'Trunk 28: outbound call(s) to a caribbean number sent to carrier CarrierD at 0.0020 USD/min (latest), in the last 10 minutes'
+              description: 'International, premium (900 or 976), Caribbean or 867 destinations are watched whatever the deck rate: a carrier''s catch-all rate prices them like domestic calls. Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off 28'
+          - exp_labels: {severity: critical, carrier: CarrierB, class: international, instance: "lcr.example.net:443", job: trunk_watch, kind: rate_suspect, trunk: "13"}
+            exp_annotations:
+              summary: 'Trunk 13: outbound call(s) to a international number sent to carrier CarrierB at no rate (latest), in the last 10 minutes'
+              description: 'International, premium (900 or 976), Caribbean or 867 destinations are watched whatever the deck rate: a carrier''s catch-all rate prices them like domestic calls. Possible toll fraud; nothing is blocked automatically. Details: on lcr, journalctl -u kamailio --since -15min --grep TRUNKWATCH. To stop outbound calling from this trunk, on lcr run: dsip-trunk-outbound off 13'
       - eval_time: 3m
         alertname: Outbound call to an unrated destination
         exp_alerts:
