@@ -107,6 +107,21 @@ class ErrorsAndSettings(unittest.TestCase):
         self.assertTrue(qb.is_budget_error(Exception('... (max_statement_time exceeded)')))
         self.assertFalse(qb.is_budget_error(Exception(1146, "Table 'x' doesn't exist")))
 
+    def test_other_errors_on_budgeted_reads_are_not_budget_errors(self):
+        """SQLAlchemy echoes the statement, which now always names max_statement_time."""
+        orig = Exception(1146, "Table 'kamailio.nope' doesn't exist")
+        e = Exception('(pymysql.err.ProgrammingError) (1146, "Table \'kamailio.nope\' doesn\'t exist")\n'
+                      '[SQL: SET STATEMENT max_statement_time=29.87 FOR SELECT 1 FROM nope]')
+        e.orig = orig
+        self.assertFalse(qb.is_budget_error(e))
+        lost = Exception('(pymysql.err.OperationalError) (2013, \'Lost connection\')\n'
+                         '[SQL: SET STATEMENT max_statement_time=12.00 FOR SELECT 1]')
+        self.assertFalse(qb.is_budget_error(lost))
+        timeout = Exception('(pymysql.err.OperationalError) (1969, \'Query execution was interrupted '
+                            '(max_statement_time exceeded)\')\n[SQL: SET STATEMENT max_statement_time=1.00 FOR SELECT 1]')
+        timeout.orig = Exception(1969, 'Query execution was interrupted (max_statement_time exceeded)')
+        self.assertTrue(qb.is_budget_error(timeout))
+
     def test_budget_seconds(self):
         self.assertEqual(qb.budget_seconds(types.SimpleNamespace()), qb.DEFAULT_BUDGET_SEC)
         self.assertEqual(qb.budget_seconds(types.SimpleNamespace(ENHANCED_CDR_DB_BUDGET_SEC=45)), 45.0)

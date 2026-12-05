@@ -51,7 +51,10 @@ def is_budget_error(exc):
         args = getattr(e, 'args', None) or ()
         if args and args[0] == STATEMENT_TIMEOUT_ERRNO:
             return True
-    return 'max_statement_time' in str(exc)
+    # Not just 'max_statement_time': SQLAlchemy puts the statement in str(exc)
+    # ("[SQL: SET STATEMENT max_statement_time=... FOR ...]"), so every error
+    # on a budgeted read would contain it.
+    return 'max_statement_time exceeded' in str(exc)
 
 
 def budget_message(seconds):

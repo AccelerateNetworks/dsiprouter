@@ -6,19 +6,32 @@ tests:
   - interval: 1m
     input_series:
       # replay of 2026-12-05: GUI login times out, everything SIP is fine
+      # five failing runs, 12:25-12:29 UTC, then recovered
       - series: 'callpipe_health_check_ok{check="gui",sip_host="lcr",tier="prod"}'
-        values: '0x15'
+        values: '0 0 0 0 0 1 1 1'
       - series: 'callpipe_admin_web_up{sip_host="lcr",tier="prod"}'
-        values: '0x15'
+        values: '0 0 0 0 0 1 1 1'
+      - series: 'callpipe_gui_socket_backlog{sip_host="lcr",tier="prod",unit="dsiprouter.service"}'
+        values: '2 3 3 4 2 0 0 0'
       - series: 'callpipe_health_check_ok{check="sip_options",sip_host="sbc",tier="prod"}'
         values: '0x15'
       - series: 'callpipe_stir_cert_url_up{sip_host="sbc",tier="prod",url="https://cert.example.net"}'
         values: '0x15'
     alert_rule_test:
-      - eval_time: 12m
+      - eval_time: 4m
         alertname: SipHealthCheckFailing
         exp_alerts: []
-      - eval_time: 12m
+      - eval_time: 4m
+        alertname: AdminWebBusy
+        exp_alerts:
+          - exp_labels: {severity: warning, sip_host: lcr, tier: prod, unit: dsiprouter.service}
+            exp_annotations:
+              summary: 'lcr: admin web stuck on a long request'
+              description: 'Requests queued behind the single bjoern worker for 3+ min. Enhanced-CDR reports are capped by ENHANCED_CDR_DB_BUDGET_SEC (settings.py); journalctl -u dsiprouter shows which endpoint. Calls are not affected.'
+      - eval_time: 7m
+        alertname: AdminWebDown
+        exp_alerts: []
+      - eval_time: 4m
         alertname: AdminWebDown
         exp_alerts:
           - exp_labels: {severity: warning, sip_host: lcr, tier: prod}

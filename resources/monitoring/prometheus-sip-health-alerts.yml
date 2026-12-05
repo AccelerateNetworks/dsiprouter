@@ -88,18 +88,18 @@ groups:
     rules:
       - alert: AdminWebDown
         expr: callpipe_admin_web_up{tier="prod"} == 0
-        for: 10m
+        for: 3m
         labels: {severity: warning}
         annotations:
           summary: '{{ $labels.sip_host }}: admin web down'
           description: 'dSIPRouter admin web (:5000) not answering its login page; calls are not affected. callpipe_admin_web_failure reason: timeout = the single GUI worker is busy (see AdminWebBusy), bad_gateway = GUI process down, refused = nginx down. Runbook: systemctl status dsiprouter; journalctl -u dsiprouter -n 50'
       - alert: AdminWebBusy
         expr: callpipe_gui_socket_backlog{tier="prod"} > 0
-        for: 10m
+        for: 3m
         labels: {severity: warning}
         annotations:
           summary: '{{ $labels.sip_host }}: admin web stuck on a long request'
-          description: 'Requests queued behind the single bjoern worker for 10 min. Enhanced-CDR reports are capped by ENHANCED_CDR_DB_BUDGET_SEC (settings.py); journalctl -u dsiprouter shows which endpoint. Calls are not affected.'
+          description: 'Requests queued behind the single bjoern worker for 3+ min. Enhanced-CDR reports are capped by ENHANCED_CDR_DB_BUDGET_SEC (settings.py); journalctl -u dsiprouter shows which endpoint. Calls are not affected.'
       - alert: AdminWebServiceDown
         expr: (callpipe_gui_unit_active{tier="prod"} == 0) or (callpipe_gui_socket_listening{tier="prod"} == 0)
         for: 5m
