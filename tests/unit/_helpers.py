@@ -98,6 +98,17 @@ def extract_route(text, name):
         elif c == '#':
             i = text.index('\n', i)
             continue
+        elif text.startswith('$(', i):
+            # a transformation, $(var(x){re.subst,/([\\"])/\\\1/g}): its
+            # braces are balanced and a '"' inside is not a string
+            j, par = i + 1, 0
+            while j < len(text):
+                par += {'(': 1, ')': -1}.get(text[j], 0)
+                if par == 0:
+                    break
+                j += 1
+            i = j + 1
+            continue
         elif c == '{':
             depth += 1
         elif c == '}':

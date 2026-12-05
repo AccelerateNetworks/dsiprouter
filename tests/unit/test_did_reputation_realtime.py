@@ -1114,12 +1114,19 @@ class FromDisplay(unittest.TestCase):
         self.assertRegex(fd, r'if \(\$avp\(cnam_display\) == \$null && \$avp\(stir_disp\) != 1\) \{\s*return;')
         # CNAM name first, else the number
         self.assertRegex(fd, r'\$avp\(cnam_display\) != \$null\) \{\s*\$var\(fd_name\) = \$avp\(cnam_display\);')
-        self.assertRegex(fd, r'else \{\s*\$var\(fd_name\) = \$fU;')
-        # prefix + two spaces + name, quoted; the name alone quoted; the bare number not
-        self.assertIn('$fn = "\\"" + $avp(stir_disp_prefix) + "  " + $var(fd_name) + "\\"";', fd)
-        self.assertIn('$fn = "\\"" + $var(fd_name) + "\\"";', fd)
+        # else the number: $fU up to the first ';' (no ;cpc= user parameters), and
+        # no user part at all leaves the carrier's display alone (never "0")
+        self.assertIn('$var(fd_name) = $(fU{s.select,0,;});', fd)
+        self.assertRegex(fd, r'if \(strempty\(\$var\(fd_name\)\)\) \{\s*xlog\([^\n]*no caller number in From[^\n]*\n\s*return;')
+        # prefix + two spaces + name; a bare-token number unquoted; everything else a
+        # quoted-string with control characters dropped and \ and " escaped
+        self.assertIn('$var(fd_disp) = $avp(stir_disp_prefix) + "  " + $var(fd_name);', fd)
+        self.assertIn('$var(fd_name) =~ "^[-A-Za-z0-9.!%*_+`\'~]+$"', fd)
         self.assertIn('$fn = $var(fd_name);', fd)
-        self.assertEqual(len(re.findall(r'\$fn\s*=[^=]', fd)), 3)
+        self.assertIn('$var(fd_disp) = $(var(fd_disp){re.subst,/[[:cntrl:]]+//g});', fd)
+        self.assertIn('$var(fd_disp) = $(var(fd_disp){re.subst,/([\\\\"])/\\\\\\1/g});', fd)
+        self.assertIn('$fn = "\\"" + $var(fd_disp) + "\\"";', fd)
+        self.assertEqual(len(re.findall(r'\$fn\s*=[^=]', fd)), 2)
         # one positive log line per branch, with the Call-ID
         self.assertIn('xlog("L_INFO", "[FROM_DISPLAY] <$ci>', fd)
         self.assertNotIn('$var(cnam_name)', fd)     # a $var does not survive the suspension
