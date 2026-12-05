@@ -64,8 +64,10 @@ CREATE TABLE IF NOT EXISTS dsip_host_health_event (
 
 def run_checker(extra, timeout=55):
     """{check: (ok, detail)} from sip_health_check.py's stderr lines."""
+    # cron's PATH has no sbin: kamcmd lives in /usr/sbin
+    env = dict(os.environ, PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
     res = subprocess.run([sys.executable, CHECKER, '--stdout'] + list(extra),
-                         capture_output=True, text=True, timeout=timeout)
+                         capture_output=True, text=True, timeout=timeout, env=env)
     out = {}
     for line in res.stderr.splitlines():
         m = LINE_RE.match(line)
@@ -77,7 +79,7 @@ def run_checker(extra, timeout=55):
 
 
 def failed_units(ignore):
-    res = subprocess.run(['systemctl', '--failed', '--no-legend', '--plain', '--type=service'],
+    res = subprocess.run(['/usr/bin/systemctl', '--failed', '--no-legend', '--plain', '--type=service'],
                          capture_output=True, text=True, timeout=15)
     names = sorted({ln.split()[0] for ln in res.stdout.splitlines() if ln.strip()} - set(ignore))
     return (not names, 'failed: ' + ', '.join(names) if names else 'no failed units')
@@ -216,7 +218,7 @@ def main(argv=None):
             print('would mail:\n' + mail_body(host, alerts, state))
         return 0
     rc = 0
-    res = subprocess.run(['mysql', '-B', '-N', 'kamailio'], input=db_sql(host, state, transitions, now),
+    res = subprocess.run(['/usr/bin/mysql', '-B', '-N', 'kamailio'], input=db_sql(host, state, transitions, now),
                          text=True, capture_output=True)
     if res.returncode != 0:
         print('health_watch: mysql: ' + res.stderr.strip()[:300], file=sys.stderr)
