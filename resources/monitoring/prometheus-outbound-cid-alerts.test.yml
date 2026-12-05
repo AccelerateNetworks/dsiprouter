@@ -1,0 +1,29 @@
+# promtool test rules prometheus-outbound-cid-alerts.test.yml (run from this directory)
+rule_files: [prometheus-outbound-cid-alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'callpipe_outbound_cid_events_15m{action="603",gwgroupid="13",instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '0 0 2 2 0'
+      - series: 'callpipe_outbound_cid_events_15m{action="log",gwgroupid="none",instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '0 0 0 0 0'
+      - series: 'callpipe_outbound_cid_refresh_timestamp_seconds{instance="lcr.example.net:9105",sip_host="lcr",tier="prod"}'
+        values: '0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OutboundCidBlocked
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: OutboundCidBlocked
+        exp_alerts:
+          - exp_labels: {severity: warning, sip_host: lcr, gwgroupid: "13"}
+            exp_annotations:
+              summary: 'lcr: 2 outbound call(s) refused for an invalid caller ID (gwgroup 13)'
+              description: 'Runbook: python3 /opt/dsiprouter/scripts/call_decision_ingest.py show <number>; python3 /opt/dsiprouter/scripts/outbound_cid.py check <number>; allow a legitimate number with outbound_cid.py allow <number> "<reason>".'
+      - eval_time: 2m
+        alertname: OutboundCidBlockedBurst
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: OutboundCidWouldBlock
+        exp_alerts: []

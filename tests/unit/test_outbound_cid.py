@@ -45,6 +45,8 @@ class Normalize(unittest.TestCase):
         self.assertEqual(O.normalize('+442071234567'), ('442071234567', 'intl'))
         self.assertEqual(O.normalize('442071234567'), ('442071234567', 'intl'))
         self.assertEqual(O.normalize('anonymous'), ('', 'none'))
+        # + and a country code other than 1 is international whatever its length
+        self.assertEqual(O.normalize('+' + tn('656', '200')), (tn('656', '200'), 'intl'))
 
 
 class Verdicts(unittest.TestCase):

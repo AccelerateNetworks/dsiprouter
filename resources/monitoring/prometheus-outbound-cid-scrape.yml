@@ -1,0 +1,12 @@
+# Scrape job for the outbound caller-ID textfile (scripts/outbound_cid.py
+# refresh -> /var/lib/dsiprouter/metrics/outbound_cid.prom), served by the SIP
+# host's nginx at :9105/metrics/outbound_cid (callpipe-metrics-nginx.conf) to
+# the Prometheus server only. Merge under scrape_configs: in prometheus.yml.
+# List only hosts with #!define WITH_OUTBOUND_CID.
+  - job_name: outbound_cid
+    scheme: https
+    metrics_path: /metrics/outbound_cid
+    scrape_interval: 60s
+    static_configs:
+      - targets: ['lcr.example.net:9105']
+        labels: {sip_host: lcr, tier: prod}

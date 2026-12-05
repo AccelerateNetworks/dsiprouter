@@ -1,0 +1,34 @@
+# Alert rules for outbound caller-ID sanitization (route[OUTBOUND_CID_CHECK],
+# scripts/outbound_cid.py). Drop into Prometheus' rule_files directory.
+# severity critical goes to ntfy, everything else to email (alertmanager.yml).
+#   OutboundCidBlocked       a customer call was refused (603) for an invalid caller ID
+#   OutboundCidBlockedBurst  many refusals: a customer PBX is misconfigured, or bad data
+#   OutboundCidWouldBlock    log-only mode saw a call it would refuse
+#   OutboundCidStale         the refresh job stopped (queue, verdicts and metrics go stale)
+groups:
+  - name: outbound_cid
+    rules:
+      - alert: OutboundCidBlocked
+        expr: max by (sip_host, gwgroupid) (callpipe_outbound_cid_events_15m{action="603"}) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: {{ $value }} outbound call(s) refused for an invalid caller ID (gwgroup {{ $labels.gwgroupid }})'
+          description: 'Runbook: python3 /opt/dsiprouter/scripts/call_decision_ingest.py show <number>; python3 /opt/dsiprouter/scripts/outbound_cid.py check <number>; allow a legitimate number with outbound_cid.py allow <number> "<reason>".'
+      - alert: OutboundCidBlockedBurst
+        expr: sum by (sip_host) (callpipe_outbound_cid_events_15m{action="603"}) >= 20
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: {{ $value }} outbound calls refused for invalid caller IDs in 15 min'
+          description: 'A customer PBX sends extensions or zeros as caller ID, or the verdict data is wrong. Undo fast: kamcmd cfg.seti outbound_cid action 1 (log only).'
+      - alert: OutboundCidWouldBlock
+        expr: max by (sip_host, gwgroupid) (callpipe_outbound_cid_events_15m{action="log"}) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: log-only caller-ID check would have refused {{ $value }} call(s) (gwgroup {{ $labels.gwgroupid }})'
+      - alert: OutboundCidStale
+        expr: time() - callpipe_outbound_cid_refresh_timestamp_seconds > 1800
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: outbound caller-ID refresh not running'
+          description: 'Runbook: tail /var/log/dsiprouter_outbound_cid.log; python3 /opt/dsiprouter/scripts/outbound_cid.py refresh'

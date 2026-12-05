@@ -79,6 +79,8 @@ def normalize(raw):
     digits = re.sub(r'[^0-9]', '', raw)
     if not digits:
         return '', 'none'
+    if raw.startswith('+') and not raw.startswith('+1'):
+        return digits, 'intl'
     if re.fullmatch(r'[0-9]{10}', digits):
         return '1' + digits, 'nanp'
     if re.fullmatch(r'1[0-9]{10}', digits):
@@ -274,7 +276,7 @@ def reload_if_changed():
     for view, ht in (('dsip_outbound_cid_block_h', 'ocidblk'), ('dsip_outbound_cid_allow_h', 'ocidallow')):
         if old.get(view) != now[view]:
             res = subprocess.run(['kamcmd', 'htable.reload', ht], capture_output=True, text=True)
-            if res.returncode == 0:
+            if res.returncode == 0 and 'error' not in (res.stdout + res.stderr).lower():
                 changed.append(ht)
             else:
                 now[view] = old.get(view, '')     # try again next run
