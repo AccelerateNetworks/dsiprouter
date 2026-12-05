@@ -229,6 +229,22 @@ class HealthParsing(unittest.TestCase):
             A.require_replication = True
             self.assertFalse(hc.check_replication(A, hc.Metrics())[0])
 
+    def test_systemd_failed_units_with_ignore_list(self):
+        class A:
+            ignore_units = 'apiban.service'
+        out = 'apiban.service loaded failed failed APIBAN\ndsip-init.service loaded failed failed Init\n'
+        m = hc.Metrics()
+        with unittest.mock.patch.object(hc, 'run', return_value=(0, out, '')):
+            ok, msg = hc.check_systemd(A, m)
+        self.assertFalse(ok)
+        self.assertEqual(msg, 'failed: dsip-init.service')
+        text = m.render()
+        self.assertIn('callpipe_systemd_failed_units 1', text)
+        self.assertIn('unit="apiban.service"', text)
+        A.ignore_units = 'apiban.service,dsip-init.service'
+        with unittest.mock.patch.object(hc, 'run', return_value=(0, out, '')):
+            self.assertEqual(hc.check_systemd(A, hc.Metrics()), (True, 'no failed units (2 ignored)'))
+
     def test_names_kept_for_vertical_output(self):
         class A:
             mysql = 'mysql'

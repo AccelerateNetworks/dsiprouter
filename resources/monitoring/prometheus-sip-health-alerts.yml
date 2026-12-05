@@ -1,0 +1,67 @@
+# Alert rules for the SIP hosts' health checker (scripts/sip_health_check.py via
+# callpipe-health.timer). Drop into Prometheus' rule_files directory
+# (/etc/prometheus/alerting-rules/sip_health.yml on monitoring0).
+# severity critical goes to ntfy, everything else to email (alertmanager.yml).
+# tier="lab" hosts (sbc3) never page.
+groups:
+  - name: sip_health
+    rules:
+      - alert: SipHealthCheckFailing
+        expr: callpipe_health_check_ok{tier="prod"} == 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: health check {{ $labels.check }} failing'
+          description: 'On the host: systemctl status callpipe-health; /usr/bin/python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout'
+      - alert: SipHealthCheckFailingLab
+        expr: callpipe_health_check_ok{tier="lab"} == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }} (lab): health check {{ $labels.check }} failing'
+      - alert: SipHealthStale
+        expr: time() - callpipe_health_last_run_timestamp_seconds > 300
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: health timer has not run for 5 minutes'
+      - alert: SipHealthScrapeDown
+        expr: up{job=~"sip_health|sip_health_lab"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: health metrics not reachable at {{ $labels.instance }}'
+      - alert: SipReplicationBroken
+        expr: (callpipe_mariadb_replication_io_running{tier="prod"} == 0) or (callpipe_mariadb_replication_sql_running{tier="prod"} == 0)
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: replication {{ $labels.connection }} thread stopped'
+          description: 'SHOW SLAVE "{{ $labels.connection }}" STATUS\G on the host; Last_SQL_Error says which table and row.'
+      - alert: SipReplicationLag
+        expr: callpipe_mariadb_replication_lag_seconds{tier="prod"} > 60
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: replication {{ $labels.connection }} {{ $value }}s behind'
+      - alert: SipKamailioShmLow
+        expr: callpipe_kamailio_shm_free_ratio < 0.10
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: Kamailio has less than 10% shared memory free'
+      - alert: SipDispatcherSetWithoutActiveDestination
+        expr: |
+          sum by (sip_host, set) (callpipe_dispatcher_destinations{state="active", tier="prod"}) == 0
+          and
+          sum by (sip_host, set) (callpipe_dispatcher_destinations{state!="disabled", tier="prod"}) > 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.sip_host }}: dispatcher set {{ $labels.set }} has no active destination'
+      - alert: SipSystemdUnitFailed
+        expr: callpipe_systemd_failed_units > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.sip_host }}: {{ $value }} failed systemd service(s) not on the ignore list'

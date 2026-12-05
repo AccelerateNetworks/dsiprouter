@@ -1,0 +1,5 @@
+# /etc/default/callpipe-health: arguments for scripts/sip_health_check.py.
+# The textfile is served by nginx (callpipe-metrics-nginx.conf) at /metrics/health.
+# --require-replication on hosts that receive replication (lcr, sbc).
+# --ignore-units: services already known to be failed (still exported, ignored=1).
+HEALTH_ARGS="--textfile-dir /var/lib/dsiprouter/metrics --require-replication --ignore-units "

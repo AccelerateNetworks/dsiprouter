@@ -8,6 +8,7 @@ Checks (stdlib only, read-only against the local host):
   rtpengine  NG protocol "ping" on the control socket from rtpengine.conf
   mariadb    SELECT 1 over the local socket, thread usage
   replication SHOW ALL SLAVES STATUS: IO/SQL threads and lag per connection
+  systemd    services in the failed state (--ignore-units for known ones)
   gui        GET the GUI login page over HTTPS (certificate not verified: local)
   sip        SIP OPTIONS to every kamailio listening socket (inbound path:
              the same sockets carriers and customers hit); TLS ports use TLS,
@@ -303,6 +304,24 @@ def check_mariadb(args, m):
         if k in st and st[k].isdigit():
             m.add(name, int(st[k]), help_text=f'MariaDB {k}')
     return True, f"{st.get('Threads_connected', '?')} threads"
+
+
+def check_systemd(args, m):
+    """Services in the failed state, minus --ignore-units. One series per failed unit."""
+    try:
+        rc, out, err = run(['systemctl', '--failed', '--no-legend', '--plain', '--type=service'])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f'systemctl failed: {e}'
+    if rc != 0:
+        return False, 'systemctl --failed: ' + err.strip()[:120]
+    ignore = {u.strip() for u in args.ignore_units.split(',') if u.strip()}
+    failed = sorted({ln.split()[0] for ln in out.splitlines() if ln.strip()})
+    for unit in failed:
+        m.add('callpipe_systemd_unit_failed', 1, {'unit': unit, 'ignored': str(int(unit in ignore))},
+              'A systemd service in the failed state (ignored=1: on --ignore-units)')
+    bad = [u for u in failed if u not in ignore]
+    m.add('callpipe_systemd_failed_units', len(bad), help_text='Failed services not on --ignore-units')
+    return (not bad, 'failed: ' + ', '.join(bad)) if bad else (True, f'no failed units ({len(failed)} ignored)')
 
 
 def check_replication(args, m):
@@ -759,7 +778,7 @@ def check_synthetic(args, m):
 
 CHECKS = [('kamailio', check_kamailio), ('dispatcher', check_dispatcher), ('rtpengine', check_rtpengine),
           ('mariadb', check_mariadb), ('replication', check_replication), ('gui', check_gui),
-          ('sip_options', check_sip)]
+          ('sip_options', check_sip), ('systemd', check_systemd)]
 
 
 def parser():
@@ -777,6 +796,7 @@ def parser():
     p.add_argument('--mysql-defaults-file', default='')
     p.add_argument('--require-replication', action='store_true')
     p.add_argument('--max-repl-lag', type=int, default=60)
+    p.add_argument('--ignore-units', default='', help='comma list of systemd services allowed to be failed')
     p.add_argument('--gui-url', default='https://127.0.0.1:5000/login')
     p.add_argument('--gui-marker', default='', help='text that must appear on the GUI page')
     p.add_argument('--skip-ports', default='5090', help='kamailio ports not probed (DMQ)')
