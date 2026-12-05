@@ -1,0 +1,41 @@
+# promtool test rules prometheus-sip-health-alerts.test.yml (run from this directory)
+# Replays 2026-12-05: a slow admin GUI must not page as SIP; SIP OPTIONS and the STIR cert URL still do.
+rule_files: [prometheus-sip-health-alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      # replay of 2026-12-05: GUI login times out, everything SIP is fine
+      - series: 'callpipe_health_check_ok{check="gui",sip_host="lcr",tier="prod"}'
+        values: '0x15'
+      - series: 'callpipe_admin_web_up{sip_host="lcr",tier="prod"}'
+        values: '0x15'
+      - series: 'callpipe_health_check_ok{check="sip_options",sip_host="sbc",tier="prod"}'
+        values: '0x15'
+      - series: 'callpipe_stir_cert_url_up{sip_host="sbc",tier="prod",url="https://cert.example.net"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: SipHealthCheckFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AdminWebDown
+        exp_alerts:
+          - exp_labels: {severity: warning, sip_host: lcr, tier: prod}
+            exp_annotations:
+              summary: 'lcr: admin web down'
+              description: 'dSIPRouter admin web (:5000) not answering its login page; calls are not affected. callpipe_admin_web_failure reason: timeout = the single GUI worker is busy (see AdminWebBusy), bad_gateway = GUI process down, refused = nginx down. Runbook: systemctl status dsiprouter; journalctl -u dsiprouter -n 50'
+      - eval_time: 12m
+        alertname: SipOptionsFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, sip_host: sbc, tier: prod, check: sip_options}
+            exp_annotations:
+              summary: 'sbc: SIP OPTIONS failing'
+              description: 'A Kamailio socket stopped answering OPTIONS; callpipe_sip_listener_up == 0 names it. Runbook: python3 /opt/dsiprouter/scripts/sip_health_check.py --stdout --skip gui,gui_unit,stir_cert'
+      - eval_time: 12m
+        alertname: StirCertUrlFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, sip_host: sbc, tier: prod, url: 'https://cert.example.net'}
+            exp_annotations:
+              summary: 'STIR cert URL unreachable or invalid (from sbc)'
+              description: 'Carriers fetch https://cert.example.net (x5u) to verify our signed calls; while it fails they may treat them as unverified. HTTP status: callpipe_stir_cert_http_status. Runbook: journalctl -u callpipe-health -n 5 | grep stir_cert; curl -sv https://cert.example.net/ | openssl x509 -noout -enddate'
