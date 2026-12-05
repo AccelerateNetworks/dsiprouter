@@ -1050,9 +1050,10 @@ async def o36_trunk_watch_logs_and_never_blocks(S):
     hits = [l for l in S.kamlog("TRUNKWATCH") if c.d.call_id in l]
     if "route[TRUNK_WATCH_RATE]" in S.cfg_text:
         # judged by what the carrier charges: the deck prices no international destination
-        S.check(len(hits) == 1 and '"kind":"unrated"' in hits[0] and '"class":"international"' in hits[0]
+        want = '"kind":"rate_suspect"' if "rate_suspect" in S.cfg_text else '"kind":"unrated"'
+        S.check(len(hits) == 1 and want in hits[0] and '"class":"international"' in hits[0]
                 and '"action":"log"' in hits[0],
-                f"international destination logged once, unrated ({len(hits)}; final {r.code if r else 'timeout'})")
+                f"international destination logged once, {want} ({len(hits)}; final {r.code if r else 'timeout'})")
     else:
         S.check(len(hits) == 1 and '"kind":"international"' in hits[0] and '"action":"log"' in hits[0],
                 f"international destination logged once ({len(hits)}; final {r.code if r else 'timeout'})")
@@ -1731,15 +1732,15 @@ def _tw_lines(S, call_id):
     return out
 
 
-def _tw_deck(rates):
-    """deck rows for TW_PREFIX: {carrier_id: rate}; carriers left out get `rates[None]`"""
-    sql(f"DELETE FROM dsip_lcr_ratedeck WHERE dest_code='{TW_PREFIX}'")
+def _tw_deck(rates, prefix=TW_PREFIX):
+    """deck rows for prefix: {carrier_id: rate}; carriers left out get `rates[None]`"""
+    sql(f"DELETE FROM dsip_lcr_ratedeck WHERE dest_code='{prefix}'")
     for row in sql("SELECT id FROM dsip_lcr_carriers") or []:
         cid = int(row["id"])
         r = rates.get(cid, rates.get(None))
         if r is not None:
             sql(f"INSERT INTO dsip_lcr_ratedeck (carrier_id, dest_code, inter_rate, intra_rate, enabled) "
-                f"VALUES ({cid}, '{TW_PREFIX}', {r}, {r}, 1)")
+                f"VALUES ({cid}, '{prefix}', {r}, {r}, 1)")
 
 
 def _tw_carrier_of(S, label):
@@ -1824,7 +1825,7 @@ async def o43_trunk_watch_high_rate(S):
         sql(f"DELETE FROM dsip_lcr_ratedeck WHERE dest_code='{TW_PREFIX}'")
 
 
-async def o44_trunk_watch_unrated(S):
+async def o44_trunk_watch_unpriced_international(S):
     if not _tw_has_rate(S):
         return
     S.uas("carrier", ["answer"])
@@ -1832,10 +1833,12 @@ async def o44_trunk_watch_unrated(S):
     c, r = await S.call(pbx(S), intl, OUT_CLI, answer_hold=0.3)
     await asyncio.sleep(0.5)
     tw = _tw_lines(S, c.d.call_id)
+    # no deck rate: unrated, and as an international number rate_suspect (one line)
+    want = "rate_suspect" if "rate_suspect" in S.cfg_text else "unrated"
     S.check(r is not None and r.code == 200, "answered: nothing is refused")
-    S.check(len(tw) == 1 and tw[0].get("kind") == "unrated" and tw[0].get("rate") is None
+    S.check(len(tw) == 1 and tw[0].get("kind") == want and tw[0].get("rate") is None
             and tw[0].get("class") == "international" and tw[0].get("stage") == "route",
-            f"one unrated line, rate null ({tw})")
+            f"one {want} line, rate null ({tw})")
     # 911 and other short numbers are never judged
     c2, r2 = await S.call(pbx(S), "911", "5550144", answer_hold=0.3, final_timeout=30)
     S.check(not [l for l in _tw_lines(S, c2.d.call_id) if l.get("kind") in ("unrated", "high_rate")],
@@ -1866,6 +1869,54 @@ async def o45_trunk_watch_failover_to_pricier_carrier(S):
         S.note(f"first={fname} second={second}")
     finally:
         sql(f"DELETE FROM dsip_lcr_ratedeck WHERE dest_code='{TW_PREFIX}'")
+
+
+
+async def o47_trunk_watch_caribbean_via_catch_all(S):
+    # the deck's catch-all "1" row prices +1 876 like a domestic call (0.002): rate_suspect;
+    # priced above max_rate it is high_rate, one line, not two
+    if not _tw_has_rate(S) or "rate_suspect" not in S.cfg_text:
+        S.note("config has no rate_suspect")
+        return
+    S.uas("carrier", ["answer"])
+    n = "+1876" + "555" + "0147"                 # built here: a placeholder
+    c, r = await S.call(pbx(S), n, OUT_CLI, answer_hold=0.3)
+    await asyncio.sleep(0.5)
+    tw = _tw_lines(S, c.d.call_id)
+    pci = [l for l in S.kamlog("P-Charge-Info: carrier=") if c.d.call_id in l]
+    S.check(r is not None and r.code == 200, "answered: nothing is refused")
+    S.check(len(pci) == 1 and "rate=0.002000" in pci[0], "priced by the catch-all at 0.002")
+    S.check(len(tw) == 1 and tw[0].get("kind") == "rate_suspect" and tw[0].get("class") == "caribbean"
+            and tw[0].get("rate") == 0.002 and tw[0].get("stage") == "route" and tw[0].get("carrier"),
+            f"one rate_suspect line, class caribbean, rate 0.002 ({tw})")
+    _tw_deck({None: "0.250000"}, prefix="1876555")
+    try:
+        c2, r2 = await S.call(pbx(S), "+1876" + "555" + "0148", OUT_CLI, answer_hold=0.3)
+        await asyncio.sleep(0.5)
+        tw2 = _tw_lines(S, c2.d.call_id)
+        S.check(len(tw2) == 1 and tw2[0].get("kind") == "high_rate" and tw2[0].get("class") == "caribbean",
+                f"priced 0.25: one high_rate line ({tw2})")
+    finally:
+        sql("DELETE FROM dsip_lcr_ratedeck WHERE dest_code='1876555'")
+
+
+async def o48_trunk_watch_premium_900_and_976(S):
+    if not _tw_has_rate(S) or "rate_suspect" not in S.cfg_text:
+        S.note("config has no rate_suspect")
+        return
+    S.uas("carrier", ["answer"])
+    got = {}
+    for what, n in (("900", "+1900" + "555" + "0148"), ("976", "+1206" + "976" + "0148"),
+                    ("tollfree_976", "+1866" + "976" + "0148")):
+        c, r = await S.call(pbx(S), n, OUT_CLI, answer_hold=0.3)
+        await asyncio.sleep(0.5)
+        got[what] = (r.code if r else None, _tw_lines(S, c.d.call_id))
+    for what in ("900", "976"):
+        code, tw = got[what]
+        S.check(code == 200 and len(tw) == 1 and tw[0].get("kind") == "rate_suspect"
+                and tw[0].get("class") == "premium", f"{what}: one rate_suspect line, class premium ({tw})")
+    code, tw = got["tollfree_976"]
+    S.check(code == 200 and not tw, f"toll-free 866-976: nothing logged ({tw})")
 
 
 SCENARIOS = [
@@ -1912,8 +1963,10 @@ SCENARIOS = [
     ("o41_trunk_watch_tollfree_976_not_flagged", o41_trunk_watch_tollfree_976_not_flagged, {"role": "lcr"}),
     ("o42_trunk_watch_cheap_us_call", o42_trunk_watch_cheap_us_call, {"role": "lcr"}),
     ("o43_trunk_watch_high_rate", o43_trunk_watch_high_rate, {"role": "lcr"}),
-    ("o44_trunk_watch_unrated", o44_trunk_watch_unrated, {"role": "lcr"}),
+    ("o44_trunk_watch_unpriced_international", o44_trunk_watch_unpriced_international, {"role": "lcr"}),
     ("o45_trunk_watch_failover_to_pricier_carrier", o45_trunk_watch_failover_to_pricier_carrier, {"role": "lcr", "timeout": 120}),
+    ("o47_trunk_watch_caribbean_via_catch_all", o47_trunk_watch_caribbean_via_catch_all, {"role": "lcr"}),
+    ("o48_trunk_watch_premium_900_and_976", o48_trunk_watch_premium_900_and_976, {"role": "lcr"}),
     ("i01_sinch_did_answer_bye", i01_sinch_did_answer_bye, {"role": "sbc"}),
     ("i02_sinch_did_cancel", i02_sinch_did_cancel, {"role": "sbc"}),
     ("i03_sinch_did_reinvite_pbx_bye", i03_sinch_did_reinvite_pbx_bye, {"role": "sbc"}),
