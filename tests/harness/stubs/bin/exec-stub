@@ -1,0 +1,15 @@
+#!/bin/sh
+# Generic stand-in for the site scripts Kamailio calls with exec_avp()
+# (/usr/local/bin is replaced by this directory inside Kamailio's mount
+# namespace). Each call is logged; the reply comes from the scenario's
+# control file /run/sipharness/ctl/exec/<script-name>/<first-arg>, or
+# .../default, or nothing (which the configs treat as timeout/no data).
+name=$(basename "$0")
+ctl=/run/sipharness/ctl/exec/$name
+reply=""
+if [ -f "$ctl/$1" ]; then reply=$(cat "$ctl/$1")
+elif [ -f "$ctl/default" ]; then reply=$(cat "$ctl/default")
+fi
+printf '%s\t%s\t%s\t%s\n' "$(date +%s.%N)" "$name" "$*" "$reply" >> /run/sipharness/ctl/exec.log
+[ -n "$reply" ] && printf '%s\n' "$reply"
+exit 0

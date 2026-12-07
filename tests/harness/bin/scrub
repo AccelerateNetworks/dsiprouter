@@ -1,0 +1,5 @@
+#!/bin/sh
+# Mask credentials in any text piped through it (DB URLs, password/token/key
+# assignments, Authorization headers).
+exec sed -E -e "s#(mysql|postgres|redis|http|https)://[^/@ ]*@#\1://***@#g" \
+  -e "s#([Pp]ass(word)?|[Tt]oken|[Ss]ecret|[Aa]pi[_-]?[Kk]ey|[Aa]uthorization)([\"' ]*[:=][\"' ]*)[^\"' ,;)]+#\1\3***#g"
