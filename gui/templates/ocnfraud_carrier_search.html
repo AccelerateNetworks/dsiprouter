@@ -34,7 +34,7 @@
 
     {% if calls %}
     <p>Rows tinted green landed on a real inbound route -- Kamailio's actual post-routing destination (Routed To)
-       differs from Rule ID 67's hard-forward target, +12065550199. Untinted rows were forwarded there instead of
+       differs from Rule ID 67's hard-forward target, {{ rule67_display }}. Untinted rows were forwarded there instead of
        reaching their originally-dialed destination.</p>
     <p><strong>Evidence</strong> -- a Rule 67 Fwd call is automatically citable in its signer's escalation draft. A Real
        Route call can be flagged as evidence with a reason (e.g. "Invalid phone number"); each flag is filed under the

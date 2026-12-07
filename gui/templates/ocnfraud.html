@@ -310,9 +310,9 @@
     <div class="ocnfraud-section">
       <details class="ocnfraud-collapsible">
         <summary><h4>✍️ All Signers ({{ signers|length }} seen, at least 5 calls in the window)</h4></summary>
-      <p>Unfiltered by fraud thresholds -- this is every signer with enough volume to judge, known OCN or not. Sorted by short-duration rate. Carrier is the registry name if registered, otherwise decoded straight from the signing certificate's Subject. Rows tinted red have an open escalation. The "Rule 67 Fwd" column is the share of a signer's calls that Kamailio actually routed to Rule ID 67's hard-forward target, +12065550199 (a victim/complainant line under active investigation) -- read off the CDR's actual routed destination, not the carrier-attested dest_tn, since our own forwarding never rewrites the signed Identity header. Shaded orange in proportion to the percentage.</p>
+      <p>Unfiltered by fraud thresholds -- this is every signer with enough volume to judge, known OCN or not. Sorted by short-duration rate. Carrier is the registry name if registered, otherwise decoded straight from the signing certificate's Subject. Rows tinted red have an open escalation. The "Rule 67 Fwd" column is the share of a signer's calls that Kamailio actually routed to Rule ID 67's hard-forward target, {{ rule67_display }} (a victim/complainant line under active investigation) -- read off the CDR's actual routed destination, not the carrier-attested dest_tn, since our own forwarding never rewrites the signed Identity header. Shaded orange in proportion to the percentage.</p>
       <table class="table table-striped table-centered">
-        <thead><tr><th>OCN</th><th>Carrier</th><th>Calls</th><th>Avg Duration</th><th>Short-Duration Rate</th><th>B/C Attest Rate</th><th>Rule 67 Fwd (+12065550199)</th><th>Actions</th></tr></thead>
+        <thead><tr><th>OCN</th><th>Carrier</th><th>Calls</th><th>Avg Duration</th><th>Short-Duration Rate</th><th>B/C Attest Rate</th><th>Rule 67 Fwd ({{ rule67_display }})</th><th>Actions</th></tr></thead>
         <tbody>
           {% for row in signers|sort(attribute='short_rate', reverse=True) %}
           <tr {% if row.ocn_code in escalated_ocns %}style="--bs-table-bg: rgba(217, 83, 79, 0.15);"{% endif %}>

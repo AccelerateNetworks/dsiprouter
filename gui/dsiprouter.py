@@ -113,6 +113,14 @@ ansi_converter = Ansi2HTMLConverter(inline=True)
 auth_modules = []
 
 
+def _nanp_display(tn):
+    """'4255550100' / '+14255550100' -> '425-555-0100' (anything else unchanged)."""
+    d = ''.join(ch for ch in str(tn) if ch.isdigit())
+    if len(d) == 11 and d.startswith('1'):
+        d = d[1:]
+    return f"{d[:3]}-{d[3:6]}-{d[6:]}" if len(d) == 10 else str(tn)
+
+
 @app.before_first_request
 def before_first_request():
     # replace werkzeug and sqlalchemy loggers
@@ -2253,6 +2261,7 @@ def displayOcnFraud(draft=None, draft_error=None, rmd_ocn_code=None, rmd_search_
 
         return render_template(
             'ocnfraud.html',
+            rule67_display=_nanp_display(ocnfraud_detect.RULE67_TN),
             registry=ocnfraud_registry.list_registry(),
             cert_map_count=ocnfraud_registry.count_cert_map(),
             escalations=ocnfraud_escalation.list_open(),
@@ -2338,6 +2347,7 @@ def displayOcnFraudSignerCalls():
 
         return render_template(
             'ocnfraud_signer.html',
+            rule67_display=_nanp_display(ocnfraud_detect.RULE67_TN),
             ocn_code=ocn_code,
             x5u=x5u,
             orig_tn=orig_tn,
@@ -2496,6 +2506,7 @@ def displayOcnFraudCarrierSearch():
 
         return render_template(
             'ocnfraud_carrier_search.html',
+            rule67_display=_nanp_display(ocnfraud_detect.RULE67_TN),
             carrier=carrier,
             calls=calls,
             search_limit=ocnfraud_analytics.CARRIER_SEARCH_LIMIT,
@@ -2651,7 +2662,8 @@ def displayAiScreeningOutcomes():
 
         rows, summary = ai_screening_outcomes.list_outcomes(limit=limit, verdict=verdict)
         return render_template('ai_screening_outcomes.html', rows=rows, summary=summary,
-                               verdict=verdict, limit=limit, rule67_display='425-555-0100')
+                               verdict=verdict, limit=limit,
+                               rule67_display=_nanp_display(ocnfraud_detect.RULE67_TN))
 
     except http_exceptions.HTTPException as ex:
         debugException(ex)

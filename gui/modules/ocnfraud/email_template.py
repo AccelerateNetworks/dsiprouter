@@ -5,14 +5,27 @@ on). report.py fills this in and writes it to a file for a human to review
 and send -- nothing in this module calls sendEmail().
 """
 
+# Site values live in the host's /etc/dsiprouter/gui/settings.py, never in git
+# (docs/site-ops/SECRETS.md). The defaults are placeholders: a draft showing
+# them means the host's settings.py is missing these two entries.
+import sys
+if sys.path[0] != '/etc/dsiprouter/gui':
+    sys.path.insert(0, '/etc/dsiprouter/gui')
+try:
+    import settings
+except ImportError:  # unit tests import this module without a site settings.py
+    settings = None
+
+SIGNATURE_PHONE = getattr(settings, 'OCNFRAUD_SIGNATURE_PHONE', None) or '206-555-0105'
+
 SIGNATURE = (
     "--\n"
     "Sincerely,\n"
     "Accelerate Networks Trust & Safety\n"
-    "206-555-0105 (call/text)"
+    f"{SIGNATURE_PHONE} (call/text)"
 )
 
-CC_ADDRESS = "kyc@example.com"
+CC_ADDRESS = getattr(settings, 'OCNFRAUD_CC_ADDRESS', None) or 'kyc@example.com'
 
 SUBJECT_TEMPLATE = "Unsolicited calls attested by {ocn_code} ({carrier_name})"
 

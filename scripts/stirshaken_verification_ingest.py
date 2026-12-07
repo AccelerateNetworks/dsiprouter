@@ -274,23 +274,27 @@ def _read_new_lines(path, state, key):
     restarts from 0 in that case. Never consumes a trailing partial line
     (one not yet terminated by \\n), since that may still be mid-write.
     """
+    # Open first, then fstat the open handle: no stat-vs-open rotation race.
+    # Any OSError (missing, unreadable, I/O error) propagates to _main, which
+    # exits 1 without saving state.
+    # O_NONBLOCK so a FIFO planted at the path can't hang the open; no
+    # O_NOFOLLOW, since a log may legitimately be a symlink.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        st = os.stat(path)
-    except OSError:
-        return [], state.get(key)
-
-    entry = state.get(key)
-    if entry is None or entry.get("inode") != st.st_ino or entry.get("offset", 0) > st.st_size:
-        offset = 0
-    else:
-        offset = entry["offset"]
-
-    try:
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read()
-    except OSError:
-        return [], entry
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path}: not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as f:
+        entry = state.get(key)
+        if entry is None or entry.get("inode") != st.st_ino or entry.get("offset", 0) > st.st_size:
+            offset = 0
+        else:
+            offset = entry["offset"]
+        f.seek(offset)
+        data = f.read()
 
     last_newline = data.rfind(b"\n")
     if last_newline == -1:
@@ -391,8 +395,19 @@ def _main():
     if first_run:
         state = {}
 
-    kam_lines, kam_entry = _read_new_lines(KAMAILIO_LOG, state, "kamailio")
-    nginx_lines, nginx_entry = _read_new_lines(NGINX_LOG, state, "nginx")
+    # A missing/unreadable log stops the run without saving state. Saving
+    # anyway kept the state file fresh while nothing was read (2026-11-30: a
+    # wrong log path for 16 hours), so the route monitor's stalled-ingest guard
+    # never tripped and it judged every call with no fetch data. Exiting lets
+    # that guard work. NOTE: this relies on logrotate using `create` (or
+    # `copytruncate`) for both logs; `nocreate` leaves the file absent until
+    # the next log write, stalling ingest (and the route monitor) meanwhile.
+    try:
+        kam_lines, kam_entry = _read_new_lines(KAMAILIO_LOG, state, "kamailio")
+        nginx_lines, nginx_entry = _read_new_lines(NGINX_LOG, state, "nginx")
+    except OSError as ex:
+        _warn(f"log file missing or unreadable, state not saved: {ex}")
+        sys.exit(1)
     if kam_entry is not None:
         state["kamailio"] = kam_entry
     if nginx_entry is not None:

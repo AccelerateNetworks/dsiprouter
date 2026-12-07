@@ -306,4 +306,12 @@ LOAD_SETTINGS_FROM = 'file'
 # example for ldap module:
 # AUTH_MODULES = {"ldap": {"LDAP_HOST":"ldap://ldap.dopensource.com", "USER_SEARCH_BASE":"ou=People,dc=dopensource,dc=com", "GROUP_SEARCH_BASE":"dc=dopensource,dc=com", "GROUP_MEMBER_ATTRIBUTE":"memberUid", "REQUIRED_GROUP":"support", "USER_ATTRIBUTE":"uid"}}
 AUTH_MODULES = {}
+
+# OCN fraud site values; set these in the host's /etc/dsiprouter/gui/settings.py.
+# Empty means the placeholder fallbacks in the code are used.
+# Rule 67 hard-forward TN (any NANP format; the RULE67_TN env var wins)
+RULE67_TN = ''
+# Cc address and signature phone on fraud draft emails
+OCNFRAUD_CC_ADDRESS = ''
+OCNFRAUD_SIGNATURE_PHONE = ''
 ############### End Local-Only Settings ##################

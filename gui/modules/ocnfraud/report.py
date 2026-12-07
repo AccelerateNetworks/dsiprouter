@@ -31,7 +31,7 @@ from datetime import datetime
 from .db import connection
 from .detect import RULE67_TN
 from .tn_mismatch import _normalize_tn_sql, format_tn10
-from .email_template import render_email, render_mismatch_email, CC_ADDRESS
+from .email_template import render_email, render_mismatch_email, CC_ADDRESS, SIGNATURE_PHONE
 from .registry import EXEMPT_OCNS
 
 # Effectively "since data collection began" -- this system hasn't been
@@ -184,6 +184,7 @@ def generate(ocn_code, window_hours=ALL_TIME_WINDOW_HOURS, limit=50, rule67_tn=R
         'carrier_name': registry_row['carrier_name'],
         'to': registry_row['robocall_mitigation_contact_email'] or None,
         'cc': CC_ADDRESS,
+        'signature_phone': SIGNATURE_PHONE,
         'subject': email['subject'],
         'text_body': email['text_body'],
         # separate, shorter body specifically for the mailto: link -- see
@@ -256,6 +257,7 @@ def generate_mismatch_report(ocn_code, window_hours=ALL_TIME_WINDOW_HOURS, limit
         'carrier_name': registry_row['carrier_name'],
         'to': registry_row['robocall_mitigation_contact_email'] or None,
         'cc': CC_ADDRESS,
+        'signature_phone': SIGNATURE_PHONE,
         'subject': email['subject'],
         'text_body': email['text_body'],
         'mailto_body': email['mailto_body'],
