@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+
+# Debug this script if in debug mode
+(( $DEBUG == 1 )) && set -x
+
+# Import dsip_lib utility / shared functions if not already
+if [[ "$DSIP_LIB_IMPORTED" != "1" ]]; then
+    . ${DSIP_PROJECT_DIR}/dsiprouter/dsip_lib.sh
+fi
+
+function install() {
+    if ! systemctl is-active -q systemd-resolved; then
+        printerr 'systemd-resolved is required for this deployment'
+        echo 'install systemd-resolved and then retry installation'
+        return 1
+    fi
+
+    apt-get install -y dnsmasq
+
+    if (( $? != 0 )); then
+        printerr 'Failed installing new dns stack'
+        return 1
+    fi
+
+    # configure init.d daemon
+    cp -f ${DSIP_PROJECT_DIR}/dnsmasq/init.d/dnsmasq /etc/init.d/dnsmasq
+    chmod 755 /etc/init.d/dnsmasq
+    touch /usr/share/dnsmasq/installed-marker
+
+    # configure dnsmasq systemd service
+    mkdir -p /etc/systemd/system/dnsmasq.service.d/
+    cp -f ${DSIP_PROJECT_DIR}/dnsmasq/systemd/dnsmasq-v1.service /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
+    chmod 755 /etc/systemd/system/dnsmasq.service.d/
+    chmod 644 /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
+    systemctl daemon-reload
+    systemctl enable dnsmasq
+
+    # backup the original resolv.conf
+    [[ ! -e "${BACKUPS_DIR}/etc/resolv.conf" ]] && {
+        mkdir -p ${BACKUPS_DIR}/etc/
+        cp -df /etc/resolv.conf ${BACKUPS_DIR}/etc/resolv.conf
+    }
+
+    # make dnsmasq the DNS provider
+    rm -f /etc/resolv.conf
+    cp -f ${DSIP_PROJECT_DIR}/dnsmasq/configs/resolv.conf /etc/resolv.conf
+
+    # for some reason the defaults on systemd-networkd are not followed after changing the above
+    # so we give the interfaces explicit rules to make sure DNS servers are resolved via DHCP on the ifaces
+    # see systemd.network and systemd.networkd for more information
+    mkdir -p /etc/systemd/network/
+    cp -f ${DSIP_PROJECT_DIR}/dnsmasq/configs/systemd.network /etc/systemd/network/99-dsiprouter.network
+
+    # restart systemd network services
+    systemctl restart systemd-networkd 
+    if (( $? != 0 )); then
+        printerr 'failed loading new systemd network configurations..'
+        printwarn 'reverting network changes'
+        cp -df ${BACKUPS_DIR}/etc/resolv.conf /etc/resolv.conf
+        rm -f /etc/systemd/network/99-dsiprouter.network
+        systemctl restart systemd-networkd
+        return 1
+    fi
+    
+    # tell dnsmasq where to find upstream DNS servers
+    # we only need the dhcp dynamic dns servers feature of systemd-resolved, everything else is turned off
+    mkdir -p /etc/systemd/resolved.conf.d/
+    cp -f ${DSIP_PROJECT_DIR}/dnsmasq/configs/systemdresolved/dsiprouter.conf /etc/systemd/resolved.conf.d/dsiprouter.conf
+    systemctl restart systemd-resolved
+    # tell dnsmasq to grab dns servers from systemd-resolved
+    export DNSMASQ_RESOLV_FILE="/run/systemd/resolve/resolv.conf"
+
+    envsubst <${DSIP_PROJECT_DIR}/dnsmasq/configs/dnsmasq_sh.conf >/etc/dnsmasq.conf
+
+    return 0
+}
+
+function uninstall() {
+    # stop and disable services
+    systemctl disable dnsmasq
+    systemctl stop dnsmasq
+
+    # uninstall packages
+    apt-get remove -y --purge dnsmasq
+
+    # remove systemd service configs
+    rm -f /etc/systemd/system/dnsmasq.service.d/00-dsiprouter.conf
+    rmdir --ignore-fail-on-non-empty /etc/systemd/system/dnsmasq.service.d/ 2>/dev/null
+    systemctl daemon-reload
+
+    # remove our systemd-resolved configurations
+    rm -f /etc/systemd/resolved.conf.d/99-dsiprouter.conf
+
+    # remove the systemd.network rules
+    rm -f /etc/systemd/network/99-dsiprouter.network
+
+    # restore original resolv.conf
+    cp -df ${BACKUPS_DIR}/etc/resolv.conf /etc/resolv.conf
+
+    # restart systemd.networkd with the original rules
+    systemctl restart systemd-networkd
+
+    # update resolv.conf / restart systemd-resolved with new configs
+    systemctl restart systemd-resolved
+
+    # cleanup backup files
+    rm -f ${BACKUPS_DIR}/etc/resolv.conf
+
+    return 0
+}
+
+case "$1" in
+    install)
+        install && exit 0 || exit 1
+        ;;
+    uninstall)
+        uninstall && exit 0 || exit 1
+        ;;
+    *)
+        printerr "Usage: $0 [install | uninstall]"
+        exit 1
+        ;;
+esac

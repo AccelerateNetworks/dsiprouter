@@ -124,6 +124,10 @@ function setStaticScriptSettings() {
     if [[ "$DISTRO" == "ubuntu" ]] && (( ${DISTRO_MAJOR_VER} >= 24 )); then
         APT_OFFICIAL_SOURCES="/etc/apt/sources.d/ubuntu.sources"
         APT_OFFICIAL_SOURCES_BAK="${BACKUPS_DIR}/original-sources.sources"
+    elif [[ "$DISTRO" == "debian" ]] && (( ${DISTRO_MAJOR_VER} >= 13 )); then
+        # debian 13 keeps the official sources in deb822 format
+        APT_OFFICIAL_SOURCES="/etc/apt/sources.list.d/debian.sources"
+        APT_OFFICIAL_SOURCES_BAK="${BACKUPS_DIR}/original-sources.sources"
     else
         APT_OFFICIAL_SOURCES="/etc/apt/sources.list"
         APT_OFFICIAL_SOURCES_BAK="${BACKUPS_DIR}/original-sources.list"
@@ -462,6 +466,12 @@ function validateOSInfo() {
     case "$DISTRO" in
     debian)
         case "$DISTRO_VER" in
+        13)
+            # kamailio and rtpengine come from the Debian archive on 13 (the kamailio.org repo has no trixie release),
+            # the kamailio install builds the STIR/SHAKEN module from the source of the installed version
+            KAM_VERSION=${KAM_VERSION:-"6.0.1"}
+            RTPENGINE_VER=${RTPENGINE_VER:-"mr12.5.1.31"}
+            ;;
         12|11|10)
             KAM_VERSION=${KAM_VERSION:-"5.8.3"}
             RTPENGINE_VER=${RTPENGINE_VER:-"mr11.5.1.11"}
@@ -1552,7 +1562,7 @@ function installScriptRequirements() {
     *)
         if cmdExists 'apt-get'; then
             apt-get update -y &&
-            apt-get install -y curl wget gawk perl sed git dnsutils openssl python3 jq xxd coreutils
+            apt-get install -y curl wget gawk perl sed git dnsutils openssl python3 python3-requests jq xxd coreutils
         elif cmdExists 'dnf'; then
             dnf install -y curl wget gawk perl sed git bind-utils openssl python3 jq vim-common coreutils
         elif cmdExists 'yum'; then
@@ -1683,6 +1693,10 @@ EOF
         mv -f ${APT_OFFICIAL_PREFS} ${APT_OFFICIAL_PREFS_BAK} 2>/dev/null
         cp -f ${DSIP_PROJECT_DIR}/resources/apt/${DISTRO}/${DISTRO_VER}/official-releases.list ${APT_OFFICIAL_SOURCES}
         cp -f ${DSIP_PROJECT_DIR}/resources/apt/${DISTRO}/${DISTRO_VER}/official-releases.pref ${APT_OFFICIAL_PREFS}
+        # debian 13: a sources.list left by an upgrade from 12 or by debootstrap would repeat the official sources
+        if [[ "$DISTRO" == "debian" ]] && (( ${DISTRO_MAJOR_VER} >= 13 )) && [[ -f /etc/apt/sources.list ]]; then
+            mv -f /etc/apt/sources.list ${BACKUPS_DIR}/original-sources.list
+        fi
         apt-get update -y
         ;;
     almalinux)
@@ -1716,6 +1730,9 @@ function revertSystemRepos() {
             if [[ "$DISTRO" == "ubuntu" ]] && (( ${DISTRO_MAJOR_VER} >= 24 )); then
                 APT_OFFICIAL_SOURCES="/etc/apt/sources.d/ubuntu.sources"
                 APT_OFFICIAL_SOURCES_BAK="${BACKUPS_DIR}/original-sources.sources"
+            elif [[ "$DISTRO" == "debian" ]] && (( ${DISTRO_MAJOR_VER} >= 13 )); then
+                APT_OFFICIAL_SOURCES="/etc/apt/sources.list.d/debian.sources"
+                APT_OFFICIAL_SOURCES_BAK="${BACKUPS_DIR}/original-sources.sources"
             else
                 APT_OFFICIAL_SOURCES="/etc/apt/sources.list"
                 APT_OFFICIAL_SOURCES_BAK="${BACKUPS_DIR}/original-sources.list"
@@ -1726,6 +1743,9 @@ function revertSystemRepos() {
 
             mv -f ${APT_OFFICIAL_SOURCES_BAK} ${APT_OFFICIAL_SOURCES}
             mv -f ${APT_OFFICIAL_PREFS_BAK} ${APT_OFFICIAL_PREFS} 2>/dev/null
+            if [[ "$DISTRO" == "debian" ]] && (( ${DISTRO_MAJOR_VER} >= 13 )) && [[ -f ${BACKUPS_DIR}/original-sources.list ]]; then
+                mv -f ${BACKUPS_DIR}/original-sources.list /etc/apt/sources.list
+            fi
             apt-get update -y
             ;;
         esac
@@ -2397,6 +2417,11 @@ function installDsiprouter() {
 
     # configure dsiprouter modules (must be run after potential credential updates above)
     installModules
+    # the rest of the fork schema, on the tables the modules just created (cdrs)
+    updateForkSchema || {
+        printerr "fork schema could not be applied (dsiprouter schema)"
+        exit 1
+    }
 
     # update the rest of the settings
     updateDsiprouterConfig
@@ -2573,6 +2598,15 @@ function installKamailio() {
         configureKamailioDB
         generateKamailioConfig
         updateKamailioConfig
+        # the config loads tables and views at startup that the dSIPRouter modules (cdrs,
+        # dsip_dnid_lnp_mapping, ...) and the fork schema (ai_screening_settings, dsip_lrn_tn_ocn_map, ...)
+        # create; a fresh DB has neither, and installModules runs later (installDsiprouter). Create them
+        # before Kamailio first starts; installModules and the fork schema run again after the GUI install.
+        installModuleSchemas
+        updateForkSchema || {
+            printerr "fork schema could not be applied (dsiprouter schema)"
+            exit 1
+        }
         updateKamailioStartup
     else
         printerr "kamailio install failed"
@@ -2621,6 +2655,18 @@ function uninstallKamailio() {
     printdbg "kamailio was uninstalled"
 }
 
+
+# usage:    installModuleSchemas
+# notes:    the dSIPRouter modules that only create DB tables/views (and set config flags);
+#           fusionpbx (Docker) and the rest need the GUI install and run in installModules
+function installModuleSchemas() {
+    local MODULE
+    for MODULE in cdr dnid_enrichment custom_routing domain certificates; do
+        if [[ -e ${DSIP_PROJECT_DIR}/gui/modules/${MODULE}/install.sh ]]; then
+            ${DSIP_PROJECT_DIR}/gui/modules/${MODULE}/install.sh
+        fi
+    done
+}
 
 function installModules() {
     # Install / Uninstall dSIPModules
@@ -2758,7 +2804,7 @@ function installDnsmasq() {
     useradd --system --user-group --shell /bin/false --comment "DNSmasq DNS Resolver" dnsmasq &>/dev/null
 
     printdbg "Attempting to install DNSmasq..."
-    if (( ${DISTRO_VER} == 12 )); then
+    if [[ -f "${DSIP_PROJECT_DIR}/dnsmasq/${DISTRO}/${DISTRO_VER}.sh" ]]; then
         ${DSIP_PROJECT_DIR}/dnsmasq/${DISTRO}/${DISTRO_VER}.sh install
     else
         ${DSIP_PROJECT_DIR}/dnsmasq/${DISTRO}/install.sh install

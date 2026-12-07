@@ -118,8 +118,15 @@ hits=$(printf '%s\n' "$ADDED" | grep -E '\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[
 hits=$(printf '%s\n' "$ADDED" | grep -iE '\bcalls? (id )?[0-9a-f]{8}\b|pcaps? of [0-9a-f]{8}|(to|from)_tag=[A-Za-z0-9]{8,}')
 [[ -n "$hits" ]] && report "call-id or SIP tag fragments (call records)" "$hits"
 
-# 6c. 32+ hex digit literals (API keys, hashes copied from hosts). Upstream gist links are allowed.
-hits=$(printf '%s\n' "$ADDED" | grep -E '\b[0-9a-fA-F]{32,}\b' | grep -v 'gist.github.com')
+# 6c. 32+ hex digit literals (API keys, hashes copied from hosts). Upstream gist links are allowed,
+#     and so is a public git commit pin: a 40-digit lowercase id assigned to a NAME_COMMIT
+#     variable (NAME_COMMIT='<id>'). Any other long hex on the same line is still reported.
+HEX_RE='\b[0-9a-fA-F]{32,}\b'
+PIN_RE="[A-Z0-9_]+_COMMIT=(['\"])[0-9a-f]{40}\\1"
+hits=$(printf '%s\n' "$ADDED" | grep -E "$HEX_RE" | grep -v 'gist.github.com' |
+    while IFS= read -r line; do
+        sed -E "s/$PIN_RE//g" <<<"$line" | grep -qE "$HEX_RE" && printf '%s\n' "$line"
+    done)
 [[ -n "$hits" ]] && report "long hex literal (key or hash?)" "$hits"
 
 # 7. Site-specific deny list kept outside the repo (one fixed string per line):

@@ -102,9 +102,84 @@ function getDebDependencies() {
     echo ${RESULT_PKGS[@]}
 }
 
+# debian >= 13 ships RTPEngine (12.5) in its own archive, install it from there instead of building the ngcp DEB's
+# the package's unit (rtpengine.service -> rtpengine-daemon.service) is diverted, our unit takes its place
+RTPENGINE_DEBIAN_UNIT="/usr/lib/systemd/system/rtpengine.service"
+
+function isContainer() {
+    systemd-detect-virt --container -q 2>/dev/null
+}
+
+function installDebianArchive() {
+    local OS_KERNEL
+
+    # Install required packages and remove conflicting packages
+    { dpkg -l ufw &>/dev/null && apt-get remove -y ufw || :; } &&
+    apt-get install -y git logrotate rsyslog firewalld dpkg-dev libavcodec-extra
+
+    if (( $? != 0 )); then
+        printerr "Problem with installing the required libraries for RTPEngine"
+        return 1
+    fi
+
+    # kernel headers for every kernel on the system, the dkms package builds the kernel module against them
+    # a container has no kernel of its own (and could not load the module), forwarding stays in userspace there
+    if isContainer; then
+        printwarn "Running in a container: the RTPEngine kernel module is not built, media is forwarded in userspace"
+    else
+        (
+            RET=0
+            for OS_KERNEL in $(ls /lib/modules/ 2>/dev/null); do
+                apt-get install -y linux-headers-${OS_KERNEL} ||
+                aptInstallKernelHeadersFromURI $(debSearch linux-headers-${OS_KERNEL})
+                RET=$((RET+$?))
+            done
+            exit $RET
+        ) || {
+            printerr "Problems occurred installing one or more kernel headers"
+            return 1
+        }
+    fi
+
+    # our unit replaces the package's unit, divert it before the package installs it
+    dpkg-divert --package dsiprouter --rename --divert ${RTPENGINE_DEBIAN_UNIT}.debian --add ${RTPENGINE_DEBIAN_UNIT} || {
+        printerr "Problem diverting the RTPEngine package's systemd unit"
+        return 1
+    }
+
+    if isContainer; then
+        apt-get install -y rtpengine-daemon rtpengine-utils
+    else
+        apt-get install -y rtpengine-daemon rtpengine-utils rtpengine-kernel-dkms
+    fi
+    if (( $? != 0 )); then
+        printerr "Problem installing RTPEngine packages"
+        return 1
+    fi
+    # the package's own unit would run a second daemon on the same config
+    systemctl disable --now rtpengine-daemon.service 2>/dev/null
+
+    # make sure RTPEngine kernel module configured
+    if ! isContainer; then
+        for OS_KERNEL in $(ls /lib/modules/ 2>/dev/null); do
+            if [[ -z "$(find /lib/modules/${OS_KERNEL}/ -name 'xt_RTPENGINE.ko*' 2>/dev/null)" ]]; then
+                printerr "Problem installing RTPEngine kernel module for kernel ${OS_KERNEL}"
+                return 1
+            fi
+        done
+    fi
+
+    configureRtpengine "debian-archive"
+}
+
 function install {
     local MISSING_PKGS
     local NPROC=$(nproc)
+
+    if (( ${DISTRO_MAJOR_VER:-${DISTRO_VER%%.*}} >= 13 )); then
+        installDebianArchive
+        return $?
+    fi
 
     # Install required packages and remove conflicting packages
     { dpkg -l ufw &>/dev/null && apt-get remove -y ufw || :; } &&
@@ -211,6 +286,14 @@ function install {
         fi
     fi
 
+    configureRtpengine "ngcp"
+}
+
+# configure the installed RTPEngine for dSIPRouter
+# $1 == ngcp | debian-archive (where the packages came from)
+function configureRtpengine {
+    local PKG_SOURCE="$1"
+
     # ensure config dirs exist
     mkdir -p /run/rtpengine ${SYSTEM_RTPENGINE_CONFIG_DIR}
     chown -R rtpengine:rtpengine /run/rtpengine
@@ -241,9 +324,21 @@ function install {
     echo "d /var/run/rtpengine.pid  0755 rtpengine rtpengine - -" > /etc/tmpfiles.d/rtpengine.conf
 
     # Reconfigure systemd service files
-    rm -f /lib/systemd/system/rtpengine*.service
-    cp -f ${DSIP_PROJECT_DIR}/rtpengine/systemd/rtpengine-v3.service /lib/systemd/system/rtpengine.service
-    chmod 644 /lib/systemd/system/rtpengine.service
+    if [[ "$PKG_SOURCE" == "debian-archive" ]]; then
+        # the Debian packages have no ngcp-rtpengine-iptables-setup, RTPEngine >= 12 manages its nftables rules itself
+        # and only needs the kernel module loaded (optional: without it media is forwarded in userspace)
+        # rm first: never write through a link the package left at the diverted path
+        rm -f ${RTPENGINE_DEBIAN_UNIT}
+        perl -p \
+            -e 's%^ExecStartPre=\+/usr/sbin/ngcp-rtpengine-iptables-setup start%ExecStartPre=-+/sbin/modprobe xt_RTPENGINE%;' \
+            -e 's%^ExecStopPost=\+/usr/sbin/ngcp-rtpengine-iptables-setup stop\n%%;' \
+            ${DSIP_PROJECT_DIR}/rtpengine/systemd/rtpengine-v3.service >${RTPENGINE_DEBIAN_UNIT}
+        chmod 644 ${RTPENGINE_DEBIAN_UNIT}
+    else
+        rm -f /lib/systemd/system/rtpengine*.service
+        cp -f ${DSIP_PROJECT_DIR}/rtpengine/systemd/rtpengine-v3.service /lib/systemd/system/rtpengine.service
+        chmod 644 /lib/systemd/system/rtpengine.service
+    fi
     systemctl daemon-reload
     systemctl enable rtpengine
 
@@ -262,7 +357,15 @@ function uninstall {
     rm -f /{etc,lib}/systemd/system/rtpengine.service 2>/dev/null
     systemctl daemon-reload
 
-    apt-get remove -y ngcp-rtpengine\*
+    if (( ${DISTRO_MAJOR_VER:-${DISTRO_VER%%.*}} >= 13 )); then
+        apt-get remove -y rtpengine-daemon rtpengine-utils rtpengine-kernel-dkms
+        # our unit was written over the diverted path, remove it before restoring the package's unit
+        rm -f ${RTPENGINE_DEBIAN_UNIT}
+        dpkg-divert --package dsiprouter --rename --remove ${RTPENGINE_DEBIAN_UNIT}
+        systemctl daemon-reload
+    else
+        apt-get remove -y ngcp-rtpengine\*
+    fi
 
     rm -f /usr/sbin/rtpengine* /usr/bin/rtpengine /etc/rsyslog.d/rtpengine.conf /etc/logrotate.d/rtpengine
 
