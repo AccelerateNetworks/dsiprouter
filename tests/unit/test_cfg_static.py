@@ -480,5 +480,61 @@ class NoRealNumbers(unittest.TestCase):
             self.assertEqual(bad, [], name)
 
 
+class LcrExhaustedFallback(unittest.TestCase):
+    """Lab 2026-12-07: an ANI override with stop_on_failure=1 whose only gateway
+    (pri_prefix, strip=1) was excluded for the OCN fell back to FLT_OUTBOUND and
+    reached another carrier with the excluded gateway's prefix still in the R-URI."""
+
+    def code(self, name):
+        b = extract_route(preprocess_roles(CFG, 'LCR'), name)
+        return re.sub(r'(?m)^\s*#(?!!).*$', '', b)
+
+    def exhausted_block(self):
+        b = self.code('LCR_DO_ROUTING')
+        i = b.index('if ($avp(lcr_skip_exhausted) == 1) {')
+        return b, i, b.index('do_routing(FLT_OUTBOUND)', i)
+
+    def test_override_stop_rejects_instead_of_falling_back(self):
+        b, i, fb = self.exhausted_block()
+        s = b.index('if ($avp(lcr_override_stop) == 1) {', i)
+        self.assertLess(s, fb)
+        stop = b[s:b.index('\n\t\t\t}\n', s)]
+        self.assertNotIn('do_routing(', stop)
+        self.assertNotIn('use_next_gw(', stop)
+        self.assertIn('send_reply("$var(ov_code)", "$var(ov_text)");', stop)
+        self.assertTrue(stop.rstrip().endswith('exit;'), stop[-200:])
+        self.assertIn('$var(ov_code) = 503;', stop)
+        for code in ('486', '600', '404', '480'):
+            self.assertIn(f'$avp(lcr_override_reply) == {code}', stop)
+        self.assertIn('route(ACC_ROW_WRITTEN);', stop)
+
+    def test_fallback_restores_ruri_before_rerouting(self):
+        b, i, fb = self.exhausted_block()
+        save = b.index('$avp(lcr_pre_dr_ruri) = $ru;')
+        self.assertLess(save, b.index('do_routing($avp(carrier_groupid))'))
+        restore = b.index('$ru = $avp(lcr_pre_dr_ruri);', i)
+        self.assertLess(restore, fb)
+        self.assertIn('$du = $null;', b[restore:fb])
+
+    def test_no_second_do_routing_on_a_rewritten_ruri(self):
+        # do_routing() applies strip/pri_prefix to the current R-URI user; a
+        # second call in the same route must first reset the R-URI
+        for role in ROLES:
+            text = preprocess_roles(CFG, role)
+            for name in re.findall(r'(?m)^(?:[a-z]+_)?route\[([A-Z0-9_]+)\]', text):
+                code = re.sub(r'(?m)^\s*#(?!!).*$', '', extract_route(text, name))
+                calls = [m.start() for m in re.finditer(r'\bdo_routing\(', code)]
+                for a, b in zip(calls, calls[1:]):
+                    with self.subTest(role=role, route=name, at=b):
+                        self.assertRegex(code[a:b], r'\$r[uU] = ')
+
+    def test_failover_exhaustion_does_not_reroute(self):
+        f = self.code('MANAGE_FAILURE')
+        i = f.index('route(LCR_CHECK_CARRIER_VALID);')
+        blk = f[i:f.index('exit;', i)]
+        self.assertIn('t_reply("503", "No Routes available, Please Route Advance");', blk)
+        self.assertNotIn('do_routing(', f)
+
+
 if __name__ == '__main__':
     unittest.main()
