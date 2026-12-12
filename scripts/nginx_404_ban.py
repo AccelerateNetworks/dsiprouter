@@ -42,9 +42,10 @@ AUTH_MIN_BYTES = 4096
 AUTH_STATE_PATH = "/var/lib/nginx-404-ban/authenticated_ips"
 
 # what browsers and crawlers request without being told to
+# (whole file names, so a probe like /robots.txt.bak or /favicon.ico.php counts)
 BENIGN_404 = re.compile(
-    r'^/(?:favicon\.ico|apple-touch-icon[^/]*\.png|robots\.txt|site\.webmanifest|manifest\.json'
-    r'|browserconfig\.xml|static/|\.well-known/)'
+    r'^/(?:(?:favicon\.ico|apple-touch-icon[^/?]*\.png|robots\.txt|site\.webmanifest|manifest\.json'
+    r'|browserconfig\.xml)(?:\?|$)|static/|\.well-known/)'
 )
 
 LINE_RE = re.compile(
