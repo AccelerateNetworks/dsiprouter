@@ -285,6 +285,7 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (RuntimeError, OSError, pymysql.MySQLError) as ex:
-        log(f"ERROR {ex}")
+    except (RuntimeError, OSError, ValueError, pymysql.MySQLError) as ex:
+        # ValueError: a bad --init-after id, a state file or reply that does not parse
+        log(f"ERROR {type(ex).__name__}: {ex}")
         sys.exit(1)

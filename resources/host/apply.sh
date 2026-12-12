@@ -38,7 +38,9 @@
 #   Profiles: see the header of each file in resources/host/cron.
 #
 # -service: install and enable a unit from resources/systemd:
-#   nginx-404-ban   bans addresses that probe the GUI vhost for missing pages
+#   nginx-404-ban   bans addresses that probe the GUI vhost for missing pages;
+#                   /etc/default/nginx-404-ban gets the GUI port (DSIP_PORT)
+#                   when it does not exist yet
 #
 # -dryrun: print what would change, change nothing.
 
@@ -410,6 +412,17 @@ for U in "${SERVICES[@]}"; do
             run install -m 0755 -o root -g root "${PROJECT_DIR}/scripts/nginx_404_ban.py" "${BIN_DIR}/nginx-404-ban.py" || RC=1
             run install -m 0644 -o root -g root "${PROJECT_DIR}/resources/systemd/nginx-404-ban.service" \
                 /etc/systemd/system/nginx-404-ban.service || RC=1
+            # the GUI port the DROP rule covers: DSIP_PORT, unless set by hand already
+            if [[ ! -e /etc/default/nginx-404-ban && -r "$SETTINGS" ]]; then
+                GUI_PORT=$(sed -n "s/^DSIP_PORT *= *['\"]\{0,1\}\([0-9]\{1,5\}\)['\"]\{0,1\} *\(#.*\)\{0,1\}$/\1/p" "$SETTINGS" | head -n1)
+                if [[ -n "$GUI_PORT" ]]; then
+                    if (( DRYRUN == 1 )); then
+                        echo "would write /etc/default/nginx-404-ban: NGINX_404_BAN_PORT=${GUI_PORT}"
+                    else
+                        printf 'NGINX_404_BAN_PORT=%s\n' "$GUI_PORT" >/etc/default/nginx-404-ban || RC=1
+                    fi
+                fi
+            fi
             run systemctl daemon-reload || RC=1
             run systemctl enable --now nginx-404-ban.service || RC=1
             ;;

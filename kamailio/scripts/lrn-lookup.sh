@@ -70,10 +70,19 @@ fi
 
 # the API id goes to curl as config on stdin, not on its command line, where
 # any local user could read it (ps, /proc/<pid>/cmdline); it is checked to be
-# a plain token first, so it can not add options to that config
+# a plain token first, so it can not add options to that config. A bad id
+# turns every dip off: said once in syslog (never the id itself), again only
+# after a good id was seen. The marker sits in the spool dir, the one place
+# this user can write; the drainer only reads <tn>.json files there.
+bad_id_marker="${SPOOL_DIR}/.bad-api-id"
 if [[ ! "$api_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    if [[ ! -e "$bad_id_marker" ]]; then
+        : >"$bad_id_marker" 2>/dev/null
+        logger -t lrn-lookup -p user.err "LRN API id is not a plain token (letters, digits, . _ -): live LRN dips are off until ${API_ID_FILE} holds a valid id" 2>/dev/null
+    fi
     exit 1
 fi
+[[ -e "$bad_id_marker" ]] && rm -f "$bad_id_marker" 2>/dev/null
 json=$(printf 'data-urlencode = "id=%s"\n' "$api_id" | timeout "$TIMEOUT_SECS" curl -s -f -m "$TIMEOUT_SECS" \
     -K - \
     --get "$API_URL" \

@@ -4,9 +4,12 @@ Ban addresses that probe the dSIPRouter GUI vhost for pages that do not exist.
 
 Follows the nginx access log; an address with THRESHOLD 404s within
 WINDOW_SECS that never loaded a real (logged-in) page is added to the ipset
-SET_NAME for BAN_SECS. resources/systemd/nginx-404-ban.service creates the set
-and the DROP rule for the GUI port; scripts/sip_scanner_block.py restarts the
-service after a firewall reload. Installed as /usr/local/bin/nginx-404-ban.py by
+SET_NAME for BAN_SECS. 404s for what a browser asks for on its own (favicon,
+touch icons, robots.txt, /static/ and /.well-known/) do not count, so a
+person opening the login page is not banned. resources/systemd/nginx-404-ban.service
+creates the set and the DROP rule for the GUI port (NGINX_404_BAN_PORT);
+scripts/sip_scanner_block.py restarts the service after a firewall reload.
+NGINX_404_BAN_THRESHOLD and NGINX_404_BAN_LOG override the defaults below. Installed as /usr/local/bin/nginx-404-ban.py by
 resources/host/apply.sh -service nginx-404-ban.
 """
 import ipaddress
@@ -16,9 +19,16 @@ import subprocess
 import time
 from collections import defaultdict, deque
 
-LOG_PATH = "/var/log/nginx/access.log"
+def _env_int(name, default, lo=1):
+    try:
+        return max(lo, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+LOG_PATH = os.environ.get("NGINX_404_BAN_LOG") or "/var/log/nginx/access.log"
 SET_NAME = "nginx404scan"
-THRESHOLD = 2
+THRESHOLD = _env_int("NGINX_404_BAN_THRESHOLD", 5)
 WINDOW_SECS = 300
 BAN_SECS = 3600
 
@@ -30,6 +40,12 @@ BAN_SECS = 3600
 AUTH_MIN_BYTES = 4096
 
 AUTH_STATE_PATH = "/var/lib/nginx-404-ban/authenticated_ips"
+
+# what browsers and crawlers request without being told to
+BENIGN_404 = re.compile(
+    r'^/(?:favicon\.ico|apple-touch-icon[^/]*\.png|robots\.txt|site\.webmanifest|manifest\.json'
+    r'|browserconfig\.xml|static/|\.well-known/)'
+)
 
 LINE_RE = re.compile(
     r'^(\S+) \S+ \S+ \[[^\]]+\] "\S+ (\S+) HTTP/\d\.\d" (\d{3}) (\d+)'
@@ -88,7 +104,7 @@ def main():
             mark_authenticated(ip, authenticated)
             continue
 
-        if status != "404" or ip in authenticated:
+        if status != "404" or ip in authenticated or BENIGN_404.match(path):
             continue
 
         now = time.time()

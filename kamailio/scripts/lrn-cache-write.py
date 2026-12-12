@@ -49,13 +49,20 @@ def ingest(spool_dir=SPOOL_DIR):
         try:
             with open(path) as f:
                 payload = json.load(f)
+            if not isinstance(payload, dict):
+                raise ValueError('not a JSON object')
             rows.append((path, lrn._row_from_payload(m.group(1), payload)))
-        except Exception:
+        except ValueError:
+            # bad content (not JSON, not UTF-8, not an object): it never gets
+            # better, so it goes
             skipped += 1
             try:
                 os.unlink(path)
             except OSError:
                 pass
+        except OSError:
+            # could not read it this time (permissions, I/O): kept for the next run
+            skipped += 1
 
     if rows:
         with connection() as conn:

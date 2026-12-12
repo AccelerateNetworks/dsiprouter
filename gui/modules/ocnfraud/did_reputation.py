@@ -520,10 +520,13 @@ def warm(tns, max_age_days=CACHE_MAX_AGE_DAYS, limit=None):
 # never-seen number is therefore not blocked; every later one is.
 INBOUND_WINDOW_MINUTES = 15
 INBOUND_PER_RUN = 60
-# CallerAPI is a monthly plan (credits per month), so the budget is monthly. The
-# daily soft max only keeps one bad day (a traffic spike or a scan of random
-# numbers) from burning the month: by default 3x an even daily share.
-MONTHLY_BUDGET_DEFAULT = 20000   # DID_REPUTATION_MONTHLY_BUDGET in settings.py
+# The budget is monthly (a metered plan sells credits per month). The daily soft
+# max only keeps one bad day (a traffic spike or a scan of random numbers) from
+# burning the month: by default 3x an even daily share. The default is
+# effectively no cap, the same as gui/settings.py, so a host whose settings.py
+# predates the setting is not held to an old plan's allowance; set
+# DID_REPUTATION_MONTHLY_BUDGET on a metered account.
+MONTHLY_BUDGET_DEFAULT = 1000000000   # DID_REPUTATION_MONTHLY_BUDGET in settings.py
 DAILY_SOFT_MAX_FACTOR = 3
 DID_REPUTATION_HTABLES = ('didrep', 'didname', 'didrepallow')
 

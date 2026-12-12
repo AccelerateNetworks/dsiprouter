@@ -612,9 +612,10 @@ class WarmInbound(Base):
         m = load(FakeConn(), {'CALLERAPI_API_KEY': 'k', 'DID_REPUTATION_MONTHLY_BUDGET': 'lots'})
         self.assertEqual(m.monthly_budget(), m.MONTHLY_BUDGET_DEFAULT)
 
-    def test_default_budget_is_20000(self):
+    def test_default_budget_is_no_cap(self):
+        # a settings.py without the setting is not held to an old plan's allowance
         m = load(FakeConn(), {})
-        self.assertEqual(m.monthly_budget(), 20000)
+        self.assertEqual(m.monthly_budget(), 1000000000)
 
 
 def m_days():

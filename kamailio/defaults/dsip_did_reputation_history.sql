@@ -3,6 +3,10 @@
 -- dsip_did_reputation_cache holds only the latest reading per number (PRIMARY KEY orig_tn);
 -- this table preserves every prior verdict so reputation changes (e.g. before/after
 -- Hiya redress) remain auditable permanently.
+-- Not pruned: one row per paid lookup (~1-2 KB with the payload). With no
+-- lookup cap (DID_REPUTATION_MONTHLY_BUDGET) it grows with lookups; if it must
+-- be trimmed, delete by looked_up_at (indexed) in batches, keeping what an open
+-- redress case still needs.
 CREATE TABLE IF NOT EXISTS `dsip_did_reputation_history` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
     `orig_tn` varchar(16) NOT NULL COMMENT 'bare E164 with country code, no +',
