@@ -66,14 +66,15 @@ def ban(ip):
         ["ipset", "add", "-exist", SET_NAME, ip, "timeout", str(BAN_SECS)],
         check=False,
     )
-    print(f"banned {ip} for {BAN_SECS}s (>{THRESHOLD} 404s in {WINDOW_SECS}s, never authenticated)", flush=True)
+    print(f"banned {ip} for {BAN_SECS}s (>={THRESHOLD} 404s in {WINDOW_SECS}s, never authenticated)", flush=True)
 
 
 def main():
     hits = defaultdict(deque)
     authenticated = load_authenticated()
     proc = subprocess.Popen(
-        ["tail", "-F", "-n0", LOG_PATH], stdout=subprocess.PIPE, text=True
+        ["tail", "-F", "-n0", LOG_PATH], stdout=subprocess.PIPE, text=True,
+        errors="replace",  # scanners send raw bytes nginx logs as is
     )
     for line in proc.stdout:
         m = LINE_RE.match(line)
