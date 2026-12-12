@@ -15,7 +15,7 @@ same when it is regenerated after the hosts have converged:
   no CREATE TABLE here, so a diff between the hosts would drop them once
   both hosts have them);
 - the fork views (in dependency order) and stored functions, only where
-  missing. Procedures are not touched: kamailio_cdrs differs per host.
+  missing. Procedures are not touched: kamailio_cdrs is in gui/modules/cdr/cdrs.sql.
 
 Never generated, reported on stderr instead for a person to resolve:
 UNIQUE/PRIMARY key differences (adding a unique key can fail on live data

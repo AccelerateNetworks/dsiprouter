@@ -94,29 +94,49 @@ ALTER TABLE acc ADD INDEX IF NOT EXISTS acc_method_cdr_time (method, cdr_id, tim
 /*!50003 SET character_set_results = utf8 */;
 /*!50003 SET collation_connection = utf8_general_ci */;
 /*!50003 SET @saved_sql_mode = @@sql_mode */;
-/*!50003 SET sql_mode = '' */;
+-- the sql_mode the hosts' procedure was created with
+/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */;
 DELIMITER ;;
+-- Turns acc rows into cdrs rows; Kamailio calls it when a BYE is answered.
+-- Besides the stock columns it copies what the LCR and call-record pages read:
+-- LRN, LATA, carrier, OCN, the dialed number (orig_dst_user), the final SIP
+-- code and the post-dial delay (ring_ts - invite_ts, 0 when either is unset).
+-- A failed call (sip_code not 2xx and not empty) gets a 0-second row with its
+-- code right away, so failed attempts show in the call records too; the pages
+-- dedup those by call-id. An answered call gets its row once the 200 OK to its
+-- BYE is in acc. The columns come from resources/schema/fork_schema.sql.
 CREATE PROCEDURE `kamailio_cdrs`()
 BEGIN
-  DECLARE done int DEFAULT 0;
-  DECLARE bye_record int DEFAULT 0;
-  DECLARE v_src_user,v_src_domain,v_dst_user,v_dst_domain,v_callid,v_from_tag,
-    v_to_tag,v_src_ip,v_calltype,v_media_ip varchar(255);
-  DECLARE v_src_gwgroupid, v_dst_gwgroupid int(11);
-  DECLARE v_inv_time, v_bye_time datetime;
+  DECLARE done        INT DEFAULT 0;
+  DECLARE bye_record  INT DEFAULT 0;
+  DECLARE v_src_user      VARCHAR(255);
+  DECLARE v_src_domain    VARCHAR(255);
+  DECLARE v_dst_user      VARCHAR(255);
+  DECLARE v_dst_domain    VARCHAR(255);
+  DECLARE v_callid        VARCHAR(255);
+  DECLARE v_from_tag      VARCHAR(255);
+  DECLARE v_to_tag        VARCHAR(255);
+  DECLARE v_src_ip        VARCHAR(255);
+  DECLARE v_calltype      VARCHAR(255);
+  DECLARE v_lrn           VARCHAR(255);
+  DECLARE v_lata          VARCHAR(255);
+  DECLARE v_lcr_carrier   VARCHAR(255);
+  DECLARE v_lcr_ocn       VARCHAR(255);
+  DECLARE v_media_ip      VARCHAR(255);
+  DECLARE v_src_gwgroupid VARCHAR(10);
+  DECLARE v_dst_gwgroupid VARCHAR(10);
+  DECLARE v_inv_time      DATETIME;
+  DECLARE v_bye_time      DATETIME;
+  DECLARE v_sip_code      CHAR(3);
+  DECLARE v_invite_ts     INT;
+  DECLARE v_ring_ts       INT;
+  DECLARE v_pdd           SMALLINT UNSIGNED;
+  DECLARE v_duration      INT;
+
   DECLARE inv_cursor CURSOR FOR
-    SELECT src_user,
-           src_domain,
-           dst_user,
-           dst_domain,
-           time,
-           callid,
-           from_tag,
-           to_tag,
-           src_ip,
-           calltype,
-           src_gwgroupid,
-           dst_gwgroupid,
+    SELECT src_user, src_domain, dst_user, dst_domain, time, callid,
+           from_tag, to_tag, src_ip, calltype, src_gwgroupid, dst_gwgroupid,
+           lrn, lata, lcr_carrier, lcr_ocn, sip_code, invite_ts, ring_ts,
            media_ip
     FROM acc
     WHERE method = 'INVITE'
@@ -128,42 +148,95 @@ BEGIN
       -- so ~1/3 of runs logged "Lost connection" and were retried, which can
       -- double-insert a CDR. Nothing older than 2 days ever gains a BYE.
       AND time >= NOW() - INTERVAL 2 DAY;
+
   DECLARE CONTINUE HANDLER FOR SQLSTATE '02000' SET done = 1;
+  -- An error on one call (e.g. a value too long for its cdrs column) must not
+  -- end the run: skip to the next INVITE.
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
+    BEGIN
+      SET done = 0;
+    END;
+
   OPEN inv_cursor;
   REPEAT
     FETCH inv_cursor INTO v_src_user, v_src_domain, v_dst_user, v_dst_domain,
       v_inv_time, v_callid, v_from_tag, v_to_tag, v_src_ip, v_calltype,
-      v_src_gwgroupid, v_dst_gwgroupid, v_media_ip;
+      v_src_gwgroupid, v_dst_gwgroupid,
+      v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn,
+      v_sip_code, v_invite_ts, v_ring_ts,
+      v_media_ip;
+
     IF NOT done THEN
-      SET bye_record = 0;
-      SELECT 1, time
-      INTO bye_record, v_bye_time
-      FROM acc
-      WHERE method = 'BYE'
-        AND callid = v_callid
-        AND ((from_tag = v_from_tag
-        AND to_tag = v_to_tag)
-        OR (from_tag = v_to_tag AND to_tag = v_from_tag))
-      ORDER BY time ASC
-      LIMIT 1;
-      IF bye_record = 1 THEN
+
+      IF v_ring_ts > 0 AND v_invite_ts > 0 AND v_ring_ts >= v_invite_ts THEN
+        SET v_pdd = v_ring_ts - v_invite_ts;
+      ELSE
+        SET v_pdd = 0;
+      END IF;
+
+      IF v_sip_code LIKE '2%' OR v_sip_code = '' THEN
+        SET bye_record = 0;
+        -- the first 200 OK BYE of the dialog, from either side
+        SELECT 1, time
+        INTO bye_record, v_bye_time
+        FROM acc
+        WHERE method = 'BYE'
+          AND callid  = v_callid
+          AND sip_code = '200'
+          AND ((from_tag = v_from_tag AND to_tag = v_to_tag)
+               OR  (from_tag = v_to_tag  AND to_tag = v_from_tag))
+        ORDER BY time ASC
+        LIMIT 1;
+
+        IF bye_record = 1 THEN
+          -- never negative (clock step between the INVITE and the BYE rows)
+          SET v_duration = GREATEST(0, UNIX_TIMESTAMP(v_bye_time) - UNIX_TIMESTAMP(v_inv_time));
+
+          INSERT INTO cdrs (src_username, src_domain, dst_username, dst_domain,
+                            call_start_time, duration, sip_call_id, sip_from_tag,
+                            sip_to_tag, src_ip, created, calltype,
+                            src_gwgroupid, dst_gwgroupid,
+                            lrn, lata, lcr_carrier, lcr_ocn, orig_dst_user,
+                            sip_code, pdd, media_ip)
+          VALUES (v_src_user, v_src_domain, v_dst_user, v_dst_domain,
+                  v_inv_time,
+                  v_duration,
+                  v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(),
+                  v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
+                  v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
+                  '200', v_pdd, v_media_ip);
+          UPDATE acc
+          SET cdr_id = LAST_INSERT_ID()
+          WHERE callid   = v_callid
+            AND from_tag = v_from_tag
+            AND to_tag   = v_to_tag;
+        END IF;
+
+      ELSE
+        -- failed call: a 0-second row with the final code
         INSERT INTO cdrs (src_username, src_domain, dst_username, dst_domain,
                           call_start_time, duration, sip_call_id, sip_from_tag,
-                          sip_to_tag, src_ip, created, calltype, src_gwgroupid, dst_gwgroupid,
-                          media_ip)
-        VALUES (v_src_user, v_src_domain, v_dst_user, v_dst_domain, v_inv_time,
-                UNIX_TIMESTAMP(v_bye_time) - UNIX_TIMESTAMP(v_inv_time),
-                v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(), v_calltype,
-                v_src_gwgroupid, v_dst_gwgroupid, v_media_ip);
+                          sip_to_tag, src_ip, created, calltype,
+                          src_gwgroupid, dst_gwgroupid,
+                          lrn, lata, lcr_carrier, lcr_ocn, orig_dst_user,
+                          sip_code, pdd, media_ip)
+        VALUES (v_src_user, v_src_domain, v_dst_user, v_dst_domain,
+                v_inv_time, 0,
+                v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(),
+                v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
+                v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
+                v_sip_code, v_pdd, v_media_ip);
         UPDATE acc
-        SET cdr_id=last_insert_id()
-        WHERE callid = v_callid
+        SET cdr_id = LAST_INSERT_ID()
+        WHERE callid   = v_callid
           AND from_tag = v_from_tag
-          AND to_tag = v_to_tag;
+          AND to_tag   = v_to_tag;
       END IF;
+
       SET done = 0;
     END IF;
   UNTIL done END REPEAT;
+  CLOSE inv_cursor;
 END ;;
 DELIMITER ;
 
