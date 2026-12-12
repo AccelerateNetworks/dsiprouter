@@ -68,9 +68,15 @@ if [[ -z "$api_id" ]]; then
     exit 1
 fi
 
-json=$(timeout "$TIMEOUT_SECS" curl -s -f -m "$TIMEOUT_SECS" \
+# the API id goes to curl as config on stdin, not on its command line, where
+# any local user could read it (ps, /proc/<pid>/cmdline); it is checked to be
+# a plain token first, so it can not add options to that config
+if [[ ! "$api_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    exit 1
+fi
+json=$(printf 'data-urlencode = "id=%s"\n' "$api_id" | timeout "$TIMEOUT_SECS" curl -s -f -m "$TIMEOUT_SECS" \
+    -K - \
     --get "$API_URL" \
-    --data-urlencode "id=${api_id}" \
     --data-urlencode "did=${num}" \
     --data-urlencode "ani=${num}" \
     --data-urlencode "format=json" 2>/dev/null)

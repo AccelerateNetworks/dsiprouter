@@ -57,15 +57,13 @@ if [[ "$replacement" == pstndata:cnam/* ]]; then
     # through the LAST comma instead, eating names that contain a comma
     # themselves: "...us-ascii,CARTER,JIM" -> "JIM", "...,SEATTLE, WA" -> "WA".
     name="${replacement#*,}"
-    # any comma left is inside the name itself. It can't go into the From
-    # display-name as-is: kamailio's uac module does not quote the value set
-    # via $fn, and an unquoted display-name containing a comma is invalid SIP
-    # (the comma reads as a header-value separator downstream). Fold to a
-    # space, matching the space-padded style LIDB already uses for city/state.
-    name="${name//,/ }"
 else
     name="$replacement"
 fi
+# any comma left is inside the name itself. Fold it to a space, matching the
+# space-padded style LIDB already uses for city/state: in an unquoted
+# display-name a comma reads as a header-value separator downstream.
+name="${name//,/ }"
 
 # BulkVS returns a record with a blank/whitespace-only name when it has no
 # CNAM on file for the number - that's a miss, not a hit
@@ -75,7 +73,7 @@ if [[ -z "$name" ]]; then
 fi
 
 # sanitize before it ever reaches a SIP header: keep only a safe charset
-name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9 .,'"'"'-' | cut -c1-64)
+name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9 .'"'"'-' | cut -c1-64)
 if [[ -z "$name" ]]; then
     exit 1
 fi
