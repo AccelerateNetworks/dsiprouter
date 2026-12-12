@@ -466,7 +466,7 @@ class Config(unittest.TestCase):
 
     def test_settings_declares_budget(self):
         st = read(os.path.join(GUI, 'settings.py'))
-        self.assertIn('DID_REPUTATION_MONTHLY_BUDGET = 20000', st)
+        self.assertIn('DID_REPUTATION_MONTHLY_BUDGET = 1000000000', st)
 
 
 class FakeCursor:
