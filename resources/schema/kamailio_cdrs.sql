@@ -117,12 +117,13 @@ proc: BEGIN
                   v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
                   '200', v_pdd, v_media_ip);
           SET v_cdr_id = LAST_INSERT_ID();
-          -- the INVITE and BYE rows of this dialog
+          -- the INVITE and BYE rows of this dialog; a BYE or re-INVITE sent
+          -- by the called party carries the tags swapped
           UPDATE acc
           SET cdr_id = v_cdr_id
-          WHERE callid   = v_callid
-            AND from_tag = v_from_tag
-            AND to_tag   = v_to_tag;
+          WHERE callid = v_callid
+            AND ((from_tag = v_from_tag AND to_tag = v_to_tag)
+                 OR (from_tag = v_to_tag AND to_tag = v_from_tag));
           COMMIT;
         END call_tx;
       END IF;
