@@ -460,7 +460,9 @@ class Config(unittest.TestCase):
         self.assertIn('DID_REPUTATION_REALTIME_TIMEOUT = 3.0', read(os.path.join(GUI, 'settings.py')))
 
     def test_fork_schema_not_hand_edited(self):
-        self.assertNotIn('dsip_did_reputation_h', read(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')))
+        # the htable view lives in dsip_did_reputation_views.sql (dsip_did_reputation_history is a table)
+        self.assertNotRegex(read(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')),
+                            r'\bdsip_did_reputation_h\b')
 
     def test_settings_declares_budget(self):
         st = read(os.path.join(GUI, 'settings.py'))

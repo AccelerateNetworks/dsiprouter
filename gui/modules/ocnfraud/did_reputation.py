@@ -126,6 +126,27 @@ GET_ANY_SQL = "SELECT * FROM dsip_did_reputation_cache WHERE orig_tn = %(orig_tn
 
 GET_MANY_SQL = "SELECT * FROM dsip_did_reputation_cache WHERE orig_tn IN %(tns)s"
 
+INSERT_HISTORY_SQL = """
+    INSERT IGNORE INTO dsip_did_reputation_history
+        (orig_tn, risk, hiya_display_name, hiya_reputation_level, hiya_profile_tag,
+         hiya_profile_icon, hiya_line_type, hiya_entity_type, hiya_location,
+         callerapi_complaints, callerapi_last_complaint, youmail_listed,
+         ba_listed, ba_codes, dno_listed, dno_type, payload, looked_up_at, lookup_error)
+    SELECT orig_tn, risk, hiya_display_name, hiya_reputation_level, hiya_profile_tag,
+           hiya_profile_icon, hiya_line_type, hiya_entity_type, hiya_location,
+           callerapi_complaints, callerapi_last_complaint, youmail_listed,
+           ba_listed, ba_codes, dno_listed, dno_type, payload, looked_up_at, lookup_error
+    FROM dsip_did_reputation_cache
+    WHERE orig_tn = %(orig_tn)s
+"""
+
+GET_HISTORY_SQL = """
+    SELECT * FROM dsip_did_reputation_history
+    WHERE orig_tn = %(orig_tn)s
+    ORDER BY looked_up_at DESC, id DESC
+    LIMIT %(limit)s
+"""
+
 
 def _api_url():
     return (getattr(settings, 'CALLERAPI_API_URL', '') or DEFAULT_API_URL).rstrip('/')
@@ -360,6 +381,13 @@ def lookup(tn, max_age_days=CACHE_MAX_AGE_DAYS, force=False, hlr=False, timeout=
     with connection() as conn:
         with conn.cursor() as cur:
             cur.execute(UPSERT_SQL, row)
+            # the reading just cached, kept in the history (autocommit: the
+            # cache row stands even when this fails, e.g. before the fork
+            # schema created the table)
+            try:
+                cur.execute(INSERT_HISTORY_SQL, {'orig_tn': orig_tn})
+            except Exception as ex:
+                print(f'did_reputation: history row for {orig_tn} not written: {ex}', file=sys.stderr)
 
     if force:
         # a deliberate refresh (CLI, /ocnfraud/did-lookup) should reach Kamailio
@@ -392,6 +420,22 @@ def get_cached_many(tns):
         with conn.cursor() as cur:
             cur.execute(GET_MANY_SQL, {'tns': tuple(keys)})
             return {r['orig_tn']: r for r in cur.fetchall()}
+
+
+def get_history(tn, limit=50):
+    """Read-only lookup history for one number, newest first. Never dips."""
+    orig_tn = normalize_tn(tn)
+    if orig_tn is None:
+        return []
+    try:
+        with connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(GET_HISTORY_SQL, {'orig_tn': orig_tn, 'limit': int(limit)})
+                return list(cur.fetchall())
+    except Exception as ex:
+        # no history table yet (fork schema not applied): the page still shows the cached row
+        print(f'did_reputation: history for {orig_tn} not read: {ex}', file=sys.stderr)
+        return []
 
 
 def parsed_payload(row):
@@ -751,9 +795,31 @@ if __name__ == '__main__':
     p_cache = sub.add_parser('cached', help='Show the cached row only, never dips')
     p_cache.add_argument('tn')
 
+    p_hist = sub.add_parser('history', help='Show full lookup history for one number, never dips')
+    p_hist.add_argument('tn')
+    p_hist.add_argument('--limit', type=int, default=50, help='max rows to display')
+
     args = parser.parse_args()
 
-    if args.cmd == 'cached':
+    if args.cmd == 'history':
+        rows = get_history(args.tn, limit=args.limit)
+        if not rows:
+            print(f'{args.tn}: no history recorded')
+            raise SystemExit(1)
+        for r in rows:
+            if r['lookup_error']:
+                print(f"{r['looked_up_at']}  ERROR     {r['lookup_error']}")
+            else:
+                hiya_info = f"{r['hiya_reputation_level'] or '-'} ({r['hiya_display_name'] or 'no name'})"
+                flags = []
+                if r['dno_listed']: flags.append('DNO')
+                if r['youmail_listed']: flags.append('YouMail')
+                if r['ba_listed']: flags.append('BA:' + (r['ba_codes'] or 'listed'))
+                if r['callerapi_complaints']: flags.append(f"{r['callerapi_complaints']} complaints")
+                extra = ('  [' + ', '.join(flags) + ']') if flags else ''
+                print(f"{r['looked_up_at']}  {r['risk'].upper():8s}  Hiya={hiya_info}{extra}")
+        raise SystemExit(0)
+    elif args.cmd == 'cached':
         row = get_cached(args.tn)
         if row is None:
             print(f'{args.tn}: nothing cached')

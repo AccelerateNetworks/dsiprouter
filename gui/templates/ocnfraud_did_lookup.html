@@ -250,6 +250,42 @@
         </div>
       </div>
 
+      {% if history %}
+      <div class="dl-panel">
+        <h5>Lookup history <small style="font-weight:normal">{{ history | length }} recorded reading{{ '' if (history | length) == 1 else 's' }}, newest first</small></h5>
+        <table class="table table-sm">
+          <thead>
+            <tr>
+              <th>Looked up</th>
+              <th>Risk</th>
+              <th>Hiya level</th>
+              <th>Hiya display name</th>
+              <th>Complaints</th>
+              <th>Other lists</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for h in history %}
+            <tr>
+              <td>{{ h.looked_up_at }}</td>
+              <td><strong>{{ h.risk | upper }}</strong>{% if h.lookup_error %} <small class="text-danger">({{ h.lookup_error }})</small>{% endif %}</td>
+              <td>{{ h.hiya_reputation_level or '&mdash;' | safe }}</td>
+              <td>{{ h.hiya_display_name or '&mdash;' | safe }}</td>
+              <td>{{ h.callerapi_complaints }}</td>
+              <td>
+                {%- set fl = [] -%}
+                {%- if h.dno_listed %}{% set _ = fl.append('DNO') %}{% endif -%}
+                {%- if h.youmail_listed %}{% set _ = fl.append('YouMail') %}{% endif -%}
+                {%- if h.ba_listed %}{% set _ = fl.append('BA:' ~ (h.ba_codes or 'listed')) %}{% endif -%}
+                {{ fl | join(', ') if fl else '&mdash;' | safe }}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+
       <div class="dl-panel">
         <h5>Raw response <small style="font-weight:normal">everything the API returned, cached with the row</small></h5>
         <div style="padding:10px 14px">

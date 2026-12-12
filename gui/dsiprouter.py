@@ -2733,6 +2733,7 @@ def lookupDidReputation():
             phone=phone,
             row=row,
             payload=ocnfraud_did_reputation.parsed_payload(row),
+            history=ocnfraud_did_reputation.get_history(phone),
             used_cache=use_cache,
         )
 
