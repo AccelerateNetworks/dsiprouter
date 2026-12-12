@@ -332,7 +332,8 @@ class CdrSchema(unittest.TestCase):
 
     def test_procedure_file_only_replaces_the_procedure(self):
         code_only = re.sub(r'(?m)^\s*--.*$', '', self.PROC)
-        self.assertEqual(re.findall(r'\bDROP\s+\w+', code_only), ['DROP PROCEDURE'])
+        self.assertEqual(re.findall(r'\bDROP\s+\w+', code_only), [])
+        self.assertIn('CREATE OR REPLACE PROCEDURE `kamailio_cdrs`()', self.PROC)
         self.assertIn("GET_LOCK('kamailio_cdrs', 0)", self.PROC)
         self.assertIn('RESIGNAL', self.PROC)
 
@@ -341,4 +342,4 @@ class CdrSchema(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertLess(p.stdout.index('ADD COLUMN IF NOT EXISTS `lcr_carrier`'),
-                        p.stdout.index('CREATE PROCEDURE `kamailio_cdrs`()'))
+                        p.stdout.index('CREATE OR REPLACE PROCEDURE `kamailio_cdrs`()'))

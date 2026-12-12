@@ -1,4 +1,3 @@
-DROP PROCEDURE IF EXISTS `kamailio_cdrs`;
 SET @saved_sql_mode = @@sql_mode;
 SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION';
 DELIMITER ;;
@@ -11,7 +10,9 @@ DELIMITER ;;
 -- Each call's INSERT + acc UPDATE is one transaction; an error there rolls that
 -- call back (tried again next run) and the loop goes on. Any other error ends
 -- the run and releases the lock.
-CREATE PROCEDURE `kamailio_cdrs`()
+-- CREATE OR REPLACE: no window where the procedure is missing, and a failed
+-- create leaves the old one in place
+CREATE OR REPLACE PROCEDURE `kamailio_cdrs`()
 proc: BEGIN
   DECLARE done        INT DEFAULT 0;
   DECLARE bye_record  INT DEFAULT 0;
@@ -125,7 +126,7 @@ proc: BEGIN
                   v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(),
                   v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
                   v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
-                  '200', v_pdd, v_media_ip);
+                  '200', v_pdd, COALESCE(v_media_ip, ''));
           SET v_cdr_id = LAST_INSERT_ID();
           -- the INVITE and BYE rows of this dialog; a BYE or re-INVITE sent
           -- by the called party carries the tags swapped
@@ -153,7 +154,7 @@ proc: BEGIN
                 v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(),
                 v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
                 v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
-                v_sip_code, v_pdd, v_media_ip);
+                v_sip_code, v_pdd, COALESCE(v_media_ip, ''));
         SET v_cdr_id = LAST_INSERT_ID();
         -- by row id: sibling attempts of the same call share callid and tags
         UPDATE acc SET cdr_id = v_cdr_id WHERE id = v_id;

@@ -2425,7 +2425,7 @@ function installDsiprouter() {
 
     # helpers Kamailio runs, spool and state dirs, and the cron jobs every host
     # runs; the role's cron jobs: dsiprouter hostfiles -cron <profile>
-    HOST_FILES_ARGS=(-cron common)
+    HOST_FILES_ARGS=(-cron common -saved)
     # the STIR/SHAKEN ingest line needs an nginx access log that exists; a host
     # that does not serve the x5u certificate uses the default one
     # (resources/host/cron/common.cron)
@@ -2433,7 +2433,7 @@ function installDsiprouter() {
         export STIRSHAKEN_NGINX_LOG=/var/log/nginx/access.log
     fi
     updateHostFiles ||
-        printwarn "host files not fully installed (dsiprouter hostfiles -cron common)"
+        printwarn "host files not fully installed (dsiprouter hostfiles -cron common -saved)"
 
     # update the rest of the settings
     updateDsiprouterConfig
@@ -3676,6 +3676,11 @@ print(getLicenseStatusFromStateDict(licenseDictToStateDict(settings.DSIP_LICENSE
             return 1
         }
     fi
+    # the new version's helpers and the cron jobs this host's profiles need
+    if [[ -x "${NEW_PROJECT_DIR}/resources/host/apply.sh" ]]; then
+        "${NEW_PROJECT_DIR}/resources/host/apply.sh" -cron common -saved ||
+            printwarn 'upgrade done, but host files were not fully updated: run dsiprouter hostfiles -cron common -saved'
+    fi
     return 0
 }
 
@@ -4470,7 +4475,7 @@ function usageOptions() {
     printf "%-30s %s\n" \
         "schema" "[-debug|-node <name>|--node <name>|--node=<name>|-dryrun|--dry-run]"
     printf "%-30s %s\n" \
-        "hostfiles" "[-debug|-cron <profile>[,<profile>...]|-service <name>[,<name>...]|-dryrun|--dry-run]"
+        "hostfiles" "[-debug|-cron <profile>[,<profile>...]|-service <name>[,<name>...]|-saved|-dryrun|--dry-run]"
     printf "%-30s %s\n" \
         "renewsslcert" "[-debug]"
     printf "%-30s %s\n" \
@@ -5375,6 +5380,10 @@ function processCMD() {
                         ;;
                     -dryrun|--dry-run)
                         HOST_FILES_ARGS+=(-dryrun)
+                        shift
+                        ;;
+                    -saved|--saved)
+                        HOST_FILES_ARGS+=(-saved)
                         shift
                         ;;
                     *)  # fail on unknown option

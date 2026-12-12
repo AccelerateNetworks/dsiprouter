@@ -27,6 +27,17 @@ class Feed(unittest.TestCase):
         return (f'{ip} - - [02/Dec/2026:23:47:40 -0800] "GET {path} HTTP/1.1" {status} 2262 "-" '
                 f'"Go-http-client/1.1" msec=1796284060.124 rt=0.000')
 
+    def test_cidr_override_labels_match_longest_prefix(self):
+        labels = feed.labels_from_rows("203.0.113.0/24\t111\t1\n203.0.113.128/25\t222\t0\n"
+                                       "203.0.113.200\t333\t1\nnot/a/cidr\t444\t1\n")
+        self.assertEqual(labels.get('203.0.113.200'), [('333', True)])    # exact wins
+        self.assertEqual(labels.get('203.0.113.201'), [('222', False)])   # /25 beats /24
+        self.assertEqual(labels.get('203.0.113.5'), [('111', True)])
+        self.assertIsNone(labels.get('198.51.100.1'))
+        self.assertIsNone(labels.get('bogus'))
+        tok = feed.parse(self.line('203.0.113.9'), labels)
+        self.assertEqual(tok, ('0423b62995', [('111', True)]))
+
     def test_labels_from_the_rules_view(self):
         self.assertEqual(self.LABELS, {'198.51.100.7': [('111', True)], '192.0.2.9': [('222', False), ('333', True)]})
         self.assertIn('JOIN dsip_lcr_fas_guard_labels', feed.LABELS_SQL)

@@ -42,6 +42,10 @@
 #                   /etc/default/nginx-404-ban gets the GUI port (DSIP_PORT)
 #                   when it does not exist yet
 #
+# -saved: also apply the cron profiles an earlier run on this host applied
+#   (recorded in ${DSIP_SYSTEM_CONFIG_DIR}/host-cron-profiles), so an upgrade or
+#   a reinstall that keeps /etc/dsiprouter puts the role's jobs back.
+#
 # -dryrun: print what would change, change nothing.
 
 set -o pipefail
@@ -58,13 +62,15 @@ SETTINGS=${DSIP_SYSTEM_CONFIG_DIR}/gui/settings.py
 DRYRUN=0
 PROFILES=()
 SERVICES=()
+SAVED=0
+PROFILES_FILE=${DSIP_SYSTEM_CONFIG_DIR}/host-cron-profiles
 
 err() { printf '\033[0;31m%s\033[0m\n' "$*" >&2; }
 warn() { printf '\033[0;33m%s\033[0m\n' "$*" >&2; }
 info() { printf '\033[0;32m%s\033[0m\n' "$*" >&2; }
 
 usage() {
-    echo "usage: $0 [-cron <profile>[,<profile>...]] [-service <name>[,<name>...]] [-dryrun]"
+    echo "usage: $0 [-cron <profile>[,<profile>...]] [-service <name>[,<name>...]] [-saved] [-dryrun]"
     echo "  profiles: $(cd "${HOST_DIR}/cron" && ls *.cron 2>/dev/null | sed 's/\.cron$//' | tr '\n' ' ')"
 }
 
@@ -82,6 +88,7 @@ while (( $# > 0 )); do
             SERVICES+=("${TMP[@]}")
             shift 2
             ;;
+        -saved|--saved) SAVED=1; shift ;;
         -dryrun|--dry-run) DRYRUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 1 ;;
@@ -91,6 +98,17 @@ done
 if (( DRYRUN == 0 )) && (( $(id -u) != 0 )); then
     err 'must be run as root (or with -dryrun)'
     exit 1
+fi
+if (( SAVED == 1 )) && [[ -r "$PROFILES_FILE" ]]; then
+    while IFS= read -r P; do
+        [[ -z "$P" ]] && continue
+        # a profile recorded earlier that this version no longer has is dropped
+        if [[ "$P" =~ ^[a-z0-9-]+$ && -r "${HOST_DIR}/cron/${P}.cron" ]]; then
+            [[ " ${PROFILES[*]} " == *" $P "* ]] || PROFILES+=("$P")
+        else
+            warn "saved cron profile no longer exists: $P"
+        fi
+    done <"$PROFILES_FILE"
 fi
 for P in "${PROFILES[@]}"; do
     if ! [[ "$P" =~ ^[a-z0-9-]+$ && -r "${HOST_DIR}/cron/${P}.cron" ]]; then
@@ -437,5 +455,14 @@ for U in "${SERVICES[@]}"; do
             ;;
     esac
 done
+
+# remember the profiles this host runs, for -saved
+if (( DRYRUN == 0 && ${#PROFILES[@]} > 0 )) && [[ -d "$DSIP_SYSTEM_CONFIG_DIR" ]]; then
+    TMPF=$(mktemp "${PROFILES_FILE}.XXXXXX") && {
+        { [[ -r "$PROFILES_FILE" ]] && cat "$PROFILES_FILE"; printf '%s\n' "${PROFILES[@]}"; } |
+            grep -E '^[a-z0-9-]+$' | sort -u >"$TMPF" &&
+            chmod 0644 "$TMPF" && mv -f "$TMPF" "$PROFILES_FILE"
+    } || { rm -f "$TMPF"; warn "could not record cron profiles in $PROFILES_FILE"; RC=1; }
+fi
 
 exit $RC
