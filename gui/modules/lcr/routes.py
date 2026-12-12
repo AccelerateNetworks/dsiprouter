@@ -434,8 +434,8 @@ def _ensure_carrier_dr_rule(db, gwgroupid, carrier_name):
     happens to win a rate comparison in a future sync.
 
     IMPORTANT: this range must never overlap sync_to_kamailio()'s own
-    "groupid range 50001-50999" (see its DELETE FROM dr_rules WHERE groupid
-    BETWEEN 50000 AND 51000, and its sequential _dr_group_seq starting at
+    "groupid range 50001-59999" (see its DELETE FROM dr_rules WHERE groupid
+    >= 50000 AND < 60000, and its sequential _dr_group_seq starting at
     50001). It originally did overlap -- this used 50000+gwgroupid too, so
     every sync silently deleted and reassigned these rows to whatever
     sequential winner-group landed on the same number, breaking the override
@@ -3189,12 +3189,14 @@ def sync_to_kamailio():
         #    One (dr_gw_lists + dr_rules) per unique (winner_cid, failover_order) pair.
         #    Different NXXes with the same winner but different rate structures get
         #    different DR groups so their failover chains are independently rate-optimal.
-        #    groupid range 50001-50999: invisible to the dSIPRouter Outbound Routes UI.
+        #    groupid range 50001-59999: invisible to the dSIPRouter Outbound Routes UI.
+        #    The whole range is cleared, so groups a sync numbered past 50999 do not
+        #    outlive it; 60000+ belongs to _ensure_carrier_dr_rule() and is kept.
         db.execute(text("DELETE FROM dr_gw_lists WHERE description LIKE 'lcr_sync:%'"))
         db.execute(text(
             "DELETE FROM dr_rules "
             "WHERE CAST(groupid AS UNSIGNED) >= 50000 "
-            "AND CAST(groupid AS UNSIGNED) < 51000"
+            "AND CAST(groupid AS UNSIGNED) < 60000"
         ))
 
         # Default outbound carrier = cheapest 1-digit catch-all (independent of priority).
