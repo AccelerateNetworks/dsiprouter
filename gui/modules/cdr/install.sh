@@ -12,25 +12,12 @@ if [[ "$DSIP_LIB_IMPORTED" != "1" ]]; then
 fi
 
 function installSQL {
-    # Check to see if the acc table or cdr tables are in use
-    MERGE_DATA=0
-    acc_row_count=$(withRootDBConn --db="$KAM_DB_NAME" mysql -sN -e "select count(*) from acc limit 10" 2> /dev/null)
-    if [ ${acc_row_count:-0} -gt 0 ]; then
-        MERGE_DATA=1
-    fi
-
-    if [ ${MERGE_DATA} -eq 1 ]; then
-        printwarn "The accounting table (acc) in Kamailio already exists. Merging table data"
-        (
-            cat ${DSIP_PROJECT_DIR}/gui/modules/cdr/cdrs.sql;
-            withRootDBConn --db="$KAM_DB_NAME" mysqldump --single-transaction --skip-triggers --skip-add-drop-table --no-create-info \
-                --insert-ignore dsip_lcr
-        ) | withRootDBConn --db="$KAM_DB_NAME" mysql
-    else
-        # Replace the CDR tables and add some Kamailio stored procedures
-        printwarn "Adding/Replacing the tables needed for CDR's within dSIPRouter..."
-        withRootDBConn --db="$KAM_DB_NAME" mysql -sN <${DSIP_PROJECT_DIR}/gui/modules/cdr/cdrs.sql
-    fi
+    # Creates acc/cdrs only when missing and adds the dSIPRouter columns a stock
+    # acc lacks; never drops or rewrites them, so it is safe on a live host
+    # (every `dsiprouter installmodules` runs it). kamailio_cdrs comes from
+    # resources/schema/apply.sh, after the fork's columns exist.
+    printdbg "Adding the tables and columns needed for CDR's within dSIPRouter (existing ones are kept)..."
+    withRootDBConn --db="$KAM_DB_NAME" mysql -sN <${DSIP_PROJECT_DIR}/gui/modules/cdr/cdrs.sql
 }
 
 function install {

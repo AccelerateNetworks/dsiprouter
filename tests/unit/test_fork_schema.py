@@ -311,3 +311,34 @@ exit 0
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CdrSchema(unittest.TestCase):
+    """gui/modules/cdr/cdrs.sql runs on every `dsiprouter installmodules`, live
+    hosts included; kamailio_cdrs needs the fork's columns, so it is loaded by
+    apply.sh after fork_schema.sql."""
+
+    CDRS = read(os.path.join(REPO, 'gui', 'modules', 'cdr', 'cdrs.sql'))
+    PROC = read(os.path.join(SCHEMA, 'kamailio_cdrs.sql'))
+
+    def test_cdr_module_never_drops_tables(self):
+        self.assertIsNone(re.search(r'DROP\s+TABLE|TRUNCATE|DELETE\s+FROM', self.CDRS, re.I))
+        for t in ('acc', 'cdrs'):
+            self.assertIn(f'CREATE TABLE IF NOT EXISTS `{t}`', self.CDRS)
+        # a stock acc (kamdbctl create) gets the dSIPRouter columns
+        for col in ('cdr_id', 'calltype', 'src_gwgroupid', 'dst_gwgroupid', 'src_user', 'media_ip'):
+            self.assertRegex(self.CDRS, r'ADD COLUMN IF NOT EXISTS `%s`' % col)
+        self.assertNotIn('kamailio_cdrs`()', self.CDRS)
+
+    def test_procedure_file_only_replaces_the_procedure(self):
+        code_only = re.sub(r'(?m)^\s*--.*$', '', self.PROC)
+        self.assertEqual(re.findall(r'\bDROP\s+\w+', code_only), ['DROP PROCEDURE'])
+        self.assertIn("GET_LOCK('kamailio_cdrs', 0)", self.PROC)
+        self.assertIn('RESIGNAL', self.PROC)
+
+    def test_apply_loads_the_procedure_after_the_fork_columns(self):
+        p = subprocess.run(['bash', os.path.join(SCHEMA, 'apply.sh'), '-node', 'node-a', '-dryrun'],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertLess(p.stdout.index('ADD COLUMN IF NOT EXISTS `lcr_carrier`'),
+                        p.stdout.index('CREATE PROCEDURE `kamailio_cdrs`()'))

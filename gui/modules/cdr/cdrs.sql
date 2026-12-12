@@ -19,10 +19,9 @@
 -- Table structure for table `acc`
 --
 
-DROP TABLE IF EXISTS `acc`;
 /*!40101 SET @saved_cs_client = @@character_set_client */;
 /*!40101 SET character_set_client = utf8 */;
-CREATE TABLE `acc` (
+CREATE TABLE IF NOT EXISTS `acc` (
   `id`            int(10) UNSIGNED NOT NULL AUTO_INCREMENT,
   `method`        varchar(16)      NOT NULL DEFAULT '',
   `from_tag`      varchar(128)      NOT NULL DEFAULT '',
@@ -51,10 +50,9 @@ CREATE TABLE `acc` (
 -- Table structure for table `cdrs`
 --
 
-DROP TABLE IF EXISTS `cdrs`;
 /*!40101 SET @saved_cs_client = @@character_set_client */;
 /*!40101 SET character_set_client = utf8 */;
-CREATE TABLE `cdrs` (
+CREATE TABLE IF NOT EXISTS `cdrs` (
   `cdr_id`          bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT,
   `src_username`    varchar(128)      NOT NULL DEFAULT '',
   `src_domain`      varchar(255)     NOT NULL DEFAULT '',
@@ -79,181 +77,34 @@ CREATE TABLE `cdrs` (
   );
 /*!40101 SET character_set_client = @saved_cs_client */;
 
+-- Never drops or rewrites acc/cdrs: this runs on every `dsiprouter installmodules`,
+-- including on hosts with years of call records. A fresh install already has
+-- Kamailio's stock acc (kamdbctl create), which the CREATE above leaves alone,
+-- so the dSIPRouter columns are added here when missing (instant, no copy).
+-- The fork's own columns come from resources/schema/fork_schema.sql.
+ALTER TABLE acc
+  ADD COLUMN IF NOT EXISTS `src_ip`        varchar(64)      NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_ouser`     varchar(128)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_user`      varchar(128)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_domain`    varchar(255)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `src_user`      varchar(128)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `src_domain`    varchar(255)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `cdr_id`        int(10) UNSIGNED NOT NULL DEFAULT '0',
+  ADD COLUMN IF NOT EXISTS `calltype`      varchar(20)               DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `src_gwgroupid` varchar(10)      NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_gwgroupid` varchar(10)      NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `media_ip`      varchar(255)     NOT NULL DEFAULT '',
+  ALGORITHM=INSTANT;
+
 -- 2026-10-18: lets kamailio_cdrs() find its recent unprocessed INVITEs without
--- scanning all of acc (see the comment in its cursor below).
+-- scanning all of acc (see its cursor in resources/schema/kamailio_cdrs.sql).
 ALTER TABLE acc ADD INDEX IF NOT EXISTS acc_method_cdr_time (method, cdr_id, time);
 
 --
 -- Dumping routines for database 'kamailio'
+-- kamailio_cdrs is in resources/schema/kamailio_cdrs.sql: it reads the fork's
+-- acc/cdrs columns, so resources/schema/apply.sh loads it after fork_schema.sql.
 --
-/*!50003 DROP PROCEDURE IF EXISTS `kamailio_cdrs` */;
-/*!50003 SET @saved_cs_client = @@character_set_client */;
-/*!50003 SET @saved_cs_results = @@character_set_results */;
-/*!50003 SET @saved_col_connection = @@collation_connection */;
-/*!50003 SET character_set_client = utf8 */;
-/*!50003 SET character_set_results = utf8 */;
-/*!50003 SET collation_connection = utf8_general_ci */;
-/*!50003 SET @saved_sql_mode = @@sql_mode */;
--- the sql_mode the hosts' procedure was created with
-/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */;
-DELIMITER ;;
--- Turns acc rows into cdrs rows; Kamailio calls it when a BYE is answered.
--- Besides the stock columns it copies what the LCR and call-record pages read:
--- LRN, LATA, carrier, OCN, the dialed number (orig_dst_user), the final SIP
--- code and the post-dial delay (ring_ts - invite_ts, 0 when either is unset).
--- A failed call (sip_code not 2xx and not empty) gets a 0-second row with its
--- code right away, so failed attempts show in the call records too; the pages
--- dedup those by call-id. An answered call gets its row once the 200 OK to its
--- BYE is in acc. The columns come from resources/schema/fork_schema.sql.
-CREATE PROCEDURE `kamailio_cdrs`()
-BEGIN
-  DECLARE done        INT DEFAULT 0;
-  DECLARE bye_record  INT DEFAULT 0;
-  DECLARE v_src_user      VARCHAR(255);
-  DECLARE v_src_domain    VARCHAR(255);
-  DECLARE v_dst_user      VARCHAR(255);
-  DECLARE v_dst_domain    VARCHAR(255);
-  DECLARE v_callid        VARCHAR(255);
-  DECLARE v_from_tag      VARCHAR(255);
-  DECLARE v_to_tag        VARCHAR(255);
-  DECLARE v_src_ip        VARCHAR(255);
-  DECLARE v_calltype      VARCHAR(255);
-  DECLARE v_lrn           VARCHAR(255);
-  DECLARE v_lata          VARCHAR(255);
-  DECLARE v_lcr_carrier   VARCHAR(255);
-  DECLARE v_lcr_ocn       VARCHAR(255);
-  DECLARE v_media_ip      VARCHAR(255);
-  DECLARE v_src_gwgroupid VARCHAR(10);
-  DECLARE v_dst_gwgroupid VARCHAR(10);
-  DECLARE v_inv_time      DATETIME;
-  DECLARE v_bye_time      DATETIME;
-  DECLARE v_sip_code      CHAR(3);
-  DECLARE v_invite_ts     INT;
-  DECLARE v_ring_ts       INT;
-  DECLARE v_pdd           SMALLINT UNSIGNED;
-  DECLARE v_duration      INT;
-  DECLARE v_err           INT DEFAULT 0;
-
-  DECLARE inv_cursor CURSOR FOR
-    SELECT src_user, src_domain, dst_user, dst_domain, time, callid,
-           from_tag, to_tag, src_ip, calltype, src_gwgroupid, dst_gwgroupid,
-           lrn, lata, lcr_carrier, lcr_ocn, sip_code, invite_ts, ring_ts,
-           media_ip
-    FROM acc
-    WHERE method = 'INVITE'
-      AND cdr_id = '0'
-      -- 2026-10-18: only INVITEs from the last 2 days. An INVITE that never
-      -- got a BYE stays cdr_id=0 forever, and every 5-minute run re-checked
-      -- all of them one by one (39,307, none ever matched): runs took ~5-6 s,
-      -- right at Kamailio db_mysql's ~6 s cutoff (timeout_interval 2 s x 3),
-      -- so ~1/3 of runs logged "Lost connection" and were retried, which can
-      -- double-insert a CDR. Nothing older than 2 days ever gains a BYE.
-      AND time >= NOW() - INTERVAL 2 DAY;
-
-  DECLARE CONTINUE HANDLER FOR SQLSTATE '02000' SET done = 1;
-  -- An error on one call (e.g. a value too long for its cdrs column) must not
-  -- end the run: v_err makes the loop leave that call's acc rows alone (they
-  -- are tried again next run) and go on to the next INVITE.
-  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
-    BEGIN
-      SET v_err = 1;
-    END;
-
-  OPEN inv_cursor;
-  REPEAT
-    FETCH inv_cursor INTO v_src_user, v_src_domain, v_dst_user, v_dst_domain,
-      v_inv_time, v_callid, v_from_tag, v_to_tag, v_src_ip, v_calltype,
-      v_src_gwgroupid, v_dst_gwgroupid,
-      v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn,
-      v_sip_code, v_invite_ts, v_ring_ts,
-      v_media_ip;
-
-    IF NOT done THEN
-      SET v_err = 0;
-
-      IF v_ring_ts > 0 AND v_invite_ts > 0 AND v_ring_ts >= v_invite_ts THEN
-        -- capped: past SMALLINT UNSIGNED only a bad timestamp can be the cause
-        SET v_pdd = LEAST(65535, v_ring_ts - v_invite_ts);
-      ELSE
-        SET v_pdd = 0;
-      END IF;
-
-      IF v_sip_code LIKE '2%' OR v_sip_code = '' THEN
-        SET bye_record = 0;
-        -- the first 200 OK BYE of the dialog, from either side
-        SELECT 1, time
-        INTO bye_record, v_bye_time
-        FROM acc
-        WHERE method = 'BYE'
-          AND callid  = v_callid
-          AND sip_code = '200'
-          AND ((from_tag = v_from_tag AND to_tag = v_to_tag)
-               OR  (from_tag = v_to_tag  AND to_tag = v_from_tag))
-        ORDER BY time ASC
-        LIMIT 1;
-
-        IF bye_record = 1 THEN
-          -- never negative (clock step between the INVITE and the BYE rows)
-          SET v_duration = GREATEST(0, UNIX_TIMESTAMP(v_bye_time) - UNIX_TIMESTAMP(v_inv_time));
-
-          INSERT INTO cdrs (src_username, src_domain, dst_username, dst_domain,
-                            call_start_time, duration, sip_call_id, sip_from_tag,
-                            sip_to_tag, src_ip, created, calltype,
-                            src_gwgroupid, dst_gwgroupid,
-                            lrn, lata, lcr_carrier, lcr_ocn, orig_dst_user,
-                            sip_code, pdd, media_ip)
-          VALUES (v_src_user, v_src_domain, v_dst_user, v_dst_domain,
-                  v_inv_time,
-                  v_duration,
-                  v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(),
-                  v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
-                  v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
-                  '200', v_pdd, v_media_ip);
-          -- only after a row went in: LAST_INSERT_ID() of a failed INSERT is
-          -- still the previous call's cdr_id
-          IF v_err = 0 THEN
-            UPDATE acc
-            SET cdr_id = LAST_INSERT_ID()
-            WHERE callid   = v_callid
-              AND from_tag = v_from_tag
-              AND to_tag   = v_to_tag;
-          END IF;
-        END IF;
-
-      ELSE
-        -- failed call: a 0-second row with the final code
-        INSERT INTO cdrs (src_username, src_domain, dst_username, dst_domain,
-                          call_start_time, duration, sip_call_id, sip_from_tag,
-                          sip_to_tag, src_ip, created, calltype,
-                          src_gwgroupid, dst_gwgroupid,
-                          lrn, lata, lcr_carrier, lcr_ocn, orig_dst_user,
-                          sip_code, pdd, media_ip)
-        VALUES (v_src_user, v_src_domain, v_dst_user, v_dst_domain,
-                v_inv_time, 0,
-                v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(),
-                v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
-                v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
-                v_sip_code, v_pdd, v_media_ip);
-        IF v_err = 0 THEN
-          UPDATE acc
-          SET cdr_id = LAST_INSERT_ID()
-          WHERE callid   = v_callid
-            AND from_tag = v_from_tag
-            AND to_tag   = v_to_tag;
-        END IF;
-      END IF;
-
-      SET done = 0;
-    END IF;
-  UNTIL done END REPEAT;
-  CLOSE inv_cursor;
-END ;;
-DELIMITER ;
-
-/*!50003 SET sql_mode = @saved_sql_mode */;
-/*!50003 SET character_set_client = @saved_cs_client */;
-/*!50003 SET character_set_results = @saved_cs_results */;
-/*!50003 SET collation_connection = @saved_col_connection */;
 /*!50003 DROP PROCEDURE IF EXISTS `kamailio_rating` */;
 /*!50003 SET @saved_cs_client = @@character_set_client */;
 /*!50003 SET @saved_cs_results = @@character_set_results */;
