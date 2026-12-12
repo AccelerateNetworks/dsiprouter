@@ -10,7 +10,6 @@ from werkzeug import exceptions as http_exceptions
 from sqlalchemy.sql import text
 from shared import debugException, debugEndpoint, showError, strFieldsToDict, forkRoleCheck
 from database import startSession, DummySession
-from modules.api.licensemanager.functions import getLicenseStatus
 from modules.enhanced_cdr.query_budget import BudgetedSession, budget_seconds, is_budget_error, budget_message
 import settings
 
@@ -702,14 +701,6 @@ def displayEnhancedCDRS():
 
         if settings.DEBUG:
             debugEndpoint()
-
-        license_status = getLicenseStatus(license_tag='DSIP_CORE')
-        if license_status == 0:
-            return render_template('license_required.html', msg='DSIP_CORE license is required to use this feature')
-        if license_status == 1:
-            return render_template('license_required.html', msg='license is not valid, ensure your license is still active')
-        if license_status == 2:
-            return render_template('license_required.html', msg='license is associated with another machine, re-associate it with this machine first')
 
         return render_template('enhanced_cdrs.html')
 
