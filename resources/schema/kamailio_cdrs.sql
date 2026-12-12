@@ -41,6 +41,7 @@ proc: BEGIN
   DECLARE v_duration      INT;
   DECLARE v_cdr_id        INT UNSIGNED;
   DECLARE v_lock          INT;
+  DECLARE v_stamped       INT UNSIGNED;
 
   DECLARE inv_cursor CURSOR FOR
     SELECT id, src_user, src_domain, dst_user, dst_domain, time, callid,
@@ -77,6 +78,15 @@ proc: BEGIN
       v_media_ip;
     IF done THEN
       LEAVE fetch_loop;
+    END IF;
+
+    -- the cursor was read at OPEN: skip a row an earlier call of this run
+    -- already stamped (an in-dialog INVITE of a dialog just turned into a cdr)
+    SET v_stamped = NULL;
+    SELECT cdr_id INTO v_stamped FROM acc WHERE id = v_id;
+    SET done = 0;
+    IF v_stamped IS NULL OR v_stamped <> 0 THEN
+      ITERATE fetch_loop;
     END IF;
 
     IF v_ring_ts > 0 AND v_invite_ts > 0 AND v_ring_ts >= v_invite_ts THEN

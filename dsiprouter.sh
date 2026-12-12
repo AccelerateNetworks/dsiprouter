@@ -2426,6 +2426,12 @@ function installDsiprouter() {
     # helpers Kamailio runs, spool and state dirs, and the cron jobs every host
     # runs; the role's cron jobs: dsiprouter hostfiles -cron <profile>
     HOST_FILES_ARGS=(-cron common)
+    # the STIR/SHAKEN ingest line needs an nginx access log that exists; a host
+    # that does not serve the x5u certificate uses the default one
+    # (resources/host/cron/common.cron)
+    if [[ -z "${STIRSHAKEN_NGINX_LOG:-}" && -e /var/log/nginx/access.log ]]; then
+        export STIRSHAKEN_NGINX_LOG=/var/log/nginx/access.log
+    fi
     updateHostFiles ||
         printwarn "host files not fully installed (dsiprouter hostfiles -cron common)"
 

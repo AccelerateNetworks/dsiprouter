@@ -409,6 +409,11 @@ done
 for U in "${SERVICES[@]}"; do
     case "$U" in
         nginx-404-ban)
+            # restart a running ban service only when its code, unit or port changed
+            CHANGED=0
+            cmp -s "${PROJECT_DIR}/scripts/nginx_404_ban.py" "${BIN_DIR}/nginx-404-ban.py" || CHANGED=1
+            cmp -s "${PROJECT_DIR}/resources/systemd/nginx-404-ban.service" \
+                /etc/systemd/system/nginx-404-ban.service || CHANGED=1
             run install -m 0755 -o root -g root "${PROJECT_DIR}/scripts/nginx_404_ban.py" "${BIN_DIR}/nginx-404-ban.py" || RC=1
             run install -m 0644 -o root -g root "${PROJECT_DIR}/resources/systemd/nginx-404-ban.service" \
                 /etc/systemd/system/nginx-404-ban.service || RC=1
@@ -420,11 +425,15 @@ for U in "${SERVICES[@]}"; do
                         echo "would write /etc/default/nginx-404-ban: NGINX_404_BAN_PORT=${GUI_PORT}"
                     else
                         printf 'NGINX_404_BAN_PORT=%s\n' "$GUI_PORT" >/etc/default/nginx-404-ban || RC=1
+                        CHANGED=1
                     fi
                 fi
             fi
             run systemctl daemon-reload || RC=1
             run systemctl enable --now nginx-404-ban.service || RC=1
+            if (( CHANGED == 1 )); then
+                run systemctl try-restart nginx-404-ban.service || RC=1
+            fi
             ;;
     esac
 done
