@@ -1,3 +1,4 @@
+import ipaddress
 import sys, csv, io, json, re, time, uuid, threading, requests
 from datetime import datetime
 if sys.path[0] != '/etc/dsiprouter/gui':
@@ -16,6 +17,39 @@ import settings
 # { job_id: {'status': 'running'|'done'|'error', 'inserted': N, 'errors': [], 'message': ''} }
 _import_jobs = {}
 _jobs_lock   = threading.Lock()
+
+def _match_asn_overrides(ips, override_rows):
+    """Resolve bare IPs against dsip_asn_overrides rows (exact IP or CIDR).
+    Exact match wins; among CIDRs, longest prefix length wins."""
+    exact = {}
+    cidrs = []
+    for entry, label in override_rows:
+        if not entry or not label:
+            continue
+        entry = entry.strip()
+        if '/' in entry:
+            try:
+                cidrs.append((ipaddress.ip_network(entry, strict=False), label))
+            except ValueError:
+                pass
+        else:
+            exact[entry] = label
+    cidrs.sort(key=lambda item: item[0].prefixlen, reverse=True)
+    matched = {}
+    for ip in ips:
+        if ip in exact:
+            matched[ip] = exact[ip]
+            continue
+        if cidrs:
+            try:
+                ip_obj = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            for net, label in cidrs:
+                if ip_obj.version == net.version and ip_obj in net:
+                    matched[ip] = label
+                    break
+    return matched
 
 lcr = Blueprint('lcr', __name__)
 
@@ -2011,9 +2045,10 @@ def get_stirshaken_routes():
                 f"SELECT ip_addr, org, isp FROM dsip_ip_intel WHERE ip_addr IN ({ph})"
             ), params).fetchall():
                 fetcher_names[ip] = org or isp or ''
-            for ip, override in db.execute(text(
-                f"SELECT ip_addr, override FROM dsip_asn_overrides WHERE ip_addr IN ({ph})"
-            ), params).fetchall():
+            override_rows = db.execute(text(
+                "SELECT ip_addr, override FROM dsip_asn_overrides"
+            )).fetchall()
+            for ip, override in _match_asn_overrides(ips, override_rows).items():
                 fetcher_names[ip] = override
 
         fmt = lambda d: d.strftime('%Y-%m-%d %H:%M') if d else None

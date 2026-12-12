@@ -363,6 +363,39 @@ def _media_label_conditions(db, label_text, exact=False, prefix='ml'):
     return '(' + ' OR '.join(conditions) + ')', params
 
 
+def _match_asn_overrides(ips, override_rows):
+    """Resolve bare IPs against dsip_asn_overrides rows (exact IP or CIDR).
+    Exact match wins; among CIDRs, longest prefix length wins."""
+    exact = {}
+    cidrs = []
+    for entry, label in override_rows:
+        if not entry or not label:
+            continue
+        entry = entry.strip()
+        if '/' in entry:
+            try:
+                cidrs.append((ipaddress.ip_network(entry, strict=False), label))
+            except ValueError:
+                pass
+        else:
+            exact[entry] = label
+    cidrs.sort(key=lambda item: item[0].prefixlen, reverse=True)
+    matched = {}
+    for ip in ips:
+        if ip in exact:
+            matched[ip] = exact[ip]
+            continue
+        if cidrs:
+            try:
+                ip_obj = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            for net, label in cidrs:
+                if ip_obj.version == net.version and ip_obj in net:
+                    matched[ip] = label
+                    break
+    return matched
+
 def _asn_override_label_conditions(db, label_text, exact=False, prefix='ssl', column='ss_all_fetch_ips'):
     """
     Build SQL WHERE conditions to filter `ss_all_fetch_ips` (every distinct
@@ -2305,9 +2338,10 @@ def getSSBestFetch():
             # ASN/org/rDNS at all, no matter how good the automatic lookup is).
             # Folded into the same string so _carrier_families() picks up
             # either signal without needing its own matching pass.
-            for ip, override in db.execute(text(
-                f"SELECT ip_addr, override FROM dsip_asn_overrides WHERE ip_addr IN ({iph})"
-            ), iparams).all():
+            override_rows = db.execute(text(
+                "SELECT ip_addr, override FROM dsip_asn_overrides"
+            )).all()
+            for ip, override in _match_asn_overrides(ips, override_rows).items():
                 ip_org[ip] = f"{ip_org.get(ip, '')} {override or ''}"
 
         results = {}
