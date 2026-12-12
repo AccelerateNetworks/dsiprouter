@@ -2,10 +2,13 @@
 # run follows each sync and is gated on its freshness marker, so no call is
 # judged before the cert host's fetches for it can have arrived
 # (resources/host/apply.sh -cron fetch-sync-monitor). One-time setup: see
-# fetch-sync.cron.
+# fetch-sync.cron. It replaces outbound.cron's ungated evaluate line: with
+# both profiles that line is skipped, and apply.sh refuses to add this one
+# while an ungated evaluate line is installed (remove that one first).
 
 # user: root
 #key: stirshaken_fetch_sync.py
+#replaces: stirshaken_route_monitor.py evaluate
 * * * * * /opt/dsiprouter/scripts/stirshaken_fetch_sync.py >> /var/log/dsiprouter_stirshaken_fetch_sync.log 2>&1; STIRSHAKEN_INGEST_STATE=/var/lib/dsiprouter-ingest/stirshaken_fetch_sync_fresh /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_route_monitor.py evaluate >> /var/log/dsiprouter_stirshaken_route_monitor.log 2>&1
 #key: stirshaken_route_monitor.py rebuild
 */15 * * * * /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_route_monitor.py rebuild >> /var/log/dsiprouter_stirshaken_route_monitor.log 2>&1

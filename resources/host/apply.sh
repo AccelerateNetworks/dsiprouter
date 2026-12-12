@@ -20,11 +20,18 @@
 #     never printed
 #   - /var/lib/dsiprouter (1775 root:dsiprouter): the GUI's cron jobs keep
 #     lock and state files there; root's files in it stay root's
+#   - /var/log/dsiprouter/cron (0755 dsiprouter:dsiprouter): logs of the
+#     dsiprouter user's cron jobs
 #
 # -cron: add the crontab lines of resources/host/cron/<profile>.cron that
-#   are missing. A line is skipped when its key (the "#key:" comment above
-#   it) is already in that user's crontab, so a host whose line differs is
-#   left alone. Lines with an @VAR@ placeholder take VAR from the
+#   are missing. A line is skipped when a job matching its key (the "#key:"
+#   comment above it: the script's file name, then words the line must have,
+#   "!word" for words it must not have) is in any crontab, /etc/crontab or
+#   /etc/cron.d, so a host whose line differs is left alone. "#replaces: <key>"
+#   names a job the line runs in place of another profile's line: that line
+#   is then skipped, or this one refused while that one is installed. A
+#   crontab that can not be read (other than "no crontab for") fails the run
+#   and is never overwritten. Lines with an @VAR@ placeholder take VAR from the
 #   environment (letters, digits and . _ / @ : + , = - only) and are skipped
 #   when it is unset: with a warning, or as an error when the line's key
 #   comment is "#key!:" (a job every such host needs).
@@ -43,6 +50,7 @@ DSIP_SYSTEM_CONFIG_DIR=${DSIP_SYSTEM_CONFIG_DIR:-/etc/dsiprouter}
 BIN_DIR=/usr/local/bin
 SPOOL_DIR=/var/spool/dsiprouter/lrn
 LIB_DIR=/var/lib/dsiprouter
+LOG_DIR=/var/log/dsiprouter
 LRN_ID_FILE=${DSIP_SYSTEM_CONFIG_DIR}/lrn-api-id
 SETTINGS=${DSIP_SYSTEM_CONFIG_DIR}/gui/settings.py
 DRYRUN=0
@@ -119,6 +127,11 @@ done
 if getent group kamailio >/dev/null && getent passwd dsiprouter >/dev/null; then
     run install -d -m 0755 -o root -g root /var/spool/dsiprouter || RC=1
     run install -d -m 0770 -o dsiprouter -g kamailio "$SPOOL_DIR" || RC=1
+    # the dsiprouter user's cron jobs log there (resources/host/cron/*.cron)
+    if [[ ! -d "$LOG_DIR" ]]; then
+        run install -d -m 0755 -o root -g root "$LOG_DIR" || RC=1
+    fi
+    run install -d -m 0755 -o dsiprouter -g dsiprouter "${LOG_DIR}/cron" || RC=1
     if [[ -d "$LIB_DIR" ]]; then
         run chown root:dsiprouter "$LIB_DIR" || RC=1
         run chmod 1775 "$LIB_DIR" || RC=1
@@ -133,6 +146,10 @@ if getent group kamailio >/dev/null && getent passwd dsiprouter >/dev/null; then
         fi
         if [[ -z "$LRN_ID" ]]; then
             warn "BULKVS_LRN_API_ID is not set in ${SETTINGS}: live LRN dips stay off until ${LRN_ID_FILE} holds the id"
+        elif ! [[ "$LRN_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            # lrn-lookup.sh refuses such an id (it goes into curl's config)
+            err "BULKVS_LRN_API_ID in ${SETTINGS} holds a character other than letters, digits and . _ -: ${LRN_ID_FILE} not written"
+            RC=1
         elif (( DRYRUN == 1 )); then
             echo "would write ${LRN_ID_FILE} (0640 root:kamailio) from BULKVS_LRN_API_ID"
         else
@@ -149,40 +166,155 @@ else
 fi
 
 # ---------------------------------------------------------------- crontabs
-# add_cron_line <user> <key> <line>
-declare -A DRY_ADDED=()
-add_cron_line() {
-    local USER_NAME="$1" KEY="$2" LINE="$3" CUR
-    [[ -n "${DRY_ADDED["${USER_NAME}|${KEY}"]}" ]] && return 0
-    if ! CUR=$(crontab -u "$USER_NAME" -l 2>/dev/null); then
-        # no crontab yet, or (dry run as non-root) one we may not read
-        CUR=''
-        if (( DRYRUN == 1 )) && (( $(id -u) != 0 )); then
-            echo "would add to crontab ${USER_NAME} unless it is already there (not readable without root): ${LINE}"
-            DRY_ADDED["${USER_NAME}|${KEY}"]=1
+# Where an installed job can already be: every user's crontab, /etc/crontab
+# and /etc/cron.d (overridable for tests)
+CRON_SPOOL=${CRON_SPOOL:-$( [[ -d /var/spool/cron/crontabs ]] && echo /var/spool/cron/crontabs || echo /var/spool/cron )}
+CRON_SYS_FILES=${CRON_SYS_FILES:-/etc/crontab /etc/cron.d/*}
+
+# read_crontab <user>: that user's crontab on stdout; an absent crontab is
+# empty, any other failure (crontab missing, permission, I/O) returns 1
+read_crontab() {
+    local OUT ERR ERRF RC
+    ERRF=$(mktemp) || return 1
+    OUT=$(LC_ALL=C crontab -u "$1" -l 2>"$ERRF")
+    RC=$?
+    ERR=$(<"$ERRF")
+    rm -f "$ERRF"
+    if (( RC != 0 )); then
+        [[ "$ERR" == *"no crontab for"* ]] || return 1
+        OUT=''
+    fi
+    [[ -n "$OUT" ]] && printf '%s\n' "$OUT"
+    return 0
+}
+
+# key_matches <key> <cron line>: the key's first word is the script (or
+# module) and must be a word of the line, alone or as the end of a path; each
+# further word must be a word of the line, and a word starting with ! must not
+in_words() {
+    local W
+    for W in "${WORDS[@]}"; do
+        [[ "$W" == "$1" ]] && return 0
+    done
+    return 1
+}
+key_matches() {
+    local -a KW WORDS
+    local K W FOUND=0
+    read -r -a KW <<<"$1"
+    read -r -a WORDS <<<"$2"
+    (( ${#KW[@]} > 0 )) || return 1
+    for W in "${WORDS[@]}"; do
+        if [[ "$W" == "${KW[0]}" || "$W" == */"${KW[0]}" ]]; then
+            FOUND=1
+            break
+        fi
+    done
+    (( FOUND == 1 )) || return 1
+    for K in "${KW[@]:1}"; do
+        if [[ "$K" == '!'* ]]; then
+            in_words "${K#!}" && return 1
+        else
+            in_words "$K" || return 1
+        fi
+    done
+    return 0
+}
+
+# job lines (no comments, no VAR=value lines) of every crontab other than
+# <user>'s and of the system cron files, as "<where><TAB><line>"
+other_cron_lines() {
+    local F
+    for F in "$CRON_SPOOL"/* $CRON_SYS_FILES; do
+        [[ -f "$F" && -r "$F" ]] || continue
+        [[ "$F" == "$CRON_SPOOL/$1" ]] && continue
+        grep -Ev '^[[:space:]]*(#|$|[A-Za-z_][A-Za-z0-9_]*=)' "$F" 2>/dev/null | sed "s|^|${F}\t|"
+    done
+}
+
+# lines this run added (or, in a dry run, would add): another profile's line
+# for the same job is then skipped quietly, the same in a dry run as in a real one
+declare -a ADDED_LINES=()
+added_this_run() {
+    local L
+    for L in "${ADDED_LINES[@]}"; do
+        key_matches "$1" "$L" && return 0
+    done
+    return 1
+}
+
+# find_job <user> <key> <user's crontab>: prints where a job matching key is
+# ("crontab <user>" or a file) and that line; returns 1 when there is none
+find_job() {
+    local USER_NAME="$1" KEY="$2" CUR="$3" L WHERE
+    while IFS= read -r L; do
+        [[ -z "$L" || "$L" =~ ^[[:space:]]*(#|[A-Za-z_][A-Za-z0-9_]*=) ]] && continue
+        if key_matches "$KEY" "$L"; then
+            printf 'crontab %s\t%s\n' "$USER_NAME" "$L"
             return 0
         fi
+    done <<<"$CUR"
+    while IFS=$'\t' read -r WHERE L; do
+        [[ -n "$L" ]] || continue
+        if key_matches "$KEY" "$L"; then
+            printf '%s\t%s\n' "$WHERE" "$L"
+            return 0
+        fi
+    done < <(other_cron_lines "$USER_NAME")
+    return 1
+}
+
+# add_cron_line <user> <key> <line> [<replaced key>]
+add_cron_line() {
+    local USER_NAME="$1" KEY="$2" LINE="$3" REPLACES="$4" CUR FOUND WHERE
+    if added_this_run "$KEY"; then
+        info "${KEY}: already added by another profile of this run"
+        return 0
     fi
-    if grep -qF -- "$KEY" <<<"$CUR"; then
-        if ! grep -qxF -- "$LINE" <<<"$CUR"; then
-            warn "crontab ${USER_NAME}: a line with ${KEY} is already there and differs, left as is"
+    if ! CUR=$(read_crontab "$USER_NAME"); then
+        if (( DRYRUN == 1 )) && (( $(id -u) != 0 )); then
+            echo "would add to crontab ${USER_NAME} unless it is already there (not readable without root): ${LINE}"
+            ADDED_LINES+=("$LINE")
+            return 0
+        fi
+        err "crontab ${USER_NAME} could not be read; ${KEY} not installed"
+        return 1
+    fi
+    if FOUND=$(find_job "$USER_NAME" "$KEY" "$CUR"); then
+        WHERE=${FOUND%%$'\t'*}
+        if [[ "$WHERE" == "crontab ${USER_NAME}" ]]; then
+            if ! grep -qxF -- "$LINE" <<<"$CUR"; then
+                warn "crontab ${USER_NAME}: a line with ${KEY} is already there and differs, left as is"
+            fi
+        else
+            warn "${KEY} already runs from ${WHERE}; not added to crontab ${USER_NAME}"
         fi
         return 0
+    fi
+    # this line runs a job another profile also installs (ungated): adding it
+    # next to that one would run the job twice
+    if [[ -n "$REPLACES" ]] && FOUND=$(find_job "$USER_NAME" "$REPLACES" "$CUR"); then
+        err "${KEY} not installed: it also runs ${REPLACES}, which ${FOUND%%$'\t'*} already runs."
+        err "  remove that line (${FOUND#*$'\t'}), then run this again"
+        return 1
     fi
     if (( DRYRUN == 1 )); then
         echo "would add to crontab ${USER_NAME}: ${LINE}"
-        DRY_ADDED["${USER_NAME}|${KEY}"]=1
+        ADDED_LINES+=("$LINE")
         return 0
     fi
     { [[ -n "$CUR" ]] && printf '%s\n' "$CUR"; printf '%s\n' "$LINE"; } | crontab -u "$USER_NAME" - || return 1
+    ADDED_LINES+=("$LINE")
     info "crontab ${USER_NAME}: added ${KEY}"
 }
 
-# substitute @VAR@ from the environment; returns 1 when one is unset, 2 when
-# one holds a character that could change the crontab line
+# substitute @VAR@ from the environment in one pass (a value is never
+# searched again, so one that holds @VAR@ text can not loop); returns 1 when
+# one is unset, 2 when one holds a character that could change the crontab line
 expand_line() {
-    local LINE="$1" VAR VAL
-    while [[ "$LINE" =~ @([A-Z][A-Z0-9_]*)@ ]]; do
+    local REST="$1" OUT='' VAR VAL M
+    while [[ "$REST" =~ @([A-Z][A-Z0-9_]*)@ ]]; do
+        M=${BASH_REMATCH[0]}
         VAR=${BASH_REMATCH[1]}
         VAL=${!VAR}
         if [[ -z "$VAL" ]]; then
@@ -193,14 +325,30 @@ expand_line() {
             echo "$VAR"
             return 2
         fi
-        LINE=${LINE//@${VAR}@/${VAL}}
+        OUT+="${REST%%"$M"*}${VAL}"
+        REST=${REST#*"$M"}
     done
-    printf '%s' "$LINE"
+    printf '%s' "${OUT}${REST}"
 }
 
-for P in "${PROFILES[@]}"; do
+# The order on the command line does not matter: profiles whose lines run a
+# job in place of another profile's (#replaces:) go first, so that job's own
+# line then finds them and is skipped.
+PROFILE_ORDER=(fetch-sync-monitor fetch-sync common inbound outbound)
+SORTED=()
+for P in "${PROFILE_ORDER[@]}"; do
+    for Q in "${PROFILES[@]}"; do
+        [[ "$Q" == "$P" ]] && { SORTED+=("$P"); break; }
+    done
+done
+for Q in "${PROFILES[@]}"; do
+    [[ " ${PROFILE_ORDER[*]} ${SORTED[*]} " == *" $Q "* ]] || SORTED+=("$Q")
+done
+
+for P in "${SORTED[@]}"; do
     CRON_USER=root
     KEY=''
+    REPLACES=''
     REQUIRED=0
     while IFS= read -r L || [[ -n "$L" ]]; do
         if [[ "$L" =~ ^#\ user:\ ([a-z_][a-z0-9_-]*)$ ]]; then
@@ -209,14 +357,25 @@ for P in "${PROFILES[@]}"; do
         fi
         if [[ "$L" =~ ^#key(!?):\ (.+)$ ]]; then
             KEY=${BASH_REMATCH[2]}
+            REPLACES=''
             REQUIRED=0
             [[ -n "${BASH_REMATCH[1]}" ]] && REQUIRED=1
+            continue
+        fi
+        if [[ "$L" =~ ^#replaces:\ (.+)$ ]]; then
+            REPLACES=${BASH_REMATCH[1]}
             continue
         fi
         [[ -z "$L" || "$L" == \#* ]] && continue
         if [[ -z "$KEY" ]]; then
             err "${P}.cron: line without a #key: comment above it: ${L}"
             RC=1
+            continue
+        fi
+        if ! key_matches "$KEY" "$L"; then
+            err "${P}.cron: ${KEY} does not match its own line"
+            RC=1
+            KEY=''
             continue
         fi
         if ! getent passwd "$CRON_USER" >/dev/null; then
@@ -227,7 +386,7 @@ for P in "${PROFILES[@]}"; do
         fi
         LINE=$(expand_line "$L")
         case $? in
-            0)  add_cron_line "$CRON_USER" "$KEY" "$LINE" || RC=1 ;;
+            0)  add_cron_line "$CRON_USER" "$KEY" "$LINE" "$REPLACES" || RC=1 ;;
             1)  if (( REQUIRED == 1 )); then
                     err "${P}.cron: ${KEY} not installed: set ${LINE} (needed on every such host)"
                     RC=1
@@ -240,6 +399,7 @@ for P in "${PROFILES[@]}"; do
                 ;;
         esac
         KEY=''
+        REPLACES=''
     done <"${HOST_DIR}/cron/${P}.cron"
 done
 

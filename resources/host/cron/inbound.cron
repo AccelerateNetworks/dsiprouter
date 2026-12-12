@@ -4,7 +4,7 @@
 # fetch-sync-monitor when the x5u certificate is served by another host.
 
 # user: root
-#key: stirshaken_cert_status.py >>
+#key: stirshaken_cert_status.py !--dropouts
 3-59/10 * * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_cert_status.py >> /var/log/dsiprouter_stir_cert_status.log 2>&1
 #key: stirshaken_cert_status.py --dropouts
 37 6 * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_cert_status.py --dropouts >> /var/log/dsiprouter_stir_cert_status.log 2>&1

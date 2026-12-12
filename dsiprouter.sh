@@ -4287,6 +4287,9 @@ function updatePermissions() {
         chmod +x ${DSIP_PROJECT_DIR}/resources/upgrade/*/scripts/migrate.sh
         chmod +x ${DSIP_PROJECT_DIR}/resources/schema/apply.sh ${DSIP_PROJECT_DIR}/resources/schema/generate.py
         chmod +x ${DSIP_PROJECT_DIR}/resources/host/apply.sh ${DSIP_PROJECT_DIR}/kamailio/scripts/*
+        # run directly (cron, the fetch-sync ssh forced command, firewall hooks)
+        chmod +x ${DSIP_PROJECT_DIR}/scripts/{sip_scanner_block,acc_log_backfill,fas_guard_feed,stirshaken_cert_cache,stirshaken_fetch_sync}.py \
+            ${DSIP_PROJECT_DIR}/scripts/{kamailio_log_archive,stirshaken_fetch_export}.sh
     }
     # set permissions for files/dirs used by rtpengine
     setRtpenginePerms() {

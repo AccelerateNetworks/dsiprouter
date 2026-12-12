@@ -1,6 +1,7 @@
 # Cron jobs every host runs (resources/host/apply.sh -cron common).
 # "# user: <name>" switches the crontab the following lines go to; each line
-# needs a "#key:" comment, the text that marks it as already installed
+# needs a "#key:" comment that finds the job wherever it already runs: the
+# script's file name, then words the line must have ("!word": must not have)
 # ("#key!:": apply.sh fails when the line's @VAR@ is unset).
 #
 # STIRSHAKEN_NGINX_LOG: the access log of the nginx vhost that serves the
@@ -14,7 +15,7 @@
 #key: acc_log_backfill.py
 41 * * * * nice -n 19 ionice -c3 /usr/bin/python3 /opt/dsiprouter/scripts/acc_log_backfill.py --days 2 >> /var/log/dsiprouter_acc_backfill.log 2>&1
 #key: sip_scanner_block.py sync
-*/5 * * * * nice -n 19 /opt/dsiprouter/scripts/sip_scanner_block.py sync >> /var/log/dsiprouter_sip_scanner_block.log 2>&1
+*/5 * * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/sip_scanner_block.py sync >> /var/log/dsiprouter_sip_scanner_block.log 2>&1
 #key: nanp_refresh.py
 23 4 * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/nanp_refresh.py >> /var/log/dsiprouter_nanp_refresh.log 2>&1
 #key: kamailio_log_archive.sh
