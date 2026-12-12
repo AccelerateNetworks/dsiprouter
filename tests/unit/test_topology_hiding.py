@@ -149,9 +149,27 @@ class TopologyHiding(unittest.TestCase):
         for role in (self.lcr, self.sbc):
             branch = extract_route(role, 'MANAGE_BRANCH')
             self.assertLess(branch.index('route(TOPOH_TAG);'), branch.index('route(TOPOH_AUDIT_BRANCH);'))
-        # the UAC-auth retry is a new branch and is re-armed
-        self.assertRegex(self.cfg, r't_on_branch\("TOPOH_BRANCH"\);\n#!endif\n\t\tif \(!\(uac_auth\(\) && t_relay\(\)\)\)')
-        self.assertIn('route(TOPOH_TAG);', extract_route(self.lcr, 'TOPOH_BRANCH'))
+        # the UAC-auth retry is a new branch and is re-armed, with or without
+        # topology hiding (its branch route also strips the PBX's X-PBX-* tags)
+        self.assertRegex(self.cfg, r'#!ifdef WITH_UAC\n(?:\t\t#[^\n]*\n)*\t\tt_on_branch\("AUTH_RETRY_BRANCH"\);\n'
+                                   r'\t\tif \(!\(uac_auth\(\) && t_relay\(\)\)\)')
+        retry = extract_route(self.lcr, 'AUTH_RETRY_BRANCH')
+        self.assertRegex(retry, r'route\(PBX_HDR_STRIP\);\n#!ifdef WITH_TOPOLOGY_HIDING\n\troute\(TOPOH_TAG\);\n#!endif')
+        self.assertNotIn('TOPOH_BRANCH', self.cfg)
+        for role in (self.lcr, self.sbc):
+            self.assertIn('route(PBX_HDR_STRIP);', extract_route(role, 'MANAGE_BRANCH'))
+        self.assertIn('remove_hf_re("^X-PBX-");', extract_route(self.lcr, 'PBX_HDR_STRIP'))
+        # every t_on_branch() names a branch route that strips the tags
+        for name in set(re.findall(r't_on_branch\("(\w+)"\)', self.cfg)):
+            self.assertIn('route(PBX_HDR_STRIP);', extract_route(self.cfg, name), name)
+        # the auth retry's branch route is not inside an #!ifdef
+        depth = 0
+        for line in self.cfg[:self.cfg.index('branch_route[AUTH_RETRY_BRANCH]')].split('\n'):
+            if re.match(r'#!if(n?def)\b', line):
+                depth += 1
+            elif line.startswith('#!endif'):
+                depth -= 1
+        self.assertEqual(depth, 0)
         # the only append_hf of the cookie in a request is the shared tag route
         tag = extract_route(self.lcr, 'TOPOH_TAG')
         self.assertIn('append_hf("TH: dch\\r\\n");', tag)
