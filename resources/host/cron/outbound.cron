@@ -1,0 +1,38 @@
+# Cron jobs of the host that routes customer (PBX) calls out to carriers and
+# serves the x5u certificate: route quality, trunk watch, outbound caller ID,
+# carrier mail (resources/host/apply.sh -cron outbound).
+#
+# TRUNK_WATCH_REPORT_TO: where the weekly trunk watch report goes (the line
+# is skipped when unset).
+
+# user: root
+#key: stirshaken_route_monitor.py evaluate
+* * * * * /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_route_monitor.py evaluate >> /var/log/dsiprouter_stirshaken_route_monitor.log 2>&1
+#key: stirshaken_route_monitor.py rebuild
+*/15 * * * * /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_route_monitor.py rebuild >> /var/log/dsiprouter_stirshaken_route_monitor.log 2>&1
+#key: media_ip_quality_monitor.py
+*/15 * * * * /usr/bin/python3 /opt/dsiprouter/scripts/media_ip_quality_monitor.py >> /var/log/dsiprouter_media_ip_quality.log 2>&1
+#key: disk_guard.py
+*/5 * * * * /usr/bin/python3 /opt/dsiprouter/scripts/disk_guard.py
+#key: npanxx_ip_intel_backfill.py
+*/5 * * * * /usr/bin/python3 /opt/dsiprouter/scripts/npanxx_ip_intel_backfill.py >> /var/log/dsiprouter_npanxx_ip_intel_backfill.log 2>&1
+#key: trunk_watch_report.py
+7 9 * * 4 /opt/dsiprouter/venv/bin/python /opt/dsiprouter/scripts/trunk_watch_report.py --to @TRUNK_WATCH_REPORT_TO@ >/dev/null 2>&1
+#key: trunk_watch_metrics.py
+* * * * * /usr/bin/python3 /opt/dsiprouter/scripts/trunk_watch_metrics.py >/dev/null 2>&1
+#key: outbound_cid.py refresh
+*/5 * * * * nice -n 19 ionice -c3 /usr/bin/python3 /opt/dsiprouter/scripts/outbound_cid.py refresh >> /var/log/dsiprouter_outbound_cid.log 2>&1
+
+# user: dsiprouter
+#key: dsiprouter_cron.py lcr archiveflags
+*/30 * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py lcr archiveflags
+#key: dsiprouter_cron.py lcr activatepending
+*/15 * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py lcr activatepending
+#key: dsiprouter_cron.py carrier_email processinbox
+*/15 * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py carrier_email processinbox >> /var/log/dsiprouter/cron/carrier_email.log 2>&1
+#key: sinch_archive_sync.py
+45 5 * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/scripts/sinch_archive_sync.py >> /var/log/dsiprouter/cron/sinch_archive.log 2>&1
+#key: fusionpbx_recording_match.py
+*/15 * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/scripts/fusionpbx_recording_match.py >> /var/log/dsiprouter/cron/fusionpbx_recording_match.log 2>&1
+#key: modules.ocnfraud.outbound_alert run
+17 8 * * * cd /opt/dsiprouter/gui && /opt/dsiprouter/venv/bin/python -m modules.ocnfraud.outbound_alert run --lookback 1450 >> /var/log/dsiprouter/cron/outbound_alert.log 2>&1

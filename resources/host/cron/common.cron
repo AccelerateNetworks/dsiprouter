@@ -1,0 +1,24 @@
+# Cron jobs every host runs (resources/host/apply.sh -cron common).
+# "# user: <name>" switches the crontab the following lines go to; each line
+# needs a "#key:" comment, the text that marks it as already installed.
+#
+# STIRSHAKEN_NGINX_LOG: the access log of the nginx vhost that serves the
+# x5u certificate (resources/host/apply.sh skips the line when unset).
+
+# user: root
+#key: acc_log_backfill.py
+41 * * * * nice -n 19 ionice -c3 /usr/bin/python3 /opt/dsiprouter/scripts/acc_log_backfill.py --days 2 >> /var/log/dsiprouter_acc_backfill.log 2>&1
+#key: sip_scanner_block.py sync
+*/5 * * * * nice -n 19 /opt/dsiprouter/scripts/sip_scanner_block.py sync >> /var/log/dsiprouter_sip_scanner_block.log 2>&1
+#key: nanp_refresh.py
+23 4 * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/nanp_refresh.py >> /var/log/dsiprouter_nanp_refresh.log 2>&1
+#key: kamailio_log_archive.sh
+35 0 * * * /opt/dsiprouter/scripts/kamailio_log_archive.sh >/dev/null 2>&1
+#key: call_decision_ingest.py ingest
+*/5 * * * * nice -n 19 ionice -c3 /usr/bin/python3 /opt/dsiprouter/scripts/call_decision_ingest.py ingest >> /var/log/dsiprouter_call_decision.log 2>&1
+#key: stirshaken_cert_cache.py
+*/10 * * * * /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_cert_cache.py >> /var/log/dsiprouter_stirshaken_cert_cache.log 2>&1
+#key: stirshaken_verification_ingest.py
+* * * * * STIRSHAKEN_NGINX_LOG=@STIRSHAKEN_NGINX_LOG@ /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_verification_ingest.py >> /var/log/dsiprouter_stirshaken_ingest.log 2>&1
+#key: reputation_sources.py ftc-sync
+17 * * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/reputation_sources.py ftc-sync --days 90 --max-requests 900 >> /var/log/dsiprouter_reputation_sources.log 2>&1
