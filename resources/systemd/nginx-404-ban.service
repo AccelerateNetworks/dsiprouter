@@ -1,0 +1,21 @@
+# Installed by resources/host/apply.sh -service nginx-404-ban
+# (script: scripts/nginx_404_ban.py -> /usr/local/bin/nginx-404-ban.py)
+[Unit]
+Description=Ban IPs that repeatedly request nonexistent paths on the dsiprouter nginx vhost
+After=network.target nginx.service
+Wants=nginx.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'ipset create -exist nginx404scan hash:ip timeout 3600'
+# the DROP rule goes first in INPUT: a fixed position fails ("Index of
+# insertion too big") whenever INPUT holds fewer rules, e.g. right after a
+# firewalld reload flushed the iptables tables
+ExecStartPre=/bin/sh -c 'iptables -C INPUT -m set --match-set nginx404scan src -p tcp --dport 5000 -j DROP 2>/dev/null || iptables -I INPUT 1 -m set --match-set nginx404scan src -p tcp --dport 5000 -j DROP'
+ExecStart=/usr/bin/python3 /usr/local/bin/nginx-404-ban.py
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
