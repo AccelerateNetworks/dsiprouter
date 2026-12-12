@@ -587,9 +587,12 @@ class WarmInbound(Base):
         _, _, conn = self.run_warm()
         self.assertTrue(any("looked_up_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')" in q for q in conn.log))
 
-    def test_per_run_cap(self):
+    def test_no_per_run_cap(self):
+        # only the monthly budget and the daily soft max bound a run
         _, warm, _ = self.run_warm(budget=10 ** 7)
-        self.assertEqual(warm.call_args.kwargs['limit'], 60)
+        limit = warm.call_args.kwargs['limit']
+        self.assertGreater(limit, 60)
+        self.assertLessEqual(limit, 10 ** 7)
 
     def test_no_fixed_daily_cap_even_share_times_three(self):
         m = load(FakeConn(), {'DID_REPUTATION_MONTHLY_BUDGET': 20000})

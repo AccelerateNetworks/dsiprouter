@@ -519,7 +519,7 @@ def warm(tns, max_age_days=CACHE_MAX_AGE_DAYS, limit=None):
 # two of its first call, then reloads those htables. The first call from a
 # never-seen number is therefore not blocked; every later one is.
 INBOUND_WINDOW_MINUTES = 15
-INBOUND_PER_RUN = 60
+INBOUND_PER_RUN = 1000000000   # no per-run cap; the monthly budget and daily soft max still apply
 # The budget is monthly (a metered plan sells credits per month). The daily soft
 # max only keeps one bad day (a traffic spike or a scan of random numbers) from
 # burning the month: by default 3x an even daily share. The default is

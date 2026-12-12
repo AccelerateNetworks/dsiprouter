@@ -184,7 +184,9 @@ class OutboundAlert(unittest.TestCase):
         db.spent = 6000
         db.recent = {'28': ['+12065550122']}
         cache = {'12065550122': _row('12065550122', 'spam', looked_up_at=None)}
-        mod, rep = load(db, cache, {'DID_REPUTATION_OUTBOUND_ALERTS': {'28': ['team@example.org']}})
+        # the default is no cap; a configured budget still stops new lookups
+        mod, rep = load(db, cache, {'DID_REPUTATION_OUTBOUND_ALERTS': {'28': ['team@example.org']},
+                                    'DID_REPUTATION_OUTBOUND_MONTHLY_BUDGET': 6000})
         with mock.patch.object(mod, '_send') as send:
             self.assertEqual(mod.run(), 0)
             send.assert_not_called()
