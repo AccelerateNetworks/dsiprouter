@@ -132,6 +132,7 @@ BEGIN
   DECLARE v_ring_ts       INT;
   DECLARE v_pdd           SMALLINT UNSIGNED;
   DECLARE v_duration      INT;
+  DECLARE v_err           INT DEFAULT 0;
 
   DECLARE inv_cursor CURSOR FOR
     SELECT src_user, src_domain, dst_user, dst_domain, time, callid,
@@ -151,10 +152,11 @@ BEGIN
 
   DECLARE CONTINUE HANDLER FOR SQLSTATE '02000' SET done = 1;
   -- An error on one call (e.g. a value too long for its cdrs column) must not
-  -- end the run: skip to the next INVITE.
+  -- end the run: v_err makes the loop leave that call's acc rows alone (they
+  -- are tried again next run) and go on to the next INVITE.
   DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
     BEGIN
-      SET done = 0;
+      SET v_err = 1;
     END;
 
   OPEN inv_cursor;
@@ -167,9 +169,11 @@ BEGIN
       v_media_ip;
 
     IF NOT done THEN
+      SET v_err = 0;
 
       IF v_ring_ts > 0 AND v_invite_ts > 0 AND v_ring_ts >= v_invite_ts THEN
-        SET v_pdd = v_ring_ts - v_invite_ts;
+        -- capped: past SMALLINT UNSIGNED only a bad timestamp can be the cause
+        SET v_pdd = LEAST(65535, v_ring_ts - v_invite_ts);
       ELSE
         SET v_pdd = 0;
       END IF;
@@ -205,11 +209,15 @@ BEGIN
                   v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
                   v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
                   '200', v_pdd, v_media_ip);
-          UPDATE acc
-          SET cdr_id = LAST_INSERT_ID()
-          WHERE callid   = v_callid
-            AND from_tag = v_from_tag
-            AND to_tag   = v_to_tag;
+          -- only after a row went in: LAST_INSERT_ID() of a failed INSERT is
+          -- still the previous call's cdr_id
+          IF v_err = 0 THEN
+            UPDATE acc
+            SET cdr_id = LAST_INSERT_ID()
+            WHERE callid   = v_callid
+              AND from_tag = v_from_tag
+              AND to_tag   = v_to_tag;
+          END IF;
         END IF;
 
       ELSE
@@ -226,11 +234,13 @@ BEGIN
                 v_calltype, v_src_gwgroupid, v_dst_gwgroupid,
                 v_lrn, v_lata, v_lcr_carrier, v_lcr_ocn, v_dst_user,
                 v_sip_code, v_pdd, v_media_ip);
-        UPDATE acc
-        SET cdr_id = LAST_INSERT_ID()
-        WHERE callid   = v_callid
-          AND from_tag = v_from_tag
-          AND to_tag   = v_to_tag;
+        IF v_err = 0 THEN
+          UPDATE acc
+          SET cdr_id = LAST_INSERT_ID()
+          WHERE callid   = v_callid
+            AND from_tag = v_from_tag
+            AND to_tag   = v_to_tag;
+        END IF;
       END IF;
 
       SET done = 0;
