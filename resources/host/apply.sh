@@ -25,7 +25,9 @@
 #   are missing. A line is skipped when its key (the "#key:" comment above
 #   it) is already in that user's crontab, so a host whose line differs is
 #   left alone. Lines with an @VAR@ placeholder take VAR from the
-#   environment and are skipped (with a warning) when it is unset.
+#   environment (letters, digits and . _ / @ : + , = - only) and are skipped
+#   when it is unset: with a warning, or as an error when the line's key
+#   comment is "#key!:" (a job every such host needs).
 #   Profiles: see the header of each file in resources/host/cron.
 #
 # -service: install and enable a unit from resources/systemd:
@@ -151,8 +153,16 @@ fi
 declare -A DRY_ADDED=()
 add_cron_line() {
     local USER_NAME="$1" KEY="$2" LINE="$3" CUR
-    CUR=$(crontab -u "$USER_NAME" -l 2>/dev/null)
     [[ -n "${DRY_ADDED["${USER_NAME}|${KEY}"]}" ]] && return 0
+    if ! CUR=$(crontab -u "$USER_NAME" -l 2>/dev/null); then
+        # no crontab yet, or (dry run as non-root) one we may not read
+        CUR=''
+        if (( DRYRUN == 1 )) && (( $(id -u) != 0 )); then
+            echo "would add to crontab ${USER_NAME} unless it is already there (not readable without root): ${LINE}"
+            DRY_ADDED["${USER_NAME}|${KEY}"]=1
+            return 0
+        fi
+    fi
     if grep -qF -- "$KEY" <<<"$CUR"; then
         if ! grep -qxF -- "$LINE" <<<"$CUR"; then
             warn "crontab ${USER_NAME}: a line with ${KEY} is already there and differs, left as is"
@@ -168,20 +178,20 @@ add_cron_line() {
     info "crontab ${USER_NAME}: added ${KEY}"
 }
 
-# substitute @VAR@ from the environment; fails when one is unset or holds
-# a character that would change the crontab line
+# substitute @VAR@ from the environment; returns 1 when one is unset, 2 when
+# one holds a character that could change the crontab line
 expand_line() {
     local LINE="$1" VAR VAL
     while [[ "$LINE" =~ @([A-Z][A-Z0-9_]*)@ ]]; do
         VAR=${BASH_REMATCH[1]}
         VAL=${!VAR}
         if [[ -z "$VAL" ]]; then
-            warn "skipped (set ${VAR} to install it): ${LINE}"
+            echo "$VAR"
             return 1
         fi
-        if [[ "$VAL" == *[$'\n\r%;&|<>`$\\ ']* ]]; then
-            err "${VAR} holds a character not allowed in a crontab line"
-            return 1
+        if ! [[ "$VAL" =~ ^[A-Za-z0-9._/@:+,=-]+$ ]]; then
+            echo "$VAR"
+            return 2
         fi
         LINE=${LINE//@${VAR}@/${VAL}}
     done
@@ -191,13 +201,16 @@ expand_line() {
 for P in "${PROFILES[@]}"; do
     CRON_USER=root
     KEY=''
+    REQUIRED=0
     while IFS= read -r L || [[ -n "$L" ]]; do
         if [[ "$L" =~ ^#\ user:\ ([a-z_][a-z0-9_-]*)$ ]]; then
             CRON_USER=${BASH_REMATCH[1]}
             continue
         fi
-        if [[ "$L" =~ ^#key:\ (.+)$ ]]; then
-            KEY=${BASH_REMATCH[1]}
+        if [[ "$L" =~ ^#key(!?):\ (.+)$ ]]; then
+            KEY=${BASH_REMATCH[2]}
+            REQUIRED=0
+            [[ -n "${BASH_REMATCH[1]}" ]] && REQUIRED=1
             continue
         fi
         [[ -z "$L" || "$L" == \#* ]] && continue
@@ -212,9 +225,20 @@ for P in "${PROFILES[@]}"; do
             KEY=''
             continue
         fi
-        if LINE=$(expand_line "$L"); then
-            add_cron_line "$CRON_USER" "$KEY" "$LINE" || RC=1
-        fi
+        LINE=$(expand_line "$L")
+        case $? in
+            0)  add_cron_line "$CRON_USER" "$KEY" "$LINE" || RC=1 ;;
+            1)  if (( REQUIRED == 1 )); then
+                    err "${P}.cron: ${KEY} not installed: set ${LINE} (needed on every such host)"
+                    RC=1
+                else
+                    warn "${P}.cron: ${KEY} skipped: set ${LINE} to install it"
+                fi
+                ;;
+            *)  err "${P}.cron: ${KEY} not installed: ${LINE} holds a character not allowed in a crontab line"
+                RC=1
+                ;;
+        esac
         KEY=''
     done <"${HOST_DIR}/cron/${P}.cron"
 done

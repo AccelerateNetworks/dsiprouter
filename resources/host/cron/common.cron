@@ -1,9 +1,14 @@
 # Cron jobs every host runs (resources/host/apply.sh -cron common).
 # "# user: <name>" switches the crontab the following lines go to; each line
-# needs a "#key:" comment, the text that marks it as already installed.
+# needs a "#key:" comment, the text that marks it as already installed
+# ("#key!:": apply.sh fails when the line's @VAR@ is unset).
 #
 # STIRSHAKEN_NGINX_LOG: the access log of the nginx vhost that serves the
-# x5u certificate (resources/host/apply.sh skips the line when unset).
+# x5u certificate. Every host needs the ingest (the signing lines in
+# kamailio.log fill dsip_stirshaken_verification, which fetch-sync and the
+# route monitor read), and the ingest stops without saving its state while
+# that file is missing: on a host that does not serve the certificate, point
+# it at an nginx access log that exists.
 
 # user: root
 #key: acc_log_backfill.py
@@ -18,7 +23,7 @@
 */5 * * * * nice -n 19 ionice -c3 /usr/bin/python3 /opt/dsiprouter/scripts/call_decision_ingest.py ingest >> /var/log/dsiprouter_call_decision.log 2>&1
 #key: stirshaken_cert_cache.py
 */10 * * * * /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_cert_cache.py >> /var/log/dsiprouter_stirshaken_cert_cache.log 2>&1
-#key: stirshaken_verification_ingest.py
+#key!: stirshaken_verification_ingest.py
 * * * * * STIRSHAKEN_NGINX_LOG=@STIRSHAKEN_NGINX_LOG@ /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_verification_ingest.py >> /var/log/dsiprouter_stirshaken_ingest.log 2>&1
 #key: reputation_sources.py ftc-sync
 17 * * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/reputation_sources.py ftc-sync --days 90 --max-requests 900 >> /var/log/dsiprouter_reputation_sources.log 2>&1
