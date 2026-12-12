@@ -1,0 +1,25 @@
+# Installed by resources/host/apply.sh -service nginx-404-ban
+# (script: scripts/nginx_404_ban.py -> /usr/local/bin/nginx-404-ban.py)
+[Unit]
+Description=Ban IPs that repeatedly request nonexistent paths on the dsiprouter nginx vhost
+After=network.target nginx.service
+Wants=nginx.service
+
+[Service]
+Type=simple
+# the GUI port (DSIP_PORT); override in /etc/default/nginx-404-ban, along with
+# NGINX_404_BAN_THRESHOLD (404s in 5 minutes, default 5) and NGINX_404_BAN_LOG
+Environment=NGINX_404_BAN_PORT=5000
+EnvironmentFile=-/etc/default/nginx-404-ban
+ExecStartPre=/bin/sh -c 'ipset create -exist nginx404scan hash:ip timeout 3600'
+# the DROP rule goes first in INPUT: a fixed position fails ("Index of
+# insertion too big") whenever INPUT holds fewer rules, e.g. right after a
+# firewalld reload flushed the iptables tables
+ExecStartPre=/bin/sh -c 'p="$$NGINX_404_BAN_PORT"; case "$$p" in ""|*[!0-9]*) echo "bad NGINX_404_BAN_PORT: $$p" >&2; exit 1;; esac; iptables -C INPUT -m set --match-set nginx404scan src -p tcp --dport "$$p" -j DROP 2>/dev/null || iptables -I INPUT 1 -m set --match-set nginx404scan src -p tcp --dport "$$p" -j DROP'
+ExecStart=/usr/bin/python3 /usr/local/bin/nginx-404-ban.py
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target

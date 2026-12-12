@@ -42,6 +42,27 @@ class Metrics(unittest.TestCase):
         self.assertIn('trunk_watch_last_rate_usd_per_minute{carrier="Carrier_A",kind="high_rate",trunk="28"} 0.3',
                       text)
 
+    def test_last_call_info_names_the_pbx_caller(self):
+        totals, rates, infos = {}, {}, {}
+        line = (RL % ('rate_suspect', '28', 'Carrier A', '0.002000')).replace(
+            '"action":"log"', '"from":"12065550101","pbx_domain":"customer.pbx.example.net",'
+            '"pbx_caller":"101","pbx_caller_name":"Front \\"Desk\\"","action":"log"')
+        old = RL % ('rate_suspect', '13', 'Carrier B', 'null')    # a line from before the fields
+        self.assertEqual(twm.count([line, old, L % ('calls_per_day', '13')], totals, rates, infos), 3)
+        self.assertEqual(infos[('rate_suspect', '28', 'Carrier_A|caribbean')],
+                         {'dst': '18765550100', 'from': '12065550101', 'pbx_domain': 'customer.pbx.example.net',
+                          'pbx_caller': '101', 'pbx_caller_name': 'Front "Desk"'})
+        self.assertEqual(infos[('rate_suspect', '13', 'Carrier_B|caribbean')]['pbx_domain'], '')
+        self.assertNotIn(('calls_per_day', '13', ''), infos)
+        text = twm.render(totals, 1, rates, infos)
+        self.assertIn('trunk_watch_last_call_info{carrier="Carrier_A",class="caribbean",kind="rate_suspect",'
+                      'trunk="28",dst="18765550100",from="12065550101",pbx_domain="customer.pbx.example.net",'
+                      'pbx_caller="101",pbx_caller_name="Front \\"Desk\\""} 1', text)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'infos.json')
+            twm.write_atomic(p, twm.dump(infos), 0o600)
+            self.assertEqual(twm.load(p, dict), infos)
+
     def test_rate_suspect_carries_class(self):
         totals, rates = {}, {}
         lines = [RL % ('rate_suspect', '28', 'Carrier A', '0.002000'),

@@ -460,11 +460,13 @@ class Config(unittest.TestCase):
         self.assertIn('DID_REPUTATION_REALTIME_TIMEOUT = 3.0', read(os.path.join(GUI, 'settings.py')))
 
     def test_fork_schema_not_hand_edited(self):
-        self.assertNotIn('dsip_did_reputation_h', read(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')))
+        # the htable view lives in dsip_did_reputation_views.sql (dsip_did_reputation_history is a table)
+        self.assertNotRegex(read(os.path.join(REPO, 'resources', 'schema', 'fork_schema.sql')),
+                            r'\bdsip_did_reputation_h\b')
 
     def test_settings_declares_budget(self):
         st = read(os.path.join(GUI, 'settings.py'))
-        self.assertIn('DID_REPUTATION_MONTHLY_BUDGET = 20000', st)
+        self.assertIn('DID_REPUTATION_MONTHLY_BUDGET = 1000000000', st)
 
 
 class FakeCursor:
@@ -585,9 +587,12 @@ class WarmInbound(Base):
         _, _, conn = self.run_warm()
         self.assertTrue(any("looked_up_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')" in q for q in conn.log))
 
-    def test_per_run_cap(self):
+    def test_no_per_run_cap(self):
+        # only the monthly budget and the daily soft max bound a run
         _, warm, _ = self.run_warm(budget=10 ** 7)
-        self.assertEqual(warm.call_args.kwargs['limit'], 60)
+        limit = warm.call_args.kwargs['limit']
+        self.assertGreater(limit, 60)
+        self.assertLessEqual(limit, 10 ** 7)
 
     def test_no_fixed_daily_cap_even_share_times_three(self):
         m = load(FakeConn(), {'DID_REPUTATION_MONTHLY_BUDGET': 20000})
@@ -610,9 +615,10 @@ class WarmInbound(Base):
         m = load(FakeConn(), {'CALLERAPI_API_KEY': 'k', 'DID_REPUTATION_MONTHLY_BUDGET': 'lots'})
         self.assertEqual(m.monthly_budget(), m.MONTHLY_BUDGET_DEFAULT)
 
-    def test_default_budget_is_20000(self):
+    def test_default_budget_is_no_cap(self):
+        # a settings.py without the setting is not held to an old plan's allowance
         m = load(FakeConn(), {})
-        self.assertEqual(m.monthly_budget(), 20000)
+        self.assertEqual(m.monthly_budget(), 1000000000)
 
 
 def m_days():

@@ -215,6 +215,34 @@ CREATE TABLE IF NOT EXISTS `dsip_did_reputation_cache` (
   KEY `idx_looked_up_at` (`looked_up_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
+CREATE TABLE IF NOT EXISTS `dsip_did_reputation_history` (
+
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `orig_tn` varchar(16) NOT NULL COMMENT 'bare E164 with country code, no +',
+  `risk` varchar(16) NOT NULL DEFAULT '' COMMENT 'derived verdict: spam|caution|clean|unknown',
+  `hiya_display_name` varchar(255) NOT NULL DEFAULT '',
+  `hiya_reputation_level` varchar(32) NOT NULL DEFAULT '',
+  `hiya_profile_tag` varchar(64) NOT NULL DEFAULT '',
+  `hiya_profile_icon` varchar(32) NOT NULL DEFAULT '',
+  `hiya_line_type` varchar(64) NOT NULL DEFAULT '',
+  `hiya_entity_type` varchar(32) NOT NULL DEFAULT '',
+  `hiya_location` varchar(64) NOT NULL DEFAULT '',
+  `callerapi_complaints` int(11) NOT NULL DEFAULT 0,
+  `callerapi_last_complaint` datetime DEFAULT NULL,
+  `youmail_listed` tinyint(4) NOT NULL DEFAULT 0,
+  `ba_listed` tinyint(4) NOT NULL DEFAULT 0,
+  `ba_codes` varchar(255) NOT NULL DEFAULT '',
+  `dno_listed` tinyint(4) NOT NULL DEFAULT 0,
+  `dno_type` varchar(16) NOT NULL DEFAULT '',
+  `payload` mediumtext DEFAULT NULL COMMENT 'full JSON response from CallerAPI',
+  `looked_up_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `lookup_error` varchar(255) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_tn_looked_up_at` (`orig_tn`,`looked_up_at`),
+  KEY `idx_looked_up_at` (`looked_up_at`),
+  KEY `idx_risk` (`risk`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
 CREATE TABLE IF NOT EXISTS `dsip_did_reputation_outbound_alert` (
 
   `orig_tn` varchar(20) NOT NULL,

@@ -2733,6 +2733,7 @@ def lookupDidReputation():
             phone=phone,
             row=row,
             payload=ocnfraud_did_reputation.parsed_payload(row),
+            history=ocnfraud_did_reputation.get_history(phone),
             used_cache=use_cache,
         )
 
@@ -3740,7 +3741,11 @@ def initApp(flask_app):
     intializeGlobalSettings()
 
     # Reload Kamailio with the settings from dSIPRouter settings config
-    reloadKamailio()
+    try:
+        reloadKamailio()
+    except Exception as ex:
+        IO.printwarn(f'Startup reloadKamailio() failed (continuing GUI startup): {ex}')
+        IO.logwarn(f'Startup reloadKamailio() failed (continuing GUI startup): {ex}')
 
     # configs depending on updated settings go here
     # DEPRECATED: flask_app.env is deprecated and only flask_app.debug will be used in the future, marked for removal in v0.80

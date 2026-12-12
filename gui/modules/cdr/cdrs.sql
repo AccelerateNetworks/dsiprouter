@@ -19,10 +19,9 @@
 -- Table structure for table `acc`
 --
 
-DROP TABLE IF EXISTS `acc`;
 /*!40101 SET @saved_cs_client = @@character_set_client */;
 /*!40101 SET character_set_client = utf8 */;
-CREATE TABLE `acc` (
+CREATE TABLE IF NOT EXISTS `acc` (
   `id`            int(10) UNSIGNED NOT NULL AUTO_INCREMENT,
   `method`        varchar(16)      NOT NULL DEFAULT '',
   `from_tag`      varchar(128)      NOT NULL DEFAULT '',
@@ -51,10 +50,9 @@ CREATE TABLE `acc` (
 -- Table structure for table `cdrs`
 --
 
-DROP TABLE IF EXISTS `cdrs`;
 /*!40101 SET @saved_cs_client = @@character_set_client */;
 /*!40101 SET character_set_client = utf8 */;
-CREATE TABLE `cdrs` (
+CREATE TABLE IF NOT EXISTS `cdrs` (
   `cdr_id`          bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT,
   `src_username`    varchar(128)      NOT NULL DEFAULT '',
   `src_domain`      varchar(255)     NOT NULL DEFAULT '',
@@ -79,98 +77,34 @@ CREATE TABLE `cdrs` (
   );
 /*!40101 SET character_set_client = @saved_cs_client */;
 
+-- Never drops or rewrites acc/cdrs: this runs on every `dsiprouter installmodules`,
+-- including on hosts with years of call records. A fresh install already has
+-- Kamailio's stock acc (kamdbctl create), which the CREATE above leaves alone,
+-- so the dSIPRouter columns are added here when missing (instant, no copy).
+-- The fork's own columns come from resources/schema/fork_schema.sql.
+ALTER TABLE acc
+  ADD COLUMN IF NOT EXISTS `src_ip`        varchar(64)      NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_ouser`     varchar(128)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_user`      varchar(128)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_domain`    varchar(255)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `src_user`      varchar(128)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `src_domain`    varchar(255)     NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `cdr_id`        int(10) UNSIGNED NOT NULL DEFAULT '0',
+  ADD COLUMN IF NOT EXISTS `calltype`      varchar(20)               DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `src_gwgroupid` varchar(10)      NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `dst_gwgroupid` varchar(10)      NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS `media_ip`      varchar(255)     NOT NULL DEFAULT '',
+  ALGORITHM=INSTANT;
+
 -- 2026-10-18: lets kamailio_cdrs() find its recent unprocessed INVITEs without
--- scanning all of acc (see the comment in its cursor below).
+-- scanning all of acc (see its cursor in resources/schema/kamailio_cdrs.sql).
 ALTER TABLE acc ADD INDEX IF NOT EXISTS acc_method_cdr_time (method, cdr_id, time);
 
 --
 -- Dumping routines for database 'kamailio'
+-- kamailio_cdrs is in resources/schema/kamailio_cdrs.sql: it reads the fork's
+-- acc/cdrs columns, so resources/schema/apply.sh loads it after fork_schema.sql.
 --
-/*!50003 DROP PROCEDURE IF EXISTS `kamailio_cdrs` */;
-/*!50003 SET @saved_cs_client = @@character_set_client */;
-/*!50003 SET @saved_cs_results = @@character_set_results */;
-/*!50003 SET @saved_col_connection = @@collation_connection */;
-/*!50003 SET character_set_client = utf8 */;
-/*!50003 SET character_set_results = utf8 */;
-/*!50003 SET collation_connection = utf8_general_ci */;
-/*!50003 SET @saved_sql_mode = @@sql_mode */;
-/*!50003 SET sql_mode = '' */;
-DELIMITER ;;
-CREATE PROCEDURE `kamailio_cdrs`()
-BEGIN
-  DECLARE done int DEFAULT 0;
-  DECLARE bye_record int DEFAULT 0;
-  DECLARE v_src_user,v_src_domain,v_dst_user,v_dst_domain,v_callid,v_from_tag,
-    v_to_tag,v_src_ip,v_calltype,v_media_ip varchar(255);
-  DECLARE v_src_gwgroupid, v_dst_gwgroupid int(11);
-  DECLARE v_inv_time, v_bye_time datetime;
-  DECLARE inv_cursor CURSOR FOR
-    SELECT src_user,
-           src_domain,
-           dst_user,
-           dst_domain,
-           time,
-           callid,
-           from_tag,
-           to_tag,
-           src_ip,
-           calltype,
-           src_gwgroupid,
-           dst_gwgroupid,
-           media_ip
-    FROM acc
-    WHERE method = 'INVITE'
-      AND cdr_id = '0'
-      -- 2026-10-18: only INVITEs from the last 2 days. An INVITE that never
-      -- got a BYE stays cdr_id=0 forever, and every 5-minute run re-checked
-      -- all of them one by one (39,307, none ever matched): runs took ~5-6 s,
-      -- right at Kamailio db_mysql's ~6 s cutoff (timeout_interval 2 s x 3),
-      -- so ~1/3 of runs logged "Lost connection" and were retried, which can
-      -- double-insert a CDR. Nothing older than 2 days ever gains a BYE.
-      AND time >= NOW() - INTERVAL 2 DAY;
-  DECLARE CONTINUE HANDLER FOR SQLSTATE '02000' SET done = 1;
-  OPEN inv_cursor;
-  REPEAT
-    FETCH inv_cursor INTO v_src_user, v_src_domain, v_dst_user, v_dst_domain,
-      v_inv_time, v_callid, v_from_tag, v_to_tag, v_src_ip, v_calltype,
-      v_src_gwgroupid, v_dst_gwgroupid, v_media_ip;
-    IF NOT done THEN
-      SET bye_record = 0;
-      SELECT 1, time
-      INTO bye_record, v_bye_time
-      FROM acc
-      WHERE method = 'BYE'
-        AND callid = v_callid
-        AND ((from_tag = v_from_tag
-        AND to_tag = v_to_tag)
-        OR (from_tag = v_to_tag AND to_tag = v_from_tag))
-      ORDER BY time ASC
-      LIMIT 1;
-      IF bye_record = 1 THEN
-        INSERT INTO cdrs (src_username, src_domain, dst_username, dst_domain,
-                          call_start_time, duration, sip_call_id, sip_from_tag,
-                          sip_to_tag, src_ip, created, calltype, src_gwgroupid, dst_gwgroupid,
-                          media_ip)
-        VALUES (v_src_user, v_src_domain, v_dst_user, v_dst_domain, v_inv_time,
-                UNIX_TIMESTAMP(v_bye_time) - UNIX_TIMESTAMP(v_inv_time),
-                v_callid, v_from_tag, v_to_tag, v_src_ip, NOW(), v_calltype,
-                v_src_gwgroupid, v_dst_gwgroupid, v_media_ip);
-        UPDATE acc
-        SET cdr_id=last_insert_id()
-        WHERE callid = v_callid
-          AND from_tag = v_from_tag
-          AND to_tag = v_to_tag;
-      END IF;
-      SET done = 0;
-    END IF;
-  UNTIL done END REPEAT;
-END ;;
-DELIMITER ;
-
-/*!50003 SET sql_mode = @saved_sql_mode */;
-/*!50003 SET character_set_client = @saved_cs_client */;
-/*!50003 SET character_set_results = @saved_cs_results */;
-/*!50003 SET collation_connection = @saved_col_connection */;
 /*!50003 DROP PROCEDURE IF EXISTS `kamailio_rating` */;
 /*!50003 SET @saved_cs_client = @@character_set_client */;
 /*!50003 SET @saved_cs_results = @@character_set_results */;

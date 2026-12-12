@@ -16,9 +16,11 @@ site data):
   DID_REPUTATION_OUTBOUND_ALERTS = {'<gwgroupid>': ['ops@example.net'], ...}
   DID_REPUTATION_OUTBOUND_RISKS = ('spam',)          # add 'caution' to include
                                                      # complaint-only numbers
-  DID_REPUTATION_OUTBOUND_MONTHLY_BUDGET = 6000      # CallerAPI credits this
+  DID_REPUTATION_OUTBOUND_MONTHLY_BUDGET = 1000000000  # CallerAPI credits this
                                                      # host may spend per month
-  DID_REPUTATION_OUTBOUND_PER_RUN = 150              # credits per run at most
+                                                     # (default: no cap)
+  DID_REPUTATION_OUTBOUND_PER_RUN = 1000000000       # credits per run at most
+                                                     # (default: no cap)
   DID_REPUTATION_OUTBOUND_BCC = 'noc@example.net'    # optional internal copy
   DID_REPUTATION_OUTBOUND_REALERT_DAYS = 7           # still-flagged reminder interval
   DID_REPUTATION_OUTBOUND_REFRESH_DAYS = 7           # re-check reported numbers this often
@@ -218,8 +220,8 @@ def run(dry_run=False, lookback_minutes=LOOKBACK_MINUTES):
         print('outbound_alert: DID_REPUTATION_OUTBOUND_ALERTS not set, nothing to do')
         return 0
     risks = set(_setting('DID_REPUTATION_OUTBOUND_RISKS', ('spam',)))
-    budget = int(_setting('DID_REPUTATION_OUTBOUND_MONTHLY_BUDGET', 6000))
-    per_run = int(_setting('DID_REPUTATION_OUTBOUND_PER_RUN', 150))
+    budget = int(_setting('DID_REPUTATION_OUTBOUND_MONTHLY_BUDGET', 1000000000))
+    per_run = int(_setting('DID_REPUTATION_OUTBOUND_PER_RUN', 1000000000))
 
     with connection() as conn:
         with conn.cursor() as cur:

@@ -21,7 +21,15 @@ the destination, on the first carrier / on a failover carrier), calls_per_minute
 calls_per_day. international, premium and caribbean are no longer logged (the
 destination is judged by its rate); their old totals are still reported.
 The rate kinds carry the carrier as a label, and the rate of the latest breach
-is a gauge, so an alert can say which carrier and what rate.
+is a gauge, so an alert can say which carrier and what rate. The latest call of
+each rate series is also kept as an info gauge (value 1) naming who placed it,
+from the PBX's X-PBX-* tags (a FusionPBX's pbx-origin-headers): the customer
+domain, caller (extension or number), caller name, the From user and the
+destination:
+
+  trunk_watch_last_call_info{carrier="X",class="caribbean",kind="rate_suspect",trunk="13",
+      dst="18765550100",from="12065550101",pbx_domain="customer.pbx.example.net",
+      pbx_caller="101",pbx_caller_name="Front Desk"} 1
 
 Run every minute as root (journal access):
   /usr/bin/python3 /opt/dsiprouter/scripts/trunk_watch_metrics.py
@@ -63,7 +71,16 @@ def new_lines(cursor_file):
     return res.stdout.splitlines()
 
 
-def count(lines, totals, rates=None):
+INFO_FIELDS = ('dst', 'from', 'pbx_domain', 'pbx_caller', 'pbx_caller_name')
+
+
+def info_of(d):
+    """who placed the call, from a TRUNKWATCH line (empty strings for lines
+    written before Kamailio logged these fields)"""
+    return {k: str(d.get(k) or '')[:64] for k in INFO_FIELDS}
+
+
+def count(lines, totals, rates=None, infos=None):
     """add each TRUNKWATCH line to totals {(kind, trunk, carrier): n} (carrier '' for the
     kinds without one) and the rate of each rate breach to rates {(kind, trunk, carrier):
     USD a minute}; returns how many were added"""
@@ -90,6 +107,8 @@ def count(lines, totals, rates=None):
             r = d.get('rate')
             # -1: no rate (null in the line), so an alert can say "none"
             rates[key] = float(r) if isinstance(r, (int, float)) and not isinstance(r, bool) else -1.0
+        if infos is not None and kind in RATE_KINDS:
+            infos[key] = info_of(d)
         added += 1
     return added
 
@@ -103,7 +122,11 @@ def labels(kind, trunk, carrier):
     return 'kind="%s",trunk="%s"' % (kind, trunk)
 
 
-def render(totals, now, rates=None):
+def esc(v):
+    return str(v).replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
+
+
+def render(totals, now, rates=None, infos=None):
     out = ['# HELP trunk_watch_breaches_total Per-trunk outbound limit breaches logged by Kamailio (log only).',
            '# TYPE trunk_watch_breaches_total counter']
     for (kind, trunk, carrier), n in sorted(totals.items()):
@@ -114,6 +137,13 @@ def render(totals, now, rates=None):
                 '# TYPE trunk_watch_last_rate_usd_per_minute gauge']
         for (kind, trunk, carrier), r in sorted(rates.items()):
             out.append('trunk_watch_last_rate_usd_per_minute{%s} %s' % (labels(kind, trunk, carrier), repr(r)))
+    if infos:
+        out += ['# HELP trunk_watch_last_call_info Who placed the latest call of each rate breach series '
+                '(PBX domain, caller, caller name, From user, destination); always 1.',
+                '# TYPE trunk_watch_last_call_info gauge']
+        for (kind, trunk, carrier), i in sorted(infos.items()):
+            extra = ','.join('%s="%s"' % (k, esc(i.get(k, ''))) for k in INFO_FIELDS)
+            out.append('trunk_watch_last_call_info{%s,%s} 1' % (labels(kind, trunk, carrier), extra))
     out += ['# HELP trunk_watch_last_run_timestamp_seconds When this file was last written.',
             '# TYPE trunk_watch_last_run_timestamp_seconds gauge',
             'trunk_watch_last_run_timestamp_seconds %d' % now]
@@ -158,10 +188,13 @@ def main():
     rates_file = os.path.join(args.state, 'rates.json')
     totals = load(totals_file)
     rates = load(rates_file, float)
-    count(new_lines(os.path.join(args.state, 'cursor')), totals, rates)
+    infos_file = os.path.join(args.state, 'infos.json')
+    infos = load(infos_file, dict)
+    count(new_lines(os.path.join(args.state, 'cursor')), totals, rates, infos)
     write_atomic(totals_file, dump(totals), 0o600)
     write_atomic(rates_file, dump(rates), 0o600)
-    write_atomic(args.out, render(totals, int(time.time()), rates))
+    write_atomic(infos_file, dump(infos), 0o600)
+    write_atomic(args.out, render(totals, int(time.time()), rates, infos))
     return 0
 
 

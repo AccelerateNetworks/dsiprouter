@@ -1,0 +1,18 @@
+# Copy the x5u certificate fetches the cert host's nginx logged for calls
+# signed here (scripts/stirshaken_fetch_sync.py), for a host whose route
+# profile replicates from the cert host (resources/host/apply.sh -cron
+# fetch-sync). Use fetch-sync-monitor instead on a host that evaluates its
+# own route profile; the two share a key, only the first one installs.
+#
+# One-time setup (not done by apply.sh):
+#   1. here: ssh-keygen -t ed25519 -N '' -C stirshaken-fetch-sync@$(hostname -s) \
+#        -f /root/.ssh/stirshaken_fetch_sync_ed25519
+#   2. on the cert host, one line per syncing host in ~dsippeer/.ssh/authorized_keys:
+#        from="<this host's address>",restrict,command="/opt/dsiprouter/scripts/stirshaken_fetch_export.sh" <public key>
+#   3. here: STIRSHAKEN_FETCH_SYNC_TARGET (default dsippeer@<cert host>) if it
+#      differs, then /opt/dsiprouter/scripts/stirshaken_fetch_sync.py --init-after <id>
+#      with the cert host's current MAX(id) of dsip_stirshaken_fetches
+
+# user: root
+#key: stirshaken_fetch_sync.py
+* * * * * /opt/dsiprouter/scripts/stirshaken_fetch_sync.py >> /var/log/dsiprouter_stirshaken_fetch_sync.log 2>&1

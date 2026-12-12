@@ -72,6 +72,7 @@ is keyed by LRN rather than by route. The Enhanced CDR grid derives the
 "no_cert_lookup" quality flag from lookup_state instead.
 """
 import fcntl
+import ipaddress
 import math
 import os
 import stat
@@ -229,6 +230,39 @@ _CARRIER_FAMILY_KEYWORDS = {
 }
 
 
+def _match_asn_overrides(ips, override_rows):
+    """Resolve bare IPs against dsip_asn_overrides rows (exact IP or CIDR).
+    Exact match wins; among CIDRs, longest prefix length wins."""
+    exact = {}
+    cidrs = []
+    for entry, label in override_rows:
+        if not entry or not label:
+            continue
+        entry = entry.strip()
+        if '/' in entry:
+            try:
+                cidrs.append((ipaddress.ip_network(entry, strict=False), label))
+            except ValueError:
+                pass
+        else:
+            exact[entry] = label
+    cidrs.sort(key=lambda item: item[0].prefixlen, reverse=True)
+    matched = {}
+    for ip in ips:
+        if ip in exact:
+            matched[ip] = exact[ip]
+            continue
+        if cidrs:
+            try:
+                ip_obj = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            for net, label in cidrs:
+                if ip_obj.version == net.version and ip_obj in net:
+                    matched[ip] = label
+                    break
+    return matched
+
 def _carrier_families(text_val):
     if not text_val:
         return set()
@@ -337,9 +371,8 @@ def _archive_verified_quality_flags(call_ids):
                 f"SELECT ip_addr, org, isp FROM dsip_ip_intel WHERE ip_addr IN ({iph})"
             ):
                 ip_org[ip] = f"{org or ''} {isp or ''}"
-            for ip, override in _query(
-                f"SELECT ip_addr, override FROM dsip_asn_overrides WHERE ip_addr IN ({iph})"
-            ):
+            override_rows = _query("SELECT ip_addr, override FROM dsip_asn_overrides")
+            for ip, override in _match_asn_overrides(ips, override_rows).items():
                 ip_org[ip] = f"{ip_org.get(ip, '')} {override or ''}"
         fetch_ips_by_call = {}
         for call_id, ip in fetch_rows:
@@ -584,10 +617,9 @@ def _ip_identity(ips):
             f"SELECT ip_addr, org, isp FROM dsip_ip_intel WHERE ip_addr IN ({iph})"
         ):
             out[ip] = f"{org or ''} {isp or ''}"
-        for ip, override in _query(
-            f"SELECT ip_addr, override FROM dsip_asn_overrides WHERE ip_addr IN ({iph})"
-        ):
-            out[ip] = f"{out.get(ip, '')} {override or ''}"
+    override_rows = _query("SELECT ip_addr, override FROM dsip_asn_overrides")
+    for ip, override in _match_asn_overrides(ips, override_rows).items():
+        out[ip] = f"{out.get(ip, '')} {override or ''}"
     return out
 
 

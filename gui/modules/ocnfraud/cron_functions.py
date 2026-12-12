@@ -83,13 +83,12 @@ DID_REPUTATION_LOCK_PATH = '/var/lib/dsiprouter/ocnfraud_didrep.lock'
 DID_REPUTATION_RELOAD_MARKER = '/var/lib/dsiprouter/ocnfraud_didrep_reload_pending'
 LRN_BACKFILL_LOCK_PATH = '/var/lib/dsiprouter/ocnfraud_lrnbackfill.lock'
 
-# Cap on CallerAPI lookups per warmDidReputation() run. Sized against what the
-# page actually holds -- the spam list plus at most candidates()' LIMIT of 50 --
-# with headroom, so a normal run is nowhere near it. It exists for the abnormal
-# case: something makes the candidate query return far more rows than usual, and
-# an uncapped job would turn that into a bill before anyone noticed. Anything
-# past the cap is picked up on the next run.
-DID_REPUTATION_MAX_LOOKUPS = 150
+# Cap on CallerAPI lookups per warmDidReputation() run. Effectively none: the
+# account is not limited per lookup, and the monthly and daily budgets
+# (DID_REPUTATION_MONTHLY_BUDGET / DID_REPUTATION_DAILY_SOFT_MAX in settings.py)
+# still bound what automated runs spend. Lower it again on a metered account:
+# anything past the cap is picked up on the next run.
+DID_REPUTATION_MAX_LOOKUPS = 1000000000
 
 # How long with no new capture before treating ingestion as stalled, and how
 # often to re-nag while it stays that way (once, not every 15-minute cron

@@ -1,0 +1,24 @@
+# Cron jobs of a host that takes carrier (inbound) calls to the PBXs: OCN
+# fraud detection, DID reputation, STIR/SHAKEN certificate status
+# (resources/host/apply.sh -cron inbound). Add fetch-sync or
+# fetch-sync-monitor when the x5u certificate is served by another host.
+
+# user: root
+#key: stirshaken_cert_status.py !--dropouts
+3-59/10 * * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_cert_status.py >> /var/log/dsiprouter_stir_cert_status.log 2>&1
+#key: stirshaken_cert_status.py --dropouts
+37 6 * * * nice -n 19 /usr/bin/python3 /opt/dsiprouter/scripts/stirshaken_cert_status.py --dropouts >> /var/log/dsiprouter_stir_cert_status.log 2>&1
+
+# user: dsiprouter
+#key: dsiprouter_cron.py ocnfraud ingestanddetect
+*/15 * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py ocnfraud ingestanddetect
+#key: dsiprouter_cron.py ocnfraud checkdeadlines
+0 8 * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py ocnfraud checkdeadlines
+#key: dsiprouter_cron.py ocnfraud refreshrmd
+0 3 * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py ocnfraud refreshrmd
+#key: dsiprouter_cron.py ocnfraud lrnbackfill
+20 * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py ocnfraud lrnbackfill
+#key: dsiprouter_cron.py ocnfraud didreputation
+40 * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py ocnfraud didreputation
+#key: dsiprouter_cron.py ocnfraud didrepinbound
+* * * * * /opt/dsiprouter/venv/bin/python /opt/dsiprouter/gui/dsiprouter_cron.py ocnfraud didrepinbound >> /var/log/dsiprouter/cron/didrepinbound.log 2>&1

@@ -108,11 +108,13 @@ BULKVS_LRN_API_URL = 'https://lrn.bulkvs.com/'
 CALLERAPI_API_KEY = ''
 CALLERAPI_API_URL = 'https://api.callerapi.com'
 # Real-time reputation (ocnfraud didrepinbound, warmDidReputation): lookups
-# allowed per calendar month -- the plan's credit allowance. Automated runs stop
-# when it is spent; manual /ocnfraud/did-lookup refreshes are not counted against it.
-DID_REPUTATION_MONTHLY_BUDGET = 20000
+# allowed per calendar month. Automated runs stop when it is spent; manual
+# /ocnfraud/did-lookup refreshes are not counted against it. The default is
+# effectively no cap (the account is not limited per month); set the plan's
+# credit allowance here on an account that is.
+DID_REPUTATION_MONTHLY_BUDGET = 1000000000
 # Soft pacing limit per day. Unset: 3x an even daily share of the monthly budget.
-# DID_REPUTATION_DAILY_SOFT_MAX = 2000
+DID_REPUTATION_DAILY_SOFT_MAX = 1000000000
 # HTTP timeout (seconds) of the real-time lookup Kamailio waits on while a
 # never-seen caller's call is suspended (/api/v1/reputation/<tn>).
 DID_REPUTATION_REALTIME_TIMEOUT = 3.0

@@ -215,6 +215,9 @@ EOF
     # Setup kamailio Logging
     cp -f ${DSIP_PROJECT_DIR}/resources/syslog/kamailio.conf /etc/rsyslog.d/kamailio.conf
     touch /var/log/kamailio.log
+    # rsyslog only applies $FileGroup to files it creates
+    chown root:kamailio /var/log/kamailio.log
+    chmod 640 /var/log/kamailio.log
     systemctl restart rsyslog
 
     # Setup logrotate

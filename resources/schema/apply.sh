@@ -4,8 +4,8 @@
 #
 # Each host only had the tables of the features it runs (LCR and call
 # records on one, OCN fraud and AI screening on the other). This creates
-# whatever is missing, never drops or rewrites anything, and is safe to run
-# again. dsiprouter.sh runs it after an upgrade's migrate.sh; run it by hand
+# whatever is missing, never drops or rewrites a table or a row, and is safe
+# to run again. The one object it replaces is the kamailio_cdrs procedure. dsiprouter.sh runs it after an upgrade's migrate.sh; run it by hand
 # with:   dsiprouter schema [-node <name>] [-dryrun]
 #
 #   1. fork_schema.sql: missing tables, columns, views, functions, indexes
@@ -13,6 +13,9 @@
 #   3. widen the few columns whose type differs between hosts (never shrink)
 #   4. an index on the time column of the call-record tables that
 #      scripts/peer_records.py copies by time (it pages by that column)
+#   5. kamailio_cdrs.sql: the procedure that turns acc rows into cdrs rows
+#      (DROP/CREATE PROCEDURE only); it reads the fork's acc/cdrs columns,
+#      so it is loaded here, after they exist, and not by the cdr module
 #
 # Everything runs with sql_log_bin=0: schema is applied on each host by this
 # script, never replicated (dsip_node's default is this host's own name).
@@ -45,6 +48,8 @@ DRYRUN=0
 WIDEN=(
     "missed_calls|sip_reason|VARCHAR(255) NOT NULL DEFAULT ''|255"
     "dsip_stirshaken_fetches|fetch_ua|TEXT DEFAULT NULL|0"
+    # Kamailio's stock acc (a fresh install) has 128; the fork writes longer reasons
+    "acc|sip_reason|VARCHAR(255) NOT NULL DEFAULT ''|255"
 )
 NODE_TABLES=(acc cdrs missed_calls)
 # updated-in-place tables scripts/peer_records.py copies by time column
@@ -103,10 +108,12 @@ if ! [[ "$NODE" =~ ^[a-z0-9][a-z0-9.-]{0,63}$ ]]; then
     err "invalid node name: $NODE (lowercase letters, digits, dots and dashes)"
     exit 1
 fi
-if ! [[ -r "${SCHEMA_DIR}/fork_schema.sql" ]]; then
-    err "can not read ${SCHEMA_DIR}/fork_schema.sql"
-    exit 1
-fi
+for F in fork_schema.sql kamailio_cdrs.sql; do
+    if ! [[ -r "${SCHEMA_DIR}/${F}" ]]; then
+        err "can not read ${SCHEMA_DIR}/${F}"
+        exit 1
+    fi
+done
 
 sql_str() { printf "'%s'" "${1//\'/\'\'}"; }
 
@@ -129,6 +136,8 @@ SQL=$(
         IFS='|' read -r T C <<<"$W"
         echo "ALTER TABLE \`${T}\` ADD INDEX IF NOT EXISTS \`dsip_peer_ts\` (\`${C}\`), ALGORITHM=INPLACE, LOCK=NONE;"
     done
+    echo
+    cat "${SCHEMA_DIR}/kamailio_cdrs.sql" || exit 1
 ) || { err 'failed building the SQL'; exit 1; }
 
 if (( DRYRUN == 1 )); then

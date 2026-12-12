@@ -31,6 +31,7 @@ fetch in the database.
 Environment: STIRSHAKEN_NGINX_LOG, RTPENGINE_NG ("" turns that part off), KAMCMD.
 """
 import os
+import ipaddress
 import re
 import socket
 import subprocess
@@ -61,12 +62,45 @@ def load_labels():
     return labels_from_rows(out.stdout)
 
 
+class Labels(dict):
+    """IP -> [(label code, is a trigger)]. Keys are exact IPs; dsip_asn_overrides
+    rows that are CIDRs match too, exact first, then the longest prefix (the same
+    rule the route monitor and the LCR page use)."""
+
+    def __init__(self):
+        super().__init__()
+        self.cidrs = []
+
+    def get(self, ip, default=None):
+        hit = super().get(ip)
+        if hit is not None or not self.cidrs:
+            return hit if hit is not None else default
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return default
+        for net, codes in self.cidrs:
+            if addr.version == net.version and addr in net:
+                return codes
+        return default
+
+
 def labels_from_rows(text):
-    labels = {}
+    labels = Labels()
+    nets = {}
     for line in text.splitlines():
         f = line.split("\t")
         if len(f) == 3 and f[1].isdigit():
-            labels.setdefault(f[0].strip(), []).append((f[1], f[2].strip() == "1"))
+            key, code = f[0].strip(), (f[1], f[2].strip() == "1")
+            if "/" in key:
+                try:
+                    net = ipaddress.ip_network(key, strict=False)
+                except ValueError:
+                    continue
+                nets.setdefault(net, []).append(code)
+            else:
+                labels.setdefault(key, []).append(code)
+    labels.cidrs = sorted(nets.items(), key=lambda item: item[0].prefixlen, reverse=True)
     return labels
 
 

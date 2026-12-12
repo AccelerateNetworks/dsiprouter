@@ -55,7 +55,7 @@ ID scheme
 * dispatcher setids follow their gateway group (dSIPRouter's setid ==
   gwgroupid convention); other setids use the generic rule.
 * Rows the LCR sync job regenerates on the writer (lcr_sync gateway lists,
-  dr_rules groups 50000-50999, dsip_lcr rows from_prefix='lcr_sync') are
+  dr_rules groups 50000-59999, dsip_lcr rows from_prefix='lcr_sync') are
   taken from the primary only.
 * dsip_gw2gwgroup is regenerated from the merged dr_gw_lists, exactly as the
   insert_gw2gwgroup trigger would.
@@ -230,7 +230,8 @@ def is_lcr_sync_list(row):
 
 # drouting group id classes (gui/settings.py FLT_*, gui/modules/lcr/routes.py)
 RANGED_GROUPS = {'lcr': (10000, 19999), 'fwd': (20000, 49999)}
-SYNC_GROUPS = (50000, 50999)
+# the whole range the LCR sync clears (gui/modules/lcr/routes.py)
+SYNC_GROUPS = (50000, 59999)
 OVERRIDE_GROUPS = (60000, 69999)
 
 

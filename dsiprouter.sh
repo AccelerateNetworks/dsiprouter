@@ -2423,6 +2423,18 @@ function installDsiprouter() {
         exit 1
     }
 
+    # helpers Kamailio runs, spool and state dirs, and the cron jobs every host
+    # runs; the role's cron jobs: dsiprouter hostfiles -cron <profile>
+    HOST_FILES_ARGS=(-cron common -saved)
+    # the STIR/SHAKEN ingest line needs an nginx access log that exists; a host
+    # that does not serve the x5u certificate uses the default one
+    # (resources/host/cron/common.cron)
+    if [[ -z "${STIRSHAKEN_NGINX_LOG:-}" && -e /var/log/nginx/access.log ]]; then
+        export STIRSHAKEN_NGINX_LOG=/var/log/nginx/access.log
+    fi
+    updateHostFiles ||
+        printwarn "host files not fully installed (dsiprouter hostfiles -cron common -saved)"
+
     # update the rest of the settings
     updateDsiprouterConfig
 
@@ -3664,6 +3676,11 @@ print(getLicenseStatusFromStateDict(licenseDictToStateDict(settings.DSIP_LICENSE
             return 1
         }
     fi
+    # the new version's helpers and the cron jobs this host's profiles need
+    if [[ -x "${NEW_PROJECT_DIR}/resources/host/apply.sh" ]]; then
+        "${NEW_PROJECT_DIR}/resources/host/apply.sh" -cron common -saved ||
+            printwarn 'upgrade done, but host files were not fully updated: run dsiprouter hostfiles -cron common -saved'
+    fi
     return 0
 }
 
@@ -3677,6 +3694,17 @@ function updateForkSchema() {
         return 1
     fi
     "${DSIP_PROJECT_DIR}/resources/schema/apply.sh" "${FORK_SCHEMA_ARGS[@]}"
+}
+
+# usage:    updateHostFiles
+# notes:    the fork's files outside the project dir: Kamailio's exec helpers in
+#           /usr/local/bin, the LRN spool, cron jobs and units (resources/host)
+function updateHostFiles() {
+    if [[ " ${HOST_FILES_ARGS[*]} " != *" -dryrun "* ]] && (( $(id -u) != 0 )); then
+        printerr 'dsiprouter hostfiles must be run as root (or with -dryrun)'
+        return 1
+    fi
+    "${DSIP_PROJECT_DIR}/resources/host/apply.sh" "${HOST_FILES_ARGS[@]}"
 }
 
 # TODO: deprecated code requiring review, marked for review in v0.80
@@ -4269,6 +4297,10 @@ function updatePermissions() {
         chmod +x ${DSIP_PROJECT_DIR}/dsiprouter.sh
         chmod +x ${DSIP_PROJECT_DIR}/resources/upgrade/*/scripts/migrate.sh
         chmod +x ${DSIP_PROJECT_DIR}/resources/schema/apply.sh ${DSIP_PROJECT_DIR}/resources/schema/generate.py
+        chmod +x ${DSIP_PROJECT_DIR}/resources/host/apply.sh ${DSIP_PROJECT_DIR}/kamailio/scripts/*
+        # run directly (cron, the fetch-sync ssh forced command, firewall hooks)
+        chmod +x ${DSIP_PROJECT_DIR}/scripts/{sip_scanner_block,acc_log_backfill,fas_guard_feed,stirshaken_cert_cache,stirshaken_fetch_sync}.py \
+            ${DSIP_PROJECT_DIR}/scripts/{kamailio_log_archive,stirshaken_fetch_export}.sh
     }
     # set permissions for files/dirs used by rtpengine
     setRtpenginePerms() {
@@ -4442,6 +4474,8 @@ function usageOptions() {
         "configurertp" "[-debug]"
     printf "%-30s %s\n" \
         "schema" "[-debug|-node <name>|--node <name>|--node=<name>|-dryrun|--dry-run]"
+    printf "%-30s %s\n" \
+        "hostfiles" "[-debug|-cron <profile>[,<profile>...]|-service <name>[,<name>...]|-saved|-dryrun|--dry-run]"
     printf "%-30s %s\n" \
         "renewsslcert" "[-debug]"
     printf "%-30s %s\n" \
@@ -5312,6 +5346,44 @@ function processCMD() {
                         ;;
                     -dryrun|--dry-run)
                         FORK_SCHEMA_ARGS+=(-dryrun)
+                        shift
+                        ;;
+                    *)  # fail on unknown option
+                        printerr "Invalid option [$OPT] for command [$ARG]"
+                        usageOptions
+                        exit 1
+                        ;;
+                esac
+            done
+            ;;
+        hostfiles)
+            # the fork's helpers, dirs, cron jobs and units outside the project dir
+            RUN_COMMANDS+=(updateHostFiles)
+            HOST_FILES_ARGS=()
+            shift
+
+            while (( $# > 0 )); do
+                OPT="$1"
+                case $OPT in
+                    -debug)
+                        # already processed by setDebugMode()
+                        shift
+                        ;;
+                    -cron|--cron|-service|--service)
+                        if (( $# < 2 )) || [[ -z "$2" ]]; then
+                            printerr "Option [$OPT] for command [$ARG] needs a value"
+                            usageOptions
+                            exit 1
+                        fi
+                        HOST_FILES_ARGS+=("$OPT" "$2")
+                        shift 2
+                        ;;
+                    -dryrun|--dry-run)
+                        HOST_FILES_ARGS+=(-dryrun)
+                        shift
+                        ;;
+                    -saved|--saved)
+                        HOST_FILES_ARGS+=(-saved)
                         shift
                         ;;
                     *)  # fail on unknown option
