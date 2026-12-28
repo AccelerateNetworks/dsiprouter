@@ -12,6 +12,64 @@ from modules.api.kamailio.errors import NoDispatcherSets, KamailioError
 import settings
 
 
+# Kamailio cfg vars that hold secrets
+# Kamailio's core logs every cfg change at INFO level together with the new value
+# (cfg_set_now(): <group>.<name> has been changed to "<value>"), so these must never
+# be sent with a plain cfg.sets, see setKamailioSecretCfg()
+SECRET_CFG_VARS = {('server', 'api_token')}
+
+
+def isSecretCfgSet(method, params):
+    return method.startswith('cfg.set') and len(params) >= 3 and (params[0], params[1]) in SECRET_CFG_VARS
+
+
+def redactJsonRpcParams(method, params):
+    if isSecretCfgSet(method, params):
+        return [params[0], params[1], '<redacted>'] + list(params[3:])
+    return params
+
+
+def setKamailioSecretCfg(host, group, name, value):
+    """
+    Set a secret string cfg var in Kamailio without its value reaching the Kamailio log
+
+    The value is only sent when it differs from the running one. When it does differ,
+    core.debug is lowered below INFO for the duration of the change, so the
+    cfg_set_now() INFO line that would carry the value is not written.
+
+    :param host:      the host to send the request to
+    :type host:       str
+    :param group:     cfg group name
+    :type group:      str
+    :param name:      cfg var name
+    :type name:       str
+    :param value:     the new value
+    :type value:      str
+    :raises:          same as :func:`sendJsonRpcCmd` when the change itself fails
+    """
+
+    try:
+        if sendJsonRpcCmd(host, 'cfg.get', [group, name]) == value:
+            return
+    except Exception:
+        pass
+
+    restore_level = None
+    try:
+        level = int(sendJsonRpcCmd(host, 'cfg.get', ['core', 'debug']))
+        if level > 1:
+            sendJsonRpcCmd(host, 'cfg.seti', ['core', 'debug', 1])
+            restore_level = level
+    except Exception:
+        pass
+
+    try:
+        sendJsonRpcCmd(host, 'cfg.sets', [group, name, value])
+    finally:
+        if restore_level is not None:
+            sendJsonRpcCmd(host, 'cfg.seti', ['core', 'debug', restore_level])
+
+
 def sendJsonRpcCmd(host, method, params=(), timeout=settings.KAM_JSONRPC_TIMEOUT):
     """
     Send a JSONRPC command to Kamailio
@@ -33,7 +91,7 @@ def sendJsonRpcCmd(host, method, params=(), timeout=settings.KAM_JSONRPC_TIMEOUT
     """
 
     if settings.DEBUG:
-        IO.printdbg(f'sending jsonrpc command to {host}: {method} {str(params)}')
+        IO.printdbg(f'sending jsonrpc command to {host}: {method} {str(redactJsonRpcParams(method, params))}')
 
     headers = {
         "Accept": "application/json",
@@ -161,19 +219,26 @@ def reloadKamailio():
 
         # send off all the jsonrpc requests and handle any failures if possible
         for cmdset in rpc_args:
+            secret = isSecretCfgSet(cmdset[1], cmdset[2] if len(cmdset) > 2 else ())
+            # what error messages may show of the command
+            cmdset_desc = (cmdset[0], cmdset[1], redactJsonRpcParams(cmdset[1], cmdset[2])) + tuple(cmdset[3:]) \
+                if secret else cmdset
             try:
-                sendJsonRpcCmd(*cmdset)
+                if secret:
+                    setKamailioSecretCfg(cmdset[0], *cmdset[2][:3])
+                else:
+                    sendJsonRpcCmd(*cmdset)
             except NoDispatcherSets:
                 pass
             except requests.exceptions.HTTPError as ex:
                 err = http_exceptions.HTTPException(
-                    description=f'jsonrpc cmd {cmdset} failed ===> "{str(ex)}"',
+                    description=f'jsonrpc cmd {cmdset_desc} failed ===> "{str(ex)}"',
                     response=ex.response
                 )
                 raise err
             except KamailioError as ex:
                 err = http_exceptions.HTTPException(
-                    description=f'jsonrpc cmd {cmdset} failed -===> "{str(ex)}"'
+                    description=f'jsonrpc cmd {cmdset_desc} failed -===> "{str(ex)}"'
                 )
                 err.code = 500
                 raise err

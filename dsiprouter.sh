@@ -1105,7 +1105,18 @@ function updateKamailioConfig() {
     if systemctl is-active --quiet kamailio 2>/dev/null; then
         sendKamCmd cfg.sets server role "${ROLE}" &>/dev/null
         sendKamCmd cfg.sets server api_server "${DSIP_API_BASEURL}" &>/dev/null
-        sendKamCmd cfg.sets server api_token "${DSIP_API_TOKEN}" &>/dev/null
+        # Kamailio's core logs every cfg change with its new value, so the API token is only
+        # sent when it changed, and then with core.debug lowered below INFO while it is set
+        if [[ "$(sendKamCmd cfg.get server api_token | jq -r '.result // empty' 2>/dev/null)" != "${DSIP_API_TOKEN}" ]]; then
+            local KAM_DEBUG_LVL=$(sendKamCmd cfg.get core debug | jq -r '.result // empty' 2>/dev/null)
+            if [[ "$KAM_DEBUG_LVL" =~ ^[0-9]+$ ]] && (( KAM_DEBUG_LVL > 1 )); then
+                sendKamCmd cfg.seti core debug 1 &>/dev/null
+                sendKamCmd cfg.sets server api_token "${DSIP_API_TOKEN}" &>/dev/null
+                sendKamCmd cfg.seti core debug ${KAM_DEBUG_LVL} &>/dev/null
+            else
+                sendKamCmd cfg.sets server api_token "${DSIP_API_TOKEN}" &>/dev/null
+            fi
+        fi
         sendKamCmd cfg.seti teleblock gw_enabled "${TELEBLOCK_GW_ENABLED}" &>/dev/null
         sendKamCmd cfg.sets teleblock gw_ip "${TELEBLOCK_GW_IP}" &>/dev/null
         sendKamCmd cfg.seti teleblock gw_port "${TELEBLOCK_GW_PORT}" &>/dev/null
